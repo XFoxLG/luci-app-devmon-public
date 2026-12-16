@@ -221,7 +221,7 @@ seed_old_day() {
     rm -f "$DAY_STATE/lastpoll"
 }
 cat > "$DAY_CT" <<'EOF'
-ipv4 2 tcp 6 30 src=192.0.2.10 dst=203.0.113.10 sport=50000 dport=443 bytes=10 src=203.0.113.10 dst=192.0.2.10 sport=443 dport=53 bytes=20
+ipv4 2 tcp 6 30 src=192.0.2.10 dst=203.0.113.10 sport=50000 dport=443 bytes=10 src=203.0.113.10 dst=192.0.2.10 sport=443 dport=50000 bytes=20
 EOF
 run_day poll "$WANTED"
 seed_old_day
@@ -230,24 +230,24 @@ mv "$DAY_CT" "$WORK/day-ct.saved"
 if run_day poll "$WANTED" 2>"$WORK/day-snapshot.err"; then exit 1; fi
 grep -q snapshot-failed "$WORK/day-snapshot.err"
 [ "$(cat "$DAY_STATE/today.day")" = "$DAY_NEW" ]
-[ ! -s "$DAY_STATE/protocols.tsv" ] && [ ! -s "$DAY_STATE/domains.tsv" ]
-grep -qx '192.0.2.10\tipv4\texample.test\t100\t0\tobserved' "$DAY_DETAIL/$DAY_OLD.tsv"
-grep -qx '192.0.2.10\told-day.test\t300\t400' "$DAY_DOMAIN/$DAY_OLD.tsv"
+[ ! -s "$DAY_STATE/protocols.tsv" ] [36m[1m[31m[1m&&[0m [ ! -s "$DAY_STATE/domains.tsv" ]
+grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_DETAIL/$DAY_OLD.tsv"
+grep -qx '192.0.2.10	old-day.test	300	400' "$DAY_DOMAIN/$DAY_OLD.tsv"
 cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv"
 cat > "$DAY_CT" <<'EOF'
-ipv4 2 tcp 6 30 src=192.0.2.10 dst=203.0.113.10 sport=50000 dport=443 bytes=17 src=203.0.113.10 dst=192.0.2.10 sport=443 dport=53 bytes=31
+ipv4 2 tcp 6 30 src=192.0.2.10 dst=203.0.113.10 sport=50000 dport=443 bytes=17 src=203.0.113.10 dst=192.0.2.10 sport=443 dport=50000 bytes=31
 EOF
 run_day poll "$WANTED"
-grep -qx '192.0.2.10\tipv4\texample.test\t11\t7\tobserved' "$DAY_STATE/protocols.tsv"
+grep -qx '192.0.2.10	ipv4	example.test	11	7	observed' "$DAY_STATE/protocols.tsv"
 rm -f "$DAY_STATE/lastpoll"
 run_day poll "$WANTED"
-grep -qx '192.0.2.10\tipv4\texample.test\t11\t7\tobserved' "$DAY_STATE/protocols.tsv"
+grep -qx '192.0.2.10	ipv4	example.test	11	7	observed' "$DAY_STATE/protocols.tsv"
 
 # Failed withdrawal, release, seed, aggregate and final date publication
 # cannot leave a misleading valid date. Retry seeds the new carry once, leaves
 # the old archive intact and preserves the conntrack baseline throughout.
-printf 'D\t%s\nR\t%s\t198.51.100.10\tipv4\tcarry-app\t13\t17\tobserved\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_SUMMARY/$DAY_NEW.carry.tsv"
-printf 'D\t%s\nR\t%s\t198.51.100.10\tcarry-day.test\t19\t23\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_DOMAIN_SUMMARY/$DAY_NEW.carry.tsv"
+printf 'D	%s\nR	%s	198.51.100.10	ipv4	carry-app	13	17	observed\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_SUMMARY/$DAY_NEW.carry.tsv"
+printf 'D	%s\nR	%s	198.51.100.10	carry-day.test	19	23\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_DOMAIN_SUMMARY/$DAY_NEW.carry.tsv"
 for stage in withdraw release seed generate protocols classes meta datewrite date receipt; do
     seed_old_day
     run_day status > /dev/null
@@ -284,10 +284,10 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
     case "$stage" in
         withdraw)
             [ "$(cat "$DAY_STATE/today.day")" = "$DAY_OLD" ]
-            grep -qx '192.0.2.10\tipv4\texample.test\t100\t0\tobserved' "$DAY_STATE/protocols.tsv" ;;
+            grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_STATE/protocols.tsv" ;;
         receipt)
             [ "$(cat "$DAY_STATE/today.day")" = "$DAY_NEW" ]
-            grep -qx '192.0.2.10\tipv4\tcarry-app\t13\t17\tobserved' "$DAY_STATE/protocols.tsv" ;;
+            grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv" ;;
         *)
             [ ! -f "$DAY_STATE/today.day" ] && [ -f "$DAY_STATE/today.day.pending" ]
             if run_day flush "$DAY_OLD" 2>"$WORK/day-pending-flush.err"; then exit 1; fi
@@ -299,13 +299,13 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
     grep -q snapshot-failed "$WORK/day-retry.err"
     [ "$(cat "$DAY_STATE/today.day")" = "$DAY_NEW" ]
     [ ! -f "$DAY_STATE/today.day.pending" ]
-    grep -qx '192.0.2.10\tipv4\tcarry-app\t13\t17\tobserved' "$DAY_STATE/protocols.tsv"
+    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv"
     grep -qx '192.0.2.10|carry-day.test 19 23' "$DAY_STATE/domains.tsv"
-    grep -qx '192.0.2.10\tipv4\texample.test\t100\t0\tobserved' "$DAY_DETAIL/$DAY_OLD.tsv"
+    grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_DETAIL/$DAY_OLD.tsv"
     cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv"
     mv "$WORK/day-ct.saved" "$DAY_CT"
     run_day poll "$WANTED"
-    grep -qx '192.0.2.10\tipv4\tcarry-app\t13\t17\tobserved' "$DAY_STATE/protocols.tsv"
+    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv"
 done
 
 # Healthy delta polls sort only their delta apps. Every generated aggregate is
@@ -392,8 +392,8 @@ reset_increment() {
 check_increment() {
     grep -qx '192.0.2.10|down|ipv4|tcp|443|example.test|observed|22|0' "$INC_STATE/services.tsv"
     grep -qx '192.0.2.10|up|ipv4|tcp|443|example.test|observed|0|14' "$INC_STATE/services.tsv"
-    grep -qx '192.0.2.10\tipv4\texample.test\t22\t14\tobserved' "$INC_STATE/protocols.tsv"
-    grep -qx 'observed\t2\t36' "$INC_STATE/classification.tsv"
+    grep -qx '192.0.2.10	ipv4	example.test	22	14	observed' "$INC_STATE/protocols.tsv"
+    grep -qx 'observed	2	36' "$INC_STATE/classification.tsv"
     grep -qx '36 2 1 0' "$INC_STATE/aggregate.meta"
     cmp -s "$INC_STATE/flows.now.tsv" "$INC_STATE/flows.prev.tsv"
     [ ! -d "$INC_STATE/poll.commit" ] && [ ! -f "$INC_STATE/aggregate.dirty" ]
@@ -420,9 +420,9 @@ for invalid in columns confidence duplicate order; do
     reset_increment
     case "$invalid" in
         columns) printf 'broken\n' > "$INC_STATE/protocols.tsv" ;;
-        confidence) printf '192.0.2.10\tipv4\texample.test\t0\t0\tobserved 11 7\n' > "$INC_STATE/protocols.tsv" ;;
+        confidence) printf '192.0.2.10	ipv4	example.test	0	0	observed 11 7\n' > "$INC_STATE/protocols.tsv" ;;
         duplicate) cat "$WORK/inc-protocols.tsv.seed" >> "$INC_STATE/protocols.tsv" ;;
-        order) printf '192.0.2.10\tipv4\tzzz\t1\t2\tobserved\n' > "$INC_STATE/protocols.tsv"; cat "$WORK/inc-protocols.tsv.seed" >> "$INC_STATE/protocols.tsv" ;;
+        order) printf '192.0.2.10	ipv4	zzz	1	2	observed\n' > "$INC_STATE/protocols.tsv"; cat "$WORK/inc-protocols.tsv.seed" >> "$INC_STATE/protocols.tsv" ;;
     esac
     if run_increment poll "$WANTED" 2>"$WORK/inc-invalid-$invalid.err"; then exit 1; fi
     grep -q 'application cache' "$WORK/inc-invalid-$invalid.err"
