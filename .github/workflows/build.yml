@@ -170,7 +170,7 @@ jobs:
           trace="$RUNNER_TEMP/ip-http-probe-tests.trace"
           set +e
           sh -x tests/ip-http-probe-tests.sh > "$trace" 2>&1
-          tail -n 120 "$trace"
+          tail -n 260 "$trace"
           exit 0
 
       - name: Build and self-verify ipk
