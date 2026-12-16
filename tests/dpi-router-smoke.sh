@@ -274,6 +274,7 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
     esac
     export DEVMON_TEST_DAY_FAIL_MOVE DEVMON_TEST_DAY_FAIL_DELETE
     if run_day poll "$WANTED" 2>"$WORK/day-$stage.err"; then exit 1; fi
+    printf 'dpi-router-smoke: day failure stage=%s\n' "$stage" >&2
     case "$stage" in
         seed) rmdir "$DAY_STATE/domains.tsv.tmp" ;;
         generate)
@@ -282,7 +283,11 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
         datewrite)
             grep -q day-target-conflict "$WORK/day-$stage.err"
             rmdir "$DAY_STATE/today.day.tmp" ;;
-        *) grep -q 'injected day' "$WORK/day-$stage.err" ;;
+        *)
+            if ! grep -q 'injected day' "$WORK/day-$stage.err"; then
+                cat "$WORK/day-$stage.err" >&2
+                exit 1
+            fi ;;
     esac
     cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv"
     case "$stage" in
