@@ -120,6 +120,9 @@ case "$3" in
     devmon.main.probe_interval|devmon.main.watch_enable) echo 1 ;;
     devmon.main.confirm_fail|devmon.main.recover_ok) echo 2 ;;
     devmon.main.tail_seconds) echo 0 ;;
+    devmon.main.http_target) echo 'https://example.invalid/health' ;;
+    devmon.main.ip_target) echo 'http://203.0.113.54/health http://203.0.113.55/health' ;;
+    devmon.main.ip_probe_interval) echo 5 ;;
     devmon.main.evidence_dir) echo "$AUTH_TEST_EVDIR" ;;
     *) exit 1 ;;
 esac
