@@ -78,7 +78,7 @@ check_equal(identity.normalize_hostname("fixture_host_c7"),
 
 -- ------------------------------------------------------------ anchor choice --
 local mac_anchor = identity.select_anchor({
-    mac = "00:00:00:00:00:01", ip = "192.0.2.10", hostname = "synthetichost-c",
+    mac = "00:11:22:10:20:01", ip = "192.0.2.10", hostname = "synthetichost-c",
 })
 check_equal(mac_anchor.kind, identity.ANCHOR_MAC, "real MAC anchors on MAC")
 check_equal(mac_anchor.confidence, identity.CONFIDENCE_HIGH, "real MAC is high confidence")
@@ -201,11 +201,11 @@ check_equal(from_registry and from_registry.source, "registry", "fallback labels
 
 -- A MAC anchor resolves through the lease that currently carries that MAC.
 identity.record_observation(registry, {
-    mac = "00:00:00:00:00:01", ip = "192.0.2.10", hostname = "synthetichost-c",
+    mac = "00:11:22:10:20:01", ip = "192.0.2.10", hostname = "synthetichost-c",
 }, 2200)
 local mac_resolved = identity.resolve_device(registry, "mac:001122102001",
     identity.parse_lease_lines({
-        "0 00:00:00:00:00:01 192.0.2.10 synthetichost-c 01:02:03:04:05:06",
+        "0 00:11:22:10:20:01 192.0.2.10 synthetichost-c 01:02:03:04:05:06",
     }))
 check_equal(mac_resolved and mac_resolved.ip, "192.0.2.10", "MAC anchor resolves to its lease IP")
 
@@ -215,7 +215,7 @@ local collided_leases = identity.parse_lease_lines({
     "1 02:00:00:00:00:30 192.0.2.30 syntheticphone 01:02:03:04:05:30",
     "2 02:00:00:00:00:31 192.0.2.31 syntheticphone 01:02:03:04:05:31",
 })
-local collided, collide_reason = identity.resolve_device(registry, "hostname:iphone", collided_leases)
+local collided, collide_reason = identity.resolve_device(registry, "hostname:syntheticphone", collided_leases)
 check_equal(collided, nil, "hostname collision refuses to resolve")
 check_equal(collide_reason, "hostname-collision", "collision reason surfaced to the caller")
 
@@ -234,7 +234,7 @@ check_equal(identity.normalize_hostname(parsed_leases[2].hostname), nil,
 
 -- Hostname counting is what feeds collision detection upstream of anchoring.
 local counts = identity.count_hostnames(collided_leases)
-check_equal(counts["iphone"], 2, "duplicate hostname counted twice")
+check_equal(counts["syntheticphone"], 2, "duplicate hostname counted twice")
 
 -- --------------------------------------------------------------- eviction ----
 -- The registry lives on flash and must stay bounded. Oldest last_seen goes.
