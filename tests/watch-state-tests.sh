@@ -143,8 +143,6 @@ case "$key" in
     devmon.main.pub_target) echo '203.0.113.53 198.51.100.53 203.0.113.54' ;;
     devmon.main.ip_target) echo 'http://203.0.113.54/health' ;;
     devmon.main.ip_probe_interval) echo 5 ;;
-    devmon.main.portal_probe_url) echo 'http://portal.example.invalid/probe' ;;
-    devmon.main.portal_success_url) echo 'http://portal.example.invalid/success' ;;
     devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
     devmon.main.upstream_probe_timeout) echo 1 ;;
     devmon.main.event_max_count) echo 48 ;;
@@ -908,8 +906,6 @@ case "$key" in
     devmon.main.pub_target) echo '203.0.113.53 198.51.100.53 203.0.113.54' ;;
     devmon.main.ip_target) echo 'http://203.0.113.54/health' ;;
     devmon.main.ip_probe_interval) echo 5 ;;
-    devmon.main.portal_probe_url) echo 'http://portal.example.invalid/probe' ;;
-    devmon.main.portal_success_url) echo 'http://portal.example.invalid/success' ;;
     devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
     devmon.main.upstream_probe_timeout) echo 1 ;;
     devmon.main.event_max_count) echo 48 ;;
