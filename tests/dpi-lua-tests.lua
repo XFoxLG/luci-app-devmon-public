@@ -258,8 +258,8 @@ local ok, err = pcall(snapshot, tcp(120, 230))
 io.open = real_open
 assert(not ok and tostring(err):find("injected read failure", 1, true))
 
--- Explicit LAN scope excludes local DNS, other LANs and IPv6 local scopes,
--- while private upstream network WAN addresses remain measurable.
+-- Explicit LAN prefixes exclude local DNS, other LANs and scoped IPv6,
+-- while private upstream IPv4 and IPv6 WAN addresses remain measurable.
 put("cidrs", "192.0.2.1 255.255.255.0\n203.0.113.201 24\n2001:db8:1::1/64\nfd00:1::1 64\n")
 put("routers", "192.0.2.1\n198.51.100.253\n2001:0db8:2:0:0:0:0:1\n")
 local function target(ip, family)
@@ -267,12 +267,15 @@ local function target(ip, family)
     return string.format("%s 2 udp 17 30 src=%s dst=%s sport=53000 dport=53 bytes=10 src=%s dst=%s sport=53 dport=53000 bytes=20\n", family, src, ip, ip, src)
 end
 local text = tcp(120, 230)
-for _, ip in ipairs({"192.0.2.1", "192.0.2.99", "198.51.100.99", "198.51.100.3", "255.255.255.255", "224.0.0.251", "239.255.255.250", "169.254.1.1", "127.0.0.1"}) do text = text .. target(ip, "ipv4") end
+for _, ip in ipairs({"192.0.2.1", "192.0.2.99", "10.44.0.99", "172.20.0.3", "255.255.255.255", "224.0.0.251", "239.255.255.250", "169.254.1.1", "127.0.0.1"}) do text = text .. target(ip, "ipv4") end
 for _, ip in ipairs({"2001:db8:1::99", "2001:db8:2::1", "fd00:1::99", "fe80::1%eth0", "ff02::1", "::1"}) do text = text .. target(ip, "ipv6") end
 text = text .. target("2001:db8:3::99", "ipv6") .. target("fd00:2::99", "ipv6")
 os.remove(state .. "/flows.prev.tsv")
 snapshot(text, state .. "/cidrs", state .. "/routers")
-assert(select(2, get("flows.now.tsv"):gsub("\n", "")) == 3, "local scope or private WAN exclusion wrong")
+local scoped_flows = get("flows.now.tsv")
+assert(select(2, scoped_flows:gsub("\n", "")) == 5, "local scope or private WAN exclusion wrong: " .. scoped_flows)
+assert(scoped_flows:find("10.44.0.99", 1, true) and scoped_flows:find("172.20.0.3", 1, true) and
+    scoped_flows:find("fd00:2::99", 1, true), "private upstream WAN flows were discarded")
 put("cidrs", "192.0.2.1 255.0.255.0\n")
 ok, err = pcall(snapshot, text, state .. "/cidrs", state .. "/routers")
 assert(not ok and tostring(err):find("IPv4 subnet mask", 1, true))
