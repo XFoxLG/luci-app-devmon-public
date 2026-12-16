@@ -47,6 +47,7 @@ EOF
 : > "$SOURCE"
 
 run_poll() {
+    printf 'dpi-router-smoke: main poll\n' >&2
     DEVMON_DPI_DIR="$STATE" \
     DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$CT" \
@@ -116,6 +117,7 @@ printf '%s\n' "$status" | grep -q '"exact_ebpf":false'
 printf '%s\n' "$status" | grep -q '"detail_history_budget":16777216'
 printf '%s\n' "$status" | grep -q '"domain_history_budget":8388608'
 
+printf 'dpi-router-smoke: main archive flush\n' >&2
 DEVMON_DPI_DIR="$STATE" DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$CT" DEVMON_DNS_MAP="$MAP" DEVMON_DOMAIN_SOURCE="$SOURCE" \
     DEVMON_DETAIL_DIR="$DETAIL" DEVMON_DOMAIN_DIR="$DOMAIN" \
@@ -131,6 +133,7 @@ awk -F '\t' '
 # Router-side month carry recovery uses only BusyBox and Lua.
 printf '192.0.2.1\tipv4\tHTTP\t10\t20\tobserved\n' > "$DETAIL/2026-11-01.tsv"
 printf '192.0.2.1\tipv4\tHTTP\t30\t40\tobserved\n' > "$DETAIL/2026-11-02.tsv"
+printf 'dpi-router-smoke: retention flush\n' >&2
 DEVMON_DPI_DIR="$STATE" DEVMON_DETAIL_DIR="$DETAIL" DEVMON_DOMAIN_DIR="$DOMAIN" \
 DEVMON_SUMMARY_DIR="$SUMMARY" DEVMON_DOMAIN_SUMMARY_DIR="$DOMAIN_SUMMARY" \
 DEVMON_DPI_RETENTION_DAYS=1 DEVMON_DPI_MIN_FREE_KB=0 DEVMON_DPI_BUDGET_FILE="$BUDGET" \
@@ -204,6 +207,7 @@ shift
 . "$product"
 EOF
 run_day() {
+    printf 'dpi-router-smoke: day poll/flush %s\n' "$*" >&2
     DEVMON_DPI_DIR="$DAY_STATE" DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$DAY_CT" DEVMON_DNS_MAP="$MAP" \
     DEVMON_DOMAIN_SOURCE="$WORK/day-source" \
@@ -358,6 +362,7 @@ shift
 . "$product"
 EOF
 run_increment() {
+    printf 'dpi-router-smoke: increment poll/flush %s\n' "$*" >&2
     DEVMON_DPI_DIR="$INC_STATE" DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$INC_CT" DEVMON_DNS_MAP="$MAP" DEVMON_DOMAIN_SOURCE="$INC_SOURCE" \
     DEVMON_DETAIL_DIR="$WORK/inc-detail" DEVMON_DOMAIN_DIR="$WORK/inc-domain" \
