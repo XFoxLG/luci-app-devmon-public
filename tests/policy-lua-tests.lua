@@ -354,7 +354,7 @@ check_equal(morning_kinds.S[1], "S\t2\t1\t0", "summary counts one active")
 -- queue the rule owns.
 local range_kinds, range_output = run_plan({
     "T\t0\t1",
-    "R\t0\t1\t198.51.100.10-192.0.2.200\t8000\t0\t0\t00:00\t00:00\t0\trange",
+    "R\t0\t1\t192.0.2.10-192.0.2.200\t8000\t0\t0\t00:00\t00:00\t0\trange",
 }, "net", POOL)
 check(#range_kinds.Q > 1, "range rule expands to several queue marks", #range_kinds.Q)
 local all_same_queue = true
