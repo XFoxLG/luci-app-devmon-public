@@ -1127,7 +1127,7 @@ env $STATS_ENV DEVMON_STATS_FLUSH_INTERVAL=0 sh "$SCRIPT" fold "$day1" "$WORK/de
 grep -q '^192.0.2.10 2000 1000$' "$USAGE/$day1_name.tsv" \
     || fail "day file content wrong: $(cat "$USAGE/$day1_name.tsv")"
 
-printf '192.0.2.10 tx 500\n198.51.100.11 rx 60\n' > "$WORK/delta2.txt"
+printf '192.0.2.10 tx 500\n192.0.2.11 rx 60\n' > "$WORK/delta2.txt"
 env $STATS_ENV DEVMON_STATS_FLUSH_INTERVAL=0 sh "$SCRIPT" fold "$day1" "$WORK/delta2.txt" \
     || fail "second fold exited non-zero"
 # The flush stamps wall-clock time, and the synthetic fold epoch above is
