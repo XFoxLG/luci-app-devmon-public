@@ -589,7 +589,7 @@ do
     reset({
         rule_opts({ name = "grp", target = "203.0.113.0/24" }),
         rule_opts({ name = "a", device_id = "mac:001122102001" }),
-        rule_opts({ name = "b", device_id = "mac:001122102001" }),
+        rule_opts({ name = "b", device_id = "mac:ffeeddccbbaa" }),
     })
     HTTP.form.action = "unblock"
     HTTP.form.device_id = "mac:001122102001"
@@ -598,15 +598,15 @@ do
     check(out:find('"saved":true', 1, true) ~= nil, "9: saved", out)
     check(CURRENT_UCI:rule_count() == 2, "9: two rules left",
         CURRENT_UCI:rule_count())
-    local kept_b, kept_group, kept_a = false, false, false
+    local kept_other, kept_group, kept_target = false, false, false
     for _, s in ipairs(CURRENT_UCI:rules()) do
-        if s.device_id == "mac:001122102001" then kept_b = true end
+        if s.device_id == "mac:ffeeddccbbaa" then kept_other = true end
         if s.target == "203.0.113.0/24" then kept_group = true end
-        if s.device_id == "mac:001122102001" then kept_a = true end
+        if s.device_id == "mac:001122102001" then kept_target = true end
     end
-    check(kept_b, "9: other device kept")
+    check(kept_other, "9: other device kept")
     check(kept_group, "9: group rule kept")
-    check(not kept_a, "9: target device removed")
+    check(not kept_target, "9: target device removed")
 end
 
 -- 10. A 33rd device rule is refused instead of silently dropped.
@@ -1960,13 +1960,13 @@ do
     local ok, err = pcall(mod.action_stats_backup)
     local backup = HTTP.output()
     _DECODED_BACKUP = {format="devmon-usage-backup", version=1,
-        checksum_algorithm="adler32-v1", checksum="b9f908b9",
+        checksum_algorithm="adler32-v1", checksum="a801084b",
         files={{path=path, rows={row}}}}
     HTTP.reset(); HTTP.form.token="test_csrf_value"; HTTP.form.payload="{}"
     local restored, restore_err = pcall(mod.action_stats_restore)
     string.format = native_format
     check(ok, "42: high-bit backup checksum on 32-bit Lua", err)
-    check(backup:find('"checksum":"b9f908b9"', 1, true) ~= nil,
+    check(backup:find('"checksum":"a801084b"', 1, true) ~= nil,
         "42: checksum matches independent Adler-32 vector")
     check(restored, "42: high-bit restore checksum on 32-bit Lua", restore_err)
     check(HTTP.output():find('"saved":true', 1, true) ~= nil,
@@ -2102,7 +2102,7 @@ end
 -- Every eligible block contributes provenance before kernel selector dedup.
 do
     reset({
-        rule_opts({device_id="mac:001122102001"}),
+        rule_opts({device_id="mac:020000100001"}),
         rule_opts({target="192.0.2.10"}),
         rule_opts({target="192.0.2.10", enable="0"}),
         rule_opts({target="192.0.2.10", time_start="00:00", time_end="23:59", days="8"}),
@@ -2271,13 +2271,13 @@ do
     for _, invalid in ipairs({"", "2026-02-30\n"}) do
         dpi_day_text = invalid
         HTTP.reset(); mod.action_usage()
-        check(HTTP.output():find('"detail_error":"detail-syntheticservice-1"',1,true),
+        check(HTTP.output():find('"detail_error":"detail-live-day-invalid"',1,true),
             "DPI day: invalid marker display is explicit", HTTP.output())
     end
     dpi_day_text = nil
     HTTP.reset(); HTTP.form.kind, HTTP.form.format = "domains", "json"
     mod.action_stats_export()
-    check(HTTP.code == 500 and HTTP.output():find('detail-syntheticservice-1',1,true),
+    check(HTTP.code == 500 and HTTP.output():find('detail-live-day-missing',1,true),
         "DPI day: missing marker cannot guess from stats", HTTP.output())
     dpi_day_text = "2026-12-08\n"
     local previous_open = io.open
@@ -2292,7 +2292,7 @@ do
     HTTP.reset(); HTTP.form.kind, HTTP.form.format = "domains", "json"
     mod.action_stats_export()
     io.open = previous_open
-    check(HTTP.output():find('"complete":false,"error":"detail-syntheticservice-1"',1,true),
+    check(HTTP.output():find('"complete":false,"error":"detail-live-day-changed"',1,true),
         "DPI day: rollover during export is explicit", HTTP.output())
 end
 
