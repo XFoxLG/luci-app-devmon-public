@@ -296,8 +296,15 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
     }
     case "$stage" in
         withdraw)
-            [ "$(cat "$DAY_STATE/today.day")" = "$DAY_OLD" ] || {
-                echo "FAIL: withdraw changed the published day to $(cat "$DAY_STATE/today.day")" >&2
+            [ -f "$DAY_STATE/today.day" ] || {
+                echo "FAIL: withdraw left the published day marker missing" >&2
+                ls -la "$DAY_STATE" >&2
+                exit 1
+            }
+            actual_day=$(cat "$DAY_STATE/today.day")
+            [ "$actual_day" = "$DAY_OLD" ] || {
+                echo "FAIL: withdraw changed the published day to $actual_day" >&2
+                ls -la "$DAY_STATE" >&2
                 exit 1
             }
             grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_STATE/protocols.tsv" || {
@@ -314,18 +321,56 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
             grep -q day-publication-pending "$WORK/day-pending-flush.err" ;;
     esac
     unset DEVMON_TEST_DAY_FAIL_MOVE DEVMON_TEST_DAY_FAIL_DELETE
+    printf 'dpi-router-smoke: day %s retry without conntrack snapshot\n' "$stage" >&2
     mv "$DAY_CT" "$WORK/day-ct.saved"
-    if run_day poll "$WANTED" 2>"$WORK/day-retry.err"; then exit 1; fi
-    grep -q snapshot-failed "$WORK/day-retry.err"
-    [ "$(cat "$DAY_STATE/today.day")" = "$DAY_NEW" ]
-    [ ! -f "$DAY_STATE/today.day.pending" ]
-    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv"
-    grep -qx '192.0.2.10|carry-day.test 19 23' "$DAY_STATE/domains.tsv"
-    grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_DETAIL/$DAY_OLD.tsv"
-    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv"
+    if run_day poll "$WANTED" 2>"$WORK/day-retry.err"; then
+        echo "FAIL: day $stage retry unexpectedly succeeded without conntrack snapshot" >&2
+        exit 1
+    fi
+    grep -q snapshot-failed "$WORK/day-retry.err" || {
+        echo "FAIL: day $stage retry did not report snapshot-failed" >&2
+        cat "$WORK/day-retry.err" >&2
+        exit 1
+    }
+    actual_day=$(cat "$DAY_STATE/today.day" 2>/dev/null || true)
+    [ "$actual_day" = "$DAY_NEW" ] || {
+        echo "FAIL: day $stage retry published '$actual_day', expected '$DAY_NEW'" >&2
+        ls -la "$DAY_STATE" >&2
+        exit 1
+    }
+    [ ! -f "$DAY_STATE/today.day.pending" ] || {
+        echo "FAIL: day $stage retry left the pending receipt" >&2
+        ls -la "$DAY_STATE" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv" || {
+        echo "FAIL: day $stage retry lost the protocol carry" >&2
+        cat "$DAY_STATE/protocols.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10|carry-day.test 19 23' "$DAY_STATE/domains.tsv" || {
+        echo "FAIL: day $stage retry lost the domain carry" >&2
+        cat "$DAY_STATE/domains.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_DETAIL/$DAY_OLD.tsv" || {
+        echo "FAIL: day $stage retry changed the old-day archive" >&2
+        cat "$DAY_DETAIL/$DAY_OLD.tsv" >&2
+        exit 1
+    }
+    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" || {
+        echo "FAIL: day $stage retry changed the conntrack baseline" >&2
+        diff -u "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" >&2 || :
+        exit 1
+    }
+    printf 'dpi-router-smoke: day %s retry with recovered conntrack snapshot\n' "$stage" >&2
     mv "$WORK/day-ct.saved" "$DAY_CT"
     run_day poll "$WANTED"
-    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv"
+    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv" || {
+        printf "FAIL: day %s repeated snapshot changed the protocol carry\n" "$stage" >&2
+        cat "$DAY_STATE/protocols.tsv" >&2
+        exit 1
+    }
 done
 
 # Healthy delta polls sort only their delta apps. Every generated aggregate is
