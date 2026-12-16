@@ -53,7 +53,7 @@ run_storage_regressions() {
     spub_target1="$spub_usage1/$spub_day.tsv"
     mkdir -p "$spub_stats1" "$spub_usage1"
     printf '192.0.2.10 4294967296 3069253071\n' > "$spub_target1"
-    printf '192.0.2.10 rx 9\n198.51.100.10 tx 7\n' > "$spub_work/delta.txt"
+    printf '192.0.2.10 rx 9\n192.0.2.10 tx 7\n' > "$spub_work/delta.txt"
 
     env DEVMON_STATS_DIR="$spub_stats1" DEVMON_USAGE_DIR="$spub_usage1" \
         DEVMON_STATS_FLUSH_INTERVAL=0 \
