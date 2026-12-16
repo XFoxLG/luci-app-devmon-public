@@ -163,7 +163,6 @@ write_results() {
 start_watch() {
     directory="$1"; ping_mode="$2"; login="$3"; codes="$4"; policy="${5:-0}"; proxy="${6:-0}"
     mkdir -p "$directory"
-    write_results "$directory" 1 "$login" "$codes" "$policy" "$proxy"
     # Assign in the launching shell. Native Windows env spawns an extra process;
     # killing its PID would leave the actual watcher alive after wait returned.
     DEVMON_WATCH_DIR="$directory" DEVMON_UPTIME="$WORK/uptime" DEVMON_BOOT_FILE="$WORK/boot" \
@@ -193,6 +192,17 @@ start_watch() {
         sleep 1
     done
     WATCH_PID=$(cat "$directory/watch.pid")
+    watch_status_wait=0
+    while [ ! -s "$directory/status.json" ]; do
+        [ "$watch_status_wait" -lt 10 ] || {
+            cat "$directory/err" 2>/dev/null || :
+            echo 'FAIL: watcher did not publish its initial status' >&2
+            return 1
+        }
+        watch_status_wait=$((watch_status_wait + 1))
+        sleep 1
+    done
+    write_results "$directory" 1 "$login" "$codes" "$policy" "$proxy"
 }
 wait_state() {
     directory="$1"; wanted="$2"; max_ticks="${3:-35}"
