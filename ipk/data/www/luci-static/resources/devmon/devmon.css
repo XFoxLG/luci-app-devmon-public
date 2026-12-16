@@ -1,0 +1,170 @@
+/* luci-app-devmon - scoped styles for the device monitor page.
+   Designed to coexist with LuCI themes (incl. Argon): text colors inherit
+   from the theme, plugin surfaces use translucent layers, and status colors
+   are provided for light and dark schemes. All selectors are devmon-scoped. */
+
+#devmon-root {
+    --dv-surface: rgba(127, 127, 127, 0.07);
+    --dv-border: rgba(127, 127, 127, 0.32);
+    --dv-border-strong: rgba(127, 127, 127, 0.5);
+    --dv-ok: #1b6e2a;
+    --dv-warn: #8a5300;
+    --dv-err: #b3261e;
+    --dv-accent: #514292;
+    --dv-focus: #514292;
+    --dv-muted: rgba(0, 0, 0, 0.62);
+    font-variant-numeric: tabular-nums;
+}
+#devmon-root,
+#devmon-root * { box-sizing: border-box; }
+
+@media (prefers-color-scheme: dark) {
+    #devmon-root {
+        --dv-surface: rgba(255, 255, 255, 0.06);
+        --dv-border: rgba(255, 255, 255, 0.24);
+        --dv-border-strong: rgba(255, 255, 255, 0.4);
+        --dv-ok: #7fd98a;
+        --dv-warn: #e9b66b;
+        --dv-err: #f4988f;
+        --dv-accent: #b8aff4;
+        --dv-focus: #b8aff4;
+        --dv-muted: rgba(255, 255, 255, 0.66);
+    }
+}
+/* Argon and other themes toggle dark mode via a class; match broadly without
+   touching theme-owned selectors. */
+body[class*="dark"] #devmon-root,
+html[class*="dark"] #devmon-root,
+body.theme-dark #devmon-root {
+    --dv-surface: rgba(255, 255, 255, 0.06);
+    --dv-border: rgba(255, 255, 255, 0.24);
+    --dv-border-strong: rgba(255, 255, 255, 0.4);
+    --dv-ok: #7fd98a;
+    --dv-warn: #e9b66b;
+    --dv-err: #f4988f;
+    --dv-accent: #b8aff4;
+    --dv-focus: #b8aff4;
+    --dv-muted: rgba(255, 255, 255, 0.66);
+}
+
+#devmon-root { color: inherit; font-size: 0.875rem; }
+#devmon-root h2 { margin: 0 0 8px 0; font-size: 1.25rem; }
+#devmon-root h3 { margin: 4px 0; font-size: 1rem; }
+.devmon-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.devmon-heading a { color: var(--dv-accent); text-decoration: underline; }
+
+#devmon-root :focus-visible {
+    outline: 2px solid var(--dv-focus);
+    outline-offset: 1px;
+}
+
+/* ---- status strip ---- */
+.devmon-strip {
+    display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline;
+    padding: 8px 10px; margin: 8px 0;
+    border: 1px solid var(--dv-border); border-radius: 8px;
+    background: var(--dv-surface);
+}
+.devmon-strip .devmon-chip { white-space: nowrap; }
+.devmon-chip .devmon-chip-label { color: var(--dv-muted); margin-right: 4px; }
+.devmon-state-ok { color: var(--dv-ok); font-weight: 600; }
+.devmon-state-warn { color: var(--dv-warn); font-weight: 600; }
+.devmon-state-err { color: var(--dv-err); font-weight: 600; }
+.devmon-state-idle { color: var(--dv-muted); }
+.devmon-banner {
+    display: none; margin: 8px 0; padding: 8px 10px; border-radius: 8px;
+    border: 1px solid var(--dv-err); color: var(--dv-err); font-weight: 600;
+}
+.devmon-banner.devmon-show { display: block; }
+.devmon-banner.devmon-info { border-color: var(--dv-border-strong); color: inherit; font-weight: 400; }
+
+/* ---- toolbar / tabs ---- */
+.devmon-toolbar {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0;
+}
+.devmon-toolbar label { color: var(--dv-muted); }
+.devmon-toolbar input[type="search"],
+.devmon-toolbar input[type="number"],
+.devmon-toolbar select {
+    min-height: 32px; padding: 4px 8px; border-radius: 6px;
+    border: 1px solid var(--dv-border-strong); background: transparent; color: inherit;
+}
+.devmon-toolbar input[type="search"] { min-width: 200px; }
+.devmon-toolbar input[type="number"] { width: 8.5em; }
+#devmon-root button {
+    min-height: 32px; padding: 4px 12px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--dv-border-strong); background: var(--dv-surface); color: inherit;
+}
+#devmon-root button[aria-pressed="true"] { border-color: var(--dv-accent); font-weight: 600; }
+#devmon-root button:disabled { opacity: 0.6; cursor: default; }
+.devmon-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 12px 0 4px 0; border-bottom: 1px solid var(--dv-border); }
+.devmon-tabs button {
+    border: 1px solid transparent; border-bottom: none; border-radius: 8px 8px 0 0;
+    background: transparent; min-width: 88px;
+}
+.devmon-tabs button[aria-selected="true"] {
+    border-color: var(--dv-border); background: var(--dv-surface); font-weight: 600;
+}
+.devmon-tabpanel[hidden] { display: none; }
+
+/* ---- tables ---- */
+.devmon-table-scroll { max-width: 100%; overflow-x: auto; }
+.devmon-toolbar > * { max-width: 100%; }
+.devmon-toolbar select, .devmon-toolbar input[type="file"] { min-width: 0; }
+.devmon-strip .devmon-chip { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.devmon-table { width: 100%; border-collapse: collapse; }
+.devmon-table th, .devmon-table td {
+    padding: 6px 10px; border-bottom: 1px solid var(--dv-border); text-align: left;
+}
+.devmon-table th { color: var(--dv-muted); font-weight: 600; font-size: 0.8125rem; }
+.devmon-table td.num, .devmon-table th.num { text-align: right; }
+.devmon-table .devmon-sub { color: var(--dv-muted); font-size: 0.8125rem; }
+.devmon-table tbody tr.devmon-detail-row > td {
+    background: var(--dv-surface); border-bottom: 1px solid var(--dv-border-strong);
+}
+.devmon-detail-grid { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 4px 0; }
+.devmon-detail-grid div { min-width: 160px; }
+.devmon-detail-grid .devmon-k { color: var(--dv-muted); margin-right: 4px; }
+
+/* ---- notices / events ---- */
+.devmon-notices { list-style: none; margin: 0; padding: 0; max-height: 260px; overflow-y: auto; }
+.devmon-notices li { padding: 5px 2px; border-bottom: 1px dashed var(--dv-border); }
+.devmon-notices .devmon-notice-time { color: var(--dv-muted); margin-right: 8px; }
+.devmon-visually-hidden {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+.devmon-foot { color: var(--dv-muted); margin: 8px 0 16px 0; }
+
+/* ---- capacity ledger card (policy tab) ---- */
+.devmon-capacity-card {
+    margin: 10px 0 8px 0; padding: 10px 12px;
+    border: 1px solid var(--dv-border); border-radius: 8px;
+    background: var(--dv-surface);
+}
+.devmon-capacity-head {
+    display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline;
+}
+.devmon-capacity-card .devmon-sub { color: var(--dv-muted); font-size: 0.8125rem; }
+.devmon-bars {
+    display: flex; align-items: flex-end; gap: 2px;
+    height: 64px; margin: 8px 0 4px 0;
+}
+.devmon-bars .devmon-bar {
+    flex: 1 1 0; min-width: 3px; height: 2px;
+    border-radius: 2px 2px 0 0;
+    background: var(--dv-accent); opacity: 0.85;
+}
+.devmon-bars .devmon-bar.devmon-bar-empty { background: var(--dv-border); opacity: 0.5; }
+
+/* ---- compact layout for phones (single semantic table, fewer columns) ---- */
+@media (max-width: 719px) {
+    #devmon-root { font-size: 1rem; }
+    #devmon-root button, #devmon-root input[type="search"], #devmon-root select { min-height: 44px; }
+    .devmon-toolbar input[type="search"] { min-width: 140px; flex: 1 1 140px; }
+    .devmon-table th, .devmon-table td { padding: 7px 8px; }
+    .devmon-col-sm-hide { display: none; }
+}
+@media (max-width: 379px) {
+    .devmon-col-xs-hide { display: none; }
+}

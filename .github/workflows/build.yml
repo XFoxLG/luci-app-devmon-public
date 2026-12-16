@@ -1,0 +1,359 @@
+name: build
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*.*.*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install check tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            busybox-static lua5.1 gcc binutils file zstd qemu-user
+
+      - name: Executable bits on shipped scripts
+        run: |
+          # The ipk build marks the shipped executables 0755. A Linux checkout
+          # instead materialises the git index mode, and the block engine
+          # refuses to run a resolver that is not executable — so a committed
+          # 0644 bit breaks the behavior suite in a confusing way (fixed for
+          # an earlier release). Fail fast, by name, before any test runs.
+          fail=0
+          for f in \
+            ipk/data/etc/init.d/devmon \
+            ipk/data/etc/hotplug.d/net/50-devmon-shape \
+            ipk/control/postinst \
+            ipk/control/prerm \
+            ipk/data/usr/bin/devmon-capacity.sh \
+            ipk/data/usr/bin/devmon-collect.sh \
+            ipk/data/usr/bin/devmon-dpi.sh \
+            ipk/data/usr/bin/devmon-fast-rtt.sh \
+            ipk/data/usr/bin/devmon-identity.sh \
+            ipk/data/usr/bin/devmon-autorate.sh \
+            ipk/data/usr/bin/devmon-net.sh \
+            ipk/data/usr/bin/devmon-policy.sh \
+            ipk/data/usr/bin/devmon-sqm.sh \
+            ipk/data/usr/bin/devmon-stats.sh \
+            ipk/data/usr/bin/devmon-watch.sh \
+            ipk/data/usr/bin/devmon-wan-capture.sh \
+            ipk/data/usr/libexec/devmon/devmon-runtime; do
+            [ -x "$f" ] || { echo "NOT EXECUTABLE IN CHECKOUT: $f"; fail=1; }
+          done
+          [ "$fail" -eq 0 ]
+
+      - name: Shell syntax check (BusyBox ash)
+        run: |
+          # Every shipped or test script, discovered rather than listed: the
+          # old hard-coded five missed devmon-policy.sh, devmon-sqm.sh and
+          # devmon-identity.sh entirely, so a syntax error in the block engine
+          # or the shaper could reach a release with a green pipeline.
+          fail=0
+          # postinst/prerm carry no .sh suffix, and the init script and hotplug
+          # hook are extension-less, so they are named explicitly.
+          files=$(find ipk/data tests tools -name '*.sh' -o \
+                       -path 'ipk/data/etc/init.d/*' -o \
+                       -path 'ipk/data/etc/hotplug.d/net/*' -o \
+                       -path 'ipk/data/usr/libexec/devmon/devmon-runtime')
+          files="$files ipk/control/postinst ipk/control/prerm"
+          for f in $(printf '%s\n' $files | sort); do
+            busybox ash -n "$f" || { echo "SYNTAX FAIL: $f"; fail=1; }
+          done
+          [ "$fail" -eq 0 ]
+
+      - name: Build native runtime helpers
+        run: |
+          # Ubuntu's MIPS glibc compiler ships hard-float libraries. Merely
+          # adding -msoft-float cannot make those libraries compatible with
+          # MIPS target. Use the matching official OpenWrt musl toolchains instead.
+          build_runtime() {
+            target="$1"
+            arch="$2"
+            triplet="$3"
+            checksum="$4"
+            flags="$5"
+            archive="openwrt-toolchain-24.10.0-${target//\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+            root="$RUNNER_TEMP/devmon-toolchain-$arch"
+            mkdir -p "$root"
+            curl --fail --location --retry 2 \
+              "https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive" \
+              --output "$root/$archive"
+            printf '%s  %s\n' "$checksum" "$root/$archive" | sha256sum --check -
+            tar --zstd -xf "$root/$archive" -C "$root"
+            compiler=$(find "$root" -name "$triplet-gcc" -print -quit)
+            [ -n "$compiler" ] && [ -x "$compiler" ]
+            export STAGING_DIR="$(dirname "$(dirname "$compiler")")"
+            "$compiler" -dumpmachine
+            "$compiler" -print-sysroot
+            printf '' | "$compiler" -E -Wp,-v -x c - >/dev/null
+            make -C native \
+              OUT="$PWD/ipk/data/usr/libexec/devmon/devmon-runtime-$arch" \
+              CC="$compiler" CFLAGS="$flags" LDFLAGS="-static -s"
+          }
+          build_runtime ramips/mt7621 mipsel mipsel-openwrt-linux-musl \
+            4db9eab44279ef9c7111ebf5050041846488395f458b9ca9ab18ad1989ab08dd \
+            "-O2 -march=mips32r2 -msoft-float"
+          build_runtime mediatek/filogic aarch64 aarch64-openwrt-linux-musl \
+            dffe1185b5b49744aeb86015bd378a9c462bfa23d058bcc5ed90440b9f534f8a \
+            "-O2 -march=armv8-a -mtune=cortex-a53"
+          file ipk/data/usr/libexec/devmon/devmon-runtime-*
+          readelf -h ipk/data/usr/libexec/devmon/devmon-runtime-mipsel \
+            | grep -q 'Machine:.*MIPS'
+          readelf -A ipk/data/usr/libexec/devmon/devmon-runtime-mipsel \
+            | grep -Eq 'FP ABI:.*Soft float'
+          readelf -h ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 \
+            | grep -q 'Machine:.*AArch64'
+          if readelf -l ipk/data/usr/libexec/devmon/devmon-runtime-mipsel \
+              | grep -q 'INTERP'; then
+            echo "mipsel runtime is dynamically linked" >&2
+            exit 1
+          fi
+          if readelf -l ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 \
+              | grep -q 'INTERP'; then
+            echo "aarch64 runtime is dynamically linked" >&2
+            exit 1
+          fi
+          # Exercise the shipped code, including a MIPS CPU without an FPU.
+          qemu-mipsel -cpu 24Kc ipk/data/usr/libexec/devmon/devmon-runtime-mipsel mono-ms
+          qemu-mipsel -cpu 24Kc ipk/data/usr/libexec/devmon/devmon-runtime-mipsel sleep-ms 1
+          qemu-aarch64 ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 mono-ms
+          qemu-aarch64 ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 sleep-ms 1
+
+      - name: Lua parse check (5.1)
+        run: |
+          # Every Lua file in the package, not just the two that used to be
+          # named: identity.lua and policy.lua are load-bearing and were never
+          # parsed by CI.
+          fail=0
+          for f in $(find ipk/data/usr/lib/lua -name '*.lua' | sort); do
+            lua5.1 -e "assert(loadfile('$f'))" || { echo "LUA PARSE FAIL: $f"; fail=1; }
+          done
+          for f in $(find tests -name '*.lua' | sort); do
+            lua5.1 -e "assert(loadfile('$f'))" || { echo "LUA PARSE FAIL: $f"; fail=1; }
+          done
+          for f in $(find tools -name '*.lua' | sort); do
+            lua5.1 -e "assert(loadfile('$f'))" || { echo "LUA PARSE FAIL: $f"; fail=1; }
+          done
+          [ "$fail" -eq 0 ]
+
+      - name: Python syntax check
+        run: |
+          # Acceptance and probe helpers run outside the package, so a syntax
+          # error cannot be caught by packaging. Compile every tracked Python
+          # source without executing router or network code.
+          python3 -m py_compile build-ipk.py $(find tools tests -name '*.py' ! -path '*/__pycache__/*')
+
+      - name: Behavior tests (stubs + fixtures)
+        run: |
+          # The lifecycle fixture executes the copied rc.common through an
+          # absolute BusyBox path. When the parent shell itself is `busybox ash`,
+          # some ash builds report only the applet name from `command -v`, which
+          # is not an executable filesystem path for the child fixture.
+          export DEVMON_TEST_BUSYBOX="$(type -P busybox)"
+          [ -x "$DEVMON_TEST_BUSYBOX" ]
+          node --check ipk/data/www/luci-static/resources/devmon/devmon.js
+          node --version
+          busybox ash tests/run-tests.sh
+
+      - name: Build and self-verify ipk
+        run: python3 build-ipk.py
+
+      - name: Compute checksums
+        run: |
+          rm -rf ci-assets
+          mkdir ci-assets
+          cp dist/*.ipk tools/*.ps1 ci-assets/
+          (
+            cd ci-assets
+            sha256sum *.ipk *.ps1 > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Upload ipk artifact
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: luci-app-devmon-ipk
+          retention-days: 7
+          path: |
+            ci-assets/*.ipk
+            ci-assets/SHA256SUMS.txt
+            ci-assets/*.ps1
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build, windows-compat]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Install release build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            busybox-static lua5.1 gcc binutils file zstd qemu-user jq
+
+      - name: Build native runtime helpers
+        run: |
+          build_runtime() {
+            target="$1"
+            arch="$2"
+            triplet="$3"
+            checksum="$4"
+            flags="$5"
+            archive="openwrt-toolchain-24.10.0-${target//\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
+            root="$RUNNER_TEMP/devmon-toolchain-$arch"
+            mkdir -p "$root"
+            curl --fail --location --retry 2 \
+              "https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive" \
+              --output "$root/$archive"
+            printf '%s  %s\n' "$checksum" "$root/$archive" | sha256sum --check -
+            tar --zstd -xf "$root/$archive" -C "$root"
+            compiler=$(find "$root" -name "$triplet-gcc" -print -quit)
+            [ -n "$compiler" ] && [ -x "$compiler" ]
+            export STAGING_DIR="$(dirname "$(dirname "$compiler")")"
+            "$compiler" -dumpmachine
+            "$compiler" -print-sysroot
+            printf '' | "$compiler" -E -Wp,-v -x c - >/dev/null
+            make -C native \
+              OUT="$PWD/ipk/data/usr/libexec/devmon/devmon-runtime-$arch" \
+              CC="$compiler" CFLAGS="$flags" LDFLAGS="-static -s"
+          }
+          build_runtime ramips/mt7621 mipsel mipsel-openwrt-linux-musl \
+            4db9eab44279ef9c7111ebf5050041846488395f458b9ca9ab18ad1989ab08dd \
+            "-O2 -march=mips32r2 -msoft-float"
+          build_runtime mediatek/filogic aarch64 aarch64-openwrt-linux-musl \
+            dffe1185b5b49744aeb86015bd378a9c462bfa23d058bcc5ed90440b9f534f8a \
+            "-O2 -march=armv8-a -mtune=cortex-a53"
+          file ipk/data/usr/libexec/devmon/devmon-runtime-*
+          readelf -h ipk/data/usr/libexec/devmon/devmon-runtime-mipsel \
+            | grep -q 'Machine:.*MIPS'
+          readelf -A ipk/data/usr/libexec/devmon/devmon-runtime-mipsel \
+            | grep -Eq 'FP ABI:.*Soft float'
+          readelf -h ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 \
+            | grep -q 'Machine:.*AArch64'
+          if readelf -l ipk/data/usr/libexec/devmon/devmon-runtime-mipsel \
+              | grep -q 'INTERP'; then
+            echo "mipsel runtime is dynamically linked" >&2
+            exit 1
+          fi
+          if readelf -l ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 \
+              | grep -q 'INTERP'; then
+            echo "aarch64 runtime is dynamically linked" >&2
+            exit 1
+          fi
+          qemu-mipsel -cpu 24Kc ipk/data/usr/libexec/devmon/devmon-runtime-mipsel mono-ms
+          qemu-mipsel -cpu 24Kc ipk/data/usr/libexec/devmon/devmon-runtime-mipsel sleep-ms 1
+          qemu-aarch64 ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 mono-ms
+          qemu-aarch64 ipk/data/usr/libexec/devmon/devmon-runtime-aarch64 sleep-ms 1
+
+      - name: Build and self-verify release ipk
+        run: python3 build-ipk.py
+
+      - name: Stage release assets and verify checksums
+        run: |
+          rm -rf release-assets
+          mkdir release-assets
+          cp dist/*.ipk tools/*.ps1 release-assets/
+          (
+            cd release-assets
+            sha256sum *.ipk *.ps1 > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+
+      - name: Attach files to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.ipk
+            release-assets/*.ps1
+            release-assets/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Download published release assets and verify checksums
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          release_json="$RUNNER_TEMP/devmon-release.json"
+          asset_list="$RUNNER_TEMP/devmon-release-assets.tsv"
+          download_dir="$RUNNER_TEMP/devmon-release-assets"
+          mkdir -p "$download_dir"
+          curl --fail --location --retry 2 \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
+            --output "$release_json"
+          jq -r '.assets[] | [.name, .browser_download_url] | @tsv' \
+            "$release_json" > "$asset_list"
+          while IFS=$'\t' read -r name url; do
+            case "$name" in
+              SHA256SUMS.txt|*.ipk|*.ps1) ;;
+              *) continue ;;
+            esac
+            curl --fail --location --retry 2 \
+              --header "Accept: application/octet-stream" \
+              --header "Authorization: Bearer $GITHUB_TOKEN" \
+              "$url" --output "$download_dir/$(basename "$name")"
+          done < "$asset_list"
+          test -f "$download_dir/SHA256SUMS.txt"
+          (
+            cd "$download_dir"
+            sha256sum -c SHA256SUMS.txt
+          )
+
+  windows-compat:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Windows PowerShell 5.1 runtime
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5) { Write-Error 'Expected Windows PowerShell 5.1'; exit 1 }
+
+      - name: Parse check (PS 5.1)
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem tools -Filter *.ps1 | ForEach-Object {
+            $errs = $null
+            [System.Management.Automation.PSParser]::Tokenize(
+              (Get-Content -Raw -LiteralPath $_.FullName), [ref]$errs
+            ) | Out-Null
+            if ($errs.Count -gt 0) {
+              $failed = $true
+              Write-Host "PS 5.1 PARSE FAIL: $($_.Name)"
+              $errs | ForEach-Object { Write-Host $_.Message }
+            }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Offline self test
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File tools/devmon-client-probe.ps1 -SelfTest
+
+      - name: Session experiment self tests (loopback only)
+        shell: powershell
+        run: python tests/session-load-tests.py
+
+      - name: Manual evidence UI regression
+        shell: powershell
+        run: node tests/manual-mark-ui-tests.js

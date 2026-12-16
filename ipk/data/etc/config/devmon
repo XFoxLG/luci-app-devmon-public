@@ -1,0 +1,240 @@
+config main 'main'
+        option interval '3'
+        option enable_rates '1'
+        option threshold_conn '300'
+        option max_rules '64'
+        # Per-device traffic accounting (devmon-stats.sh): this is what answers
+        # "how much did each device use today / this month", the job nlbwmon
+        # used to do on other routers. Counters live on the tc layer because the
+        # hardware offload forwards bulk flows past netfilter. It is active only under
+        # engine=net and falls back to the netfilter chain automatically.
+        option stats_enable '1'
+        # auto currently selects the tc total counter and the optional
+        # conntrack-visible classifier. disabled releases all accounting
+        # kernel objects. A future exact eBPF backend can be selected without
+        # changing the ledger or UI formats.
+        option stats_backend 'auto'
+        # Protocol/application classification is opt-in because its coverage
+        # depends on HNAT and its conntrack scan has a measurable cost.
+        option stats_protocol_enabled '0'
+        option stats_domain_history '1'
+        option stats_detail_topn '50'
+        option stats_detail_flush_interval '3600'
+        option stats_detail_retention_days '90'
+        # Worst-case cadence for flushing the live (tmpfs) totals into
+        # /etc/devmon/usage. The flash copy is only rewritten when its content
+        # actually changed, so an idle day costs reads, not writes.
+        option stats_flush_interval '900'
+        # Day files kept before the oldest are pruned (one small TSV per day).
+        option usage_retention_days '90'
+        # Enforcement generation:
+        #   legacy (default, and what an upgrade keeps): the two independent
+        #     engines below, each with its own switch.
+        #   net: one unified reconcile (devmon-net.sh) that owns total shaping,
+        #     blocking, hardware download groups and the established-flow kill
+        #     in a single loop. Download caps in rules become enforceable, and
+        #     blocking a device also stops its running transfers.
+        # Switching requires a service restart, which the UI's toggle performs;
+        # it can always be switched back, and stopping the service releases
+        # every object either generation owns.
+        option engine 'legacy'
+        option wan_if ''
+        # Monitored L2 devices (bridged LAN). Only prefixes on these devices are
+        # treated as managed client space; router/WAN addresses are excluded.
+        list lan_device 'br-lan'
+        # Outage recorder (independent of enable_rates; never touches firewall)
+        option watch_enable '1'
+        option probe_interval '5'
+        option http_interval '12'
+        option confirm_fail '3'
+        option recover_ok '2'
+        option tail_seconds '120'
+        option http_timeout '5'
+        # Empty/missing means no User-Agent header, including curl's default.
+        # A nonempty value explicitly opts into a custom probe identity.
+        option http_user_agent ''
+        option ip_probe_interval '30'
+        option ping_timeout '2'
+        # Plugin-level hard deadline per DNS lookup: works without the busybox
+        # `timeout` applet; a stuck lookup is killed, never left unbounded.
+        option dns_timeout '5'
+        option ram_history_bytes '524288'
+        option ram_history_seconds '600'
+        option event_max_bytes '262144'
+        # Keep a bounded event history while leaving the daily write budget
+        # unchanged for flash wear.
+        option event_max_count '48'
+        option persist_quota_bytes '8388608'
+        option write_budget_24h '2097152'
+        option evidence_dir '/etc/devmon/evidence'
+        # Network targets are intentionally empty. An administrator can add
+        # endpoints appropriate for the local network.
+        option dns_host ''
+        option dns_server ''
+        # Independent HTTP reachability, without DNS or proxy. Any HTTP
+        # response (including 403/404) is reachable; at most two literal IPv4
+        # URLs are probed. This does not prove all Internet paths are usable.
+        # Read-only upstream network-portal fingerprint. The watcher contacts this URL
+        # only when an outage event opens, periodically during the incident,
+        # and once after recovery. It never sends credentials or follows a
+        # login action. The query string is intentionally absent.
+        option portal_probe_url ''
+        option portal_success_url ''
+        option portal_probe_timeout '2'
+        option portal_recheck_seconds '60'
+        # Bounded upstream-path evidence. The watcher adds the current default
+        # gateway at probe time and any administrator-configured IPv4 next hops.
+        # This is not a traceroute or forwarding test: "no reply" only means no
+        # ICMP reply was observed in the configured timeout.
+        option upstream_probe_timeout '1'
+
+# Total-bandwidth shaping (devmon-sqm.sh).
+#
+# Deliberately disabled by default: installing or upgrading the package must
+# never start shaping traffic on its own. Enforcement begins only after this is
+# turned on explicitly.
+#
+# This switch shapes the WHOLE internet connection on the WAN device. Device
+# blocking has its own section below (devmon.block), and the two used to share
+# this switch, which is why "block one device" used to start reshaping
+# everyone's bandwidth as a side effect.
+#
+# Rates are integer kbit/s, which is the unit tc actually consumes. There is no
+# MB/s field on purpose: a decimal input needs floating point to convert, and
+# the truncation involved is how a small positive rate can silently become zero.
+config policy 'policy'
+        option enabled '0'
+        # Shaping topology (devmon-sqm.sh): the WAN device's ingress is
+        # redirected into one ifb whose egress carries a single HTB + fq_codel
+        # shaper for the whole downlink, and the WAN egress carries the uplink
+        # shaper. Total-bandwidth shaping with per-flow fairness is the only
+        # design for hardware-offloaded paths: established flows may bypass
+        # netfilter, so per-device u32 classification cannot see every bulk
+        # flow. The bridge members carry no qdisc.
+        # "auto" is the historical value, kept because the one-time teardown of
+        # a pre-0.9.0 install (member queueds from the retired per-member
+        # design) enumerates bridge members by the same rule.
+        option lan_device 'auto'
+        # The WAN device the shapers attach to. Empty means "resolve from the
+        # default route".
+        option wan_device ''
+        option interval '20'
+        # Total-bandwidth ceilings. Set these below measured link capacity so
+        # the queue forms in fq_codel instead of upstream. This keeps latency
+        # bounded while the link is saturated. 0 disables that direction's shaper.
+        option total_down_kbit '0'
+        option total_up_kbit '0'
+        # Experimental adaptive DOWNLINK ceiling. Off by default. When enabled,
+        # devmon-net.sh combines the collector's WAN rate with the recorder's
+        # current public RTT and moves only the live HTB class within these
+        # bounds. total_down_kbit remains the seed and the immediate fallback
+        # when this switch is turned off. The ceiling is raised five percent
+        # after a full refractory window with high load and normal RTT, and is
+        # lowered fifteen percent after two loaded, late samples. Stale or
+        # non-normal signals leave the last confirmed rate untouched.
+        option autorate_enabled '0'
+        option autorate_min_kbit '20000'
+        option autorate_max_kbit '150000'
+        option autorate_rtt_threshold_ms '15'
+        option autorate_refractory_s '60'
+        # Leaf queue discipline. fq_codel is the default for per-flow fairness
+        # with modest CPU and memory overhead.
+        option leaf_qdisc 'fq_codel'
+        # (The retired per-member shaping options exempt_intra_lan,
+        # exempt_targets and shape_wan_dev are gone: the experiment entry point
+        # and its engine code were removed in 0.9.0. Upgraded configurations
+        # may still carry the leftover lines; nothing reads them.)
+
+# Internet blocking (devmon-policy.sh).
+#
+# Its own switch, deliberately separate from shaping. Turning this on starts a
+# reconcile loop that keeps the DEVMON_BLOCK chain in step with the rules
+# below; turning shaping on never starts it, and vice versa.
+#
+# Blocking is scoped to the WAN direction: a blocked device keeps LAN access,
+# DHCP and the router's own pages, and loses only the internet.
+#
+# Under engine=legacy it works by rejecting NEW connections only: a transfer
+# that is already running finishes before the rule takes hold. Under
+# engine=net the same chain is installed and the device's established flows
+# are additionally killed (their HNAT entries are deleted), so a running
+# transfer stops within one reconcile.
+config block 'block'
+        option enabled '0'
+        # Reconcile interval in seconds. Rules are re-read every cycle, so a
+        # time window opens and closes within one interval and never lags
+        # behind the clock.
+        option interval '20'
+
+# Rule template, one anonymous section per rule. No rules ship enabled.
+#
+# A rule aims at either ONE DEVICE or AN ADDRESS GROUP. Set exactly one of
+# device_id or target; a rule with both, or with neither, is refused instead of
+# one of them being picked silently.
+#
+#   device_id    Targets a single device through the identity registry
+#                (/etc/devmon/registry.tsv), not through a bare address.
+#                This is what survives MAC and IP rotation: most phones present
+#                a randomized MAC and change it along with their IP, so a rule
+#                written against an address stops matching the device it was
+#                meant for, with no error anywhere. Forms:
+#                  mac:02:00:00:10:00:01      anchored on a synthetic MAC
+#                  hostname:syntheticdevice      anchored on the reported hostname
+#                  ip:192.0.2.10      anchored on the address itself
+#                The anchor is chosen automatically when the rule is created,
+#                preferring the most durable one available. See the "身份" column
+#                in the UI for which anchor a device got and how far it can be
+#                trusted.
+#
+#   target       An address group, used when the rule is not about one device:
+#                192.0.2.10              single address
+#                192.0.2.64/26           prefix
+#                192.0.2.10-192.0.2.200  inclusive range
+#                192.0.2.10-200          same range, last-octet shorthand
+#                Ranges are expanded into aligned prefixes before reaching the
+#                kernel, because tc's u32 selector only accepts address[/prefix].
+#
+#   down_kbit    download ceiling in kbit/s, 0 means no download cap.
+#                Enforced under engine=net through hardware queues
+#                (cap is shared by every flow of the device, ~1s to apply).
+#                Under engine=legacy a non-zero rate is refused at save.
+#   up_kbit      upload ceiling in kbit/s. Only 0 is accepted: the upload
+#                direction structurally cannot use the hardware queues
+#                (fqos=0), so the planner refuses a non-zero value with a
+#                readable reason instead of pretending to enforce it.
+#   block        1 blocks this target from reaching the internet. This is a
+#                separate action from rate 0, never an encoding of it.
+#                Blocking is scoped to the WAN direction, so LAN-to-LAN traffic,
+#                DHCP, DNS and router administration keep working.
+#   time_start   HH:MM inclusive. Equal start and end means all day; an end
+#   time_end     earlier than the start crosses midnight and is handled as such.
+#   days         0 for every day, or a comma list of 1-7 (Monday is 1)
+#
+# A rule covering the same addresses as another enabled rule is refused rather
+# than resolved by priority, so a device can never get a cap nobody chose. That
+# check compares the addresses a rule resolves to, so a device rule and a group
+# rule that both cover one device are still caught.
+#
+# One device, blocked from the internet:
+#config rule
+#       option enable '0'
+#       option name 'kid-tablet'
+#       option device_id 'hostname:syntheticdevice'
+#       option block '1'
+#       option down_kbit '0'
+#       option up_kbit '0'
+#       option time_start '22:00'
+#       option time_end '06:00'
+#       option days '0'
+#
+# An address group, rate limited:
+#config rule
+#       option enable '0'
+#       option name 'example'
+#       option target '192.0.2.100'
+#       option down_kbit '40000'
+#       option up_kbit '16000'
+#       option block '0'
+#       option time_start '00:00'
+#       option time_end '00:00'
+#       option days '0'

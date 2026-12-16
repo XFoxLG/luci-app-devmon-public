@@ -1,0 +1,1345 @@
+#!/bin/sh
+# State-machine tests for devmon-watch.sh.
+#
+# The watch script is an infinite loop, so each scenario runs it in the
+# background with fake commands and pre-seeded worker results, lets it tick a
+# few times, then asserts on the published status.json and on the event spool.
+# No external `timeout` applet is required (busybox on the target lacks it).
+#
+# Scenarios:
+#   1. pub all-fail + HTTP healthy, with DNS healthy or a direct-DNS timeout
+#      -> stays normal, degraded has pub-only-loss, NO event
+#   2. pub all-fail + HTTP/DNS/IP failing -> suspect/outage, event opened
+#   3. recovery: real break then healthy rounds -> normal, event closed
+#   4. memory pressure label is cleared once MemAvailable recovers
+#   5. fractional ping RTTs: pub.rtt_max_ms stays an integer in status.json and
+#      the http worker stamps a growing seq (BusyBox printf "%d" used to abort
+#      with "invalid number" on a float / on a missing argument)
+#   6. upstream-node evidence: one baseline probe in normal state, the same
+#      targets at event start/recheck, and no new probe in pub-only loss
+#   7. an ICMP-only failure inside the recovery tail must not bounce the
+#      state back to outage (only business-layer consensus may re-open it)
+#   8. IP still reachable during DNS/domain failure; all-path loss; IP recovery
+#   9. pending/stale IP results are not outage or recovery observations
+#  10. missing curl uses the explicit reduced-evidence ICMP+DNS fallback
+#  11. an event captures two bounded LAN-side snapshots and degrades cleanly
+#      when bridge/iw are absent; normal state captures none
+set -u
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+WORK="$(mktemp -d)"
+BIN="$WORK/bin"
+mkdir -p "$BIN"
+JSON_PYTHON="$(command -v python3 2>/dev/null || command -v python 2>/dev/null)"
+
+WATCH="$ROOT/../ipk/data/usr/bin/devmon-watch.sh"
+[ -f "$WATCH" ] || { echo "watch not found: $WATCH"; exit 1; }
+LAST_WATCH_ERR_FILE=""
+MONO_FILE="$WORK/uptime"
+BOOT_FILE="$WORK/boot_id"
+printf '1000.00 500.00\n' > "$MONO_FILE"
+printf 'busybox-watch-test-boot\n' > "$BOOT_FILE"
+CLOCK_TMP="$WORK/.uptime.tmp"
+(
+    while :; do
+        sleep 1
+        awk '{ printf "%.2f 500.00\n", $1 + 1 }' \
+            "$MONO_FILE" > "$CLOCK_TMP" 2>/dev/null \
+            && mv "$CLOCK_TMP" "$MONO_FILE" 2>/dev/null
+    done
+) &
+CLOCK_PID=$!
+cleanup_watch_tests() {
+    trap - EXIT HUP INT TERM
+    kill "$CLOCK_PID" 2>/dev/null
+    wait "$CLOCK_PID" 2>/dev/null
+    # Windows may release redirected status/log files a moment after a killed
+    # compatibility process has exited. Retry only the temporary-directory
+    # cleanup; this does not relax any product assertion.
+    for cleanup_wait in 1 2 4; do
+        rm -rf "$WORK" 2>/dev/null && break
+        sleep "$cleanup_wait"
+    done
+}
+trap cleanup_watch_tests EXIT HUP INT TERM
+
+# fake ubus: WAN interface is up with an address
+cat > "$BIN/ubus" <<'STUB'
+#!/bin/sh
+echo '{"up": true, "address": [{"address": "192.0.2.10"}]}'
+STUB
+
+# fake ip: a default route exists, gateway 192.0.2.1
+cat > "$BIN/ip" <<'STUB'
+#!/bin/sh
+echo "default via 192.0.2.1 dev eth1"
+STUB
+
+# fake ping: PING_MODE decides by default. When PING_STATE_FILE is set, the
+# file's content wins ("ok" answers, anything else drops) so a scenario can
+# flip the mode while one watch process is still running. The RTTs are
+# deliberately fractional (41.382/88.756/29.619 ms): BusyBox printf "%d"
+# aborts with "invalid number" on a non-integer, which is how the peak RTT
+# silently became 0 in the target runtime.
+cat > "$BIN/ping" <<'STUB'
+#!/bin/sh
+mode="$PING_MODE"
+if [ -n "${PING_STATE_FILE:-}" ] && [ -f "$PING_STATE_FILE" ]; then
+    mode=$(cat "$PING_STATE_FILE" 2>/dev/null)
+fi
+[ "$mode" = "ok" ] || exit 1
+target=""
+for arg in "$@"; do target="$arg"; done
+case "$target" in
+    203.0.113.53)    rtt=41.382 ;;
+    198.51.100.53) rtt=88.756 ;;
+    203.0.113.54) rtt=29.619 ;;
+    192.0.2.2) rtt=3.2 ;;
+    192.0.2.3) rtt=6.1 ;;
+    *)            rtt=40.0 ;;
+esac
+[ -n "${PING_LOG:-}" ] && printf '%s\n' "$target" >> "$PING_LOG"
+echo "64 bytes from $target: icmp_seq=1 ttl=52 time=$rtt ms"
+exit 0
+STUB
+
+# fake uci: fast state machine (confirm_fail=1, recover_ok=1, tail=0)
+cat > "$BIN/uci" <<'STUB'
+#!/bin/sh
+key="$3"
+fingerprint_file=""
+case "$key" in
+    ua2f.enabled.enabled) fingerprint_file=ua2f.enabled ;;
+    ua2f.main.custom_ua) fingerprint_file=ua2f.custom_ua ;;
+    autoua2f.config.Custom_UA) fingerprint_file=autoua2f.custom_ua ;;
+    firewall.@defaults\[0\].flow_offloading) fingerprint_file=flow_offloading ;;
+    firewall.@defaults\[0\].flow_offloading_hw) fingerprint_file=flow_offloading_hw ;;
+esac
+if [ -n "$fingerprint_file" ] && [ -n "${DEVMON_TEST_FP_UCI_DIR:-}" ]; then
+    printf '%s\n' "$key" >> "${DEVMON_TEST_FP_UCI_LOG:-/dev/null}"
+    if [ -f "$DEVMON_TEST_FP_UCI_DIR/$fingerprint_file" ]; then
+        fingerprint_value=$(cat "$DEVMON_TEST_FP_UCI_DIR/$fingerprint_file" 2>/dev/null)
+        [ "$fingerprint_value" != __FAIL__ ] || exit 1
+        printf '%s\n' "$fingerprint_value"
+        exit 0
+    fi
+    exit 1
+fi
+case "$key" in
+    devmon.main.watch_enable) echo 1 ;;
+    devmon.main.probe_interval) echo 1 ;;
+    devmon.main.http_interval) echo 5 ;;
+    devmon.main.confirm_fail) echo 1 ;;
+    devmon.main.recover_ok) echo 1 ;;
+    devmon.main.tail_seconds) echo 0 ;;
+    devmon.main.http_timeout) echo 2 ;;
+    devmon.main.ping_timeout) echo 1 ;;
+    devmon.main.dns_timeout) echo 2 ;;
+    devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
+    devmon.main.upstream_probe_timeout) echo 1 ;;
+    devmon.main.event_max_count) echo 48 ;;
+    devmon.main.evidence_dir) echo "$DEVMON_TEST_EVDIR" ;;
+    devmon.main.http_user_agent) printf '%s' "${WATCH_TEST_HTTP_UA-}" ;;
+    *) exit 1 ;;
+esac
+STUB
+
+cat > "$BIN/fingerprint-ps" <<'STUB'
+#!/bin/sh
+printf 'ps\n' >> "${WATCH_FP_COMMAND_LOG:-/dev/null}"
+[ "${WATCH_FP_PS_FAIL:-0}" = 1 ] && exit 1
+cat "${WATCH_FP_PS_FILE:-/dev/null}"
+STUB
+
+cat > "$BIN/fingerprint-iptables-save" <<'STUB'
+#!/bin/sh
+printf 'iptables-save\n' >> "${WATCH_FP_COMMAND_LOG:-/dev/null}"
+[ "${WATCH_FP_SAVE_FAIL:-0}" = 1 ] && {
+    cat "${WATCH_FP_RULES_FILE:-/dev/null}" >&2
+    exit 1
+}
+cat "${WATCH_FP_RULES_FILE:-/dev/null}"
+STUB
+
+cat > "$BIN/fingerprint-lsmod" <<'STUB'
+#!/bin/sh
+printf 'lsmod\n' >> "${WATCH_FP_COMMAND_LOG:-/dev/null}"
+[ "${WATCH_FP_LSMOD_FAIL:-0}" = 1 ] && exit 1
+cat "${WATCH_FP_LSMOD_FILE:-/dev/null}"
+STUB
+
+chmod +x "$BIN/ubus" "$BIN/ip" "$BIN/ping" "$BIN/uci" \
+    "$BIN/fingerprint-ps" "$BIN/fingerprint-iptables-save" \
+    "$BIN/fingerprint-lsmod"
+
+# Capture starts only after the portal result exists, with both public and
+# upstream targets. This stub does not start a packet capture in local tests.
+cat > "$BIN/wan-capture" <<'STUB'
+#!/bin/sh
+[ -s "$1/../portal.tsv" ] || exit 1
+printf '%s\t%s\t%s\n' "$2" "$3" "$4" >> "$DEVMON_WATCH_DIR/capture.calls"
+printf 'wan-capture\tstate=fixture\n' > "$1/00-wan-capture.txt"
+STUB
+
+failures=0
+checkpoint=0
+fail() {
+    echo "  FAIL: $1"
+    echo "  -- dir contents: $(ls -la "${CUR_DIR:-?}" 2>/dev/null | tr '\n' ' ')"
+    if [ -n "${CUR_DIR:-}" ]; then
+        echo "  -- status: $(cat "$CUR_DIR/status.json" 2>/dev/null | head -c 300)"
+    fi
+    if [ -n "${LAST_WATCH_ERR_FILE:-}" ] && [ -s "$LAST_WATCH_ERR_FILE" ]; then
+        echo "  -- watcher stderr:"
+        cat "$LAST_WATCH_ERR_FILE"
+    fi
+    failures=$((failures + 1))
+}
+begin() { echo "=== $1 ==="; checkpoint=$failures; }
+finish() {
+    if [ "$failures" -eq "$checkpoint" ]; then
+        echo "  ok: $1"
+    else
+        echo "  section failed: $1"
+    fi
+    echo
+}
+
+# seed_results <dir> <http_ok> <dns_upstream_rc>
+# Workers are disabled (no curl/nslookup in PATH), so the pre-seeded
+# http.result / dns.result stay authoritative for the whole run.
+seed_results() {
+    dir="$1"; http_ok="$2"; dns_up="$3"; seed_ip_ok="${4:-0}"
+    mkdir -p "$dir" "$WORK/evidence"
+    mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
+    printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"204.0,204.0","seq":1}\n' \
+        "$(date +%s)" "$mono" "$http_ok" > "$dir/http.result"
+    printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":%s,"seq":1}\n' \
+        "$(date +%s)" "$mono" "$dns_up" > "$dir/dns.result"
+    if [ "$seed_ip_ok" != "pending" ]; then
+        printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"404.0,000.28","seq":1}\n' \
+            "$(date +%s)" "$mono" "$seed_ip_ok" > "$dir/ip.result"
+    fi
+}
+
+seed_l2() {
+    dir="$1"
+    mkdir -p "$dir/wireless"
+    cat > "$dir/netdev" <<'EOF'
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+  br-lan: 1000 10 0 0 0 0 0 2 2000 20 0 0 0 0 0 0
+    eth1: 5000 50 0 0 0 0 0 0 6000 60 0 0 0 0 0 0
+EOF
+    cat > "$dir/arp" <<'EOF'
+IP address       HW type     Flags       HW address            Mask     Device
+192.0.2.10     0x1         0x2         02:00:00:10:00:20     *        br-lan
+192.0.2.11     0x1         0x2         02:00:00:10:00:21     *        br-lan
+broken
+EOF
+    printf '00000001 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n' \
+        > "$dir/softnet"
+    printf '0000000a 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n' \
+        >> "$dir/softnet"
+    cat > "$dir/activity-devices.tsv" <<'EOF'
+sample	1	1000.00	1700000000	1	3	3	0
+device	1	192.0.2.10	02:11:22:33:44:55	syntheticclient	1	none	1	2	1
+device	1	192.0.2.11	02:11:22:33:44:56	anotherclient	1	stale	0	0	1
+device	1	192.0.2.12	-	(unknown)	0	none	1	1	1
+EOF
+}
+
+# write_results <dir> <http_ok> <dns_upstream_rc> <seq>
+# Re-seed the worker results while a watch process is running (the workers
+# themselves are disabled in these scenarios, so the files stay authoritative).
+write_results() {
+    dir="$1"; http_ok="$2"; dns_up="$3"; seq="$4"
+    if [ "$http_ok" -gt 0 ]; then codes="204.0,204.0"; else codes="000.28,000.28"; fi
+    mono=$(cut -d' ' -f1 "$MONO_FILE" 2>/dev/null || echo 0)
+    printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"%s","seq":%s}\n' \
+        "$(date +%s)" "$mono" "$http_ok" "$codes" "$seq" > "$dir/http.result"
+    printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":%s,"seq":%s}\n' \
+        "$(date +%s)" "$mono" "$dns_up" "$seq" > "$dir/dns.result"
+    write_ip_ok="${5:-0}"
+    printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"404.0,000.28","seq":%s}\n' \
+        "$(date +%s)" "$mono" "$write_ip_ok" "$seq" > "$dir/ip.result"
+}
+
+# start_watch <dir> <ping_mode> <http_ok> <dns_upstream_rc>
+#             [uci_cmd] [ip_ok] [bridge_cmd] [iw_cmd] [wireless_root]
+#             [brctl_cmd] [iwconfig_cmd]
+# Leaves watch running in the background; WATCH_PID is set. PING_STATE_FILE
+# may be written later to switch the ping mode without restarting. Each
+# scenario gets its own directory so a lingering process from a previous
+# scenario can never clobber another scenario's status.json.
+start_watch() {
+    dir="$1"; ping_mode="$2"; http_ok="$3"; dns_up="$4"
+    uci_cmd="${5:-$BIN/uci}"
+    bridge_cmd="${7:-$BIN/no-bridge}"
+    iw_cmd="${8:-$BIN/no-iw}"
+    wireless_root="${9:-$dir/wireless}"
+    brctl_cmd="${10:-$BIN/no-brctl}"
+    iwconfig_cmd="${11:-$BIN/no-iwconfig}"
+    rm -rf "$dir" "$WORK/evidence"
+    rm -f "$dir/ping.state"
+    mkdir -p "$dir"
+    : > "$dir/nfqueue"
+    : > "$dir/nf_conntrack_stat"
+    printf '100\n' > "$dir/ct_count"
+    printf '16384\n' > "$dir/ct_max"
+    seed_results "$dir" "$http_ok" "$dns_up" "${6:-0}"
+    seed_l2 "$dir"
+    uptime_file="${WATCH_UPTIME_FILE:-$MONO_FILE}"
+    activity_mono=$(cut -d' ' -f1 "$uptime_file" 2>/dev/null || echo 1000.00)
+    printf '%s\t1\t4\t3\t2\t1\t5\n' "$activity_mono" > "$dir/activity.tsv"
+    WATCH_ACTIVITY_FILE="$dir/activity.tsv"
+    clock_date_cmd="${WATCH_CLOCK_DATE_CMD:-date}"
+    clock_recover_rounds="${WATCH_CLOCK_RECOVER_ROUNDS:-10}"
+    PING_LOG="$dir/ping.log"
+    WATCH_ERR_FILE="$dir/watch.stderr"
+    LAST_WATCH_ERR_FILE="$WATCH_ERR_FILE"
+    : > "$PING_LOG"
+    : > "$WATCH_ERR_FILE"
+    env DEVMON_WATCH_DIR="$dir" \
+        DEVMON_SERVICE_LOCK="$WORK/devmon-service.lock" \
+        DEVMON_UPTIME="$uptime_file" DEVMON_BOOT_FILE="$BOOT_FILE" \
+        DEVMON_ACTIVITY_HISTORY_PATH="$WATCH_ACTIVITY_FILE" \
+        DEVMON_ACTIVITY_DEVICE_HISTORY_PATH="$dir/activity-devices.tsv" \
+        DEVMON_UCI_CMD="$uci_cmd" DEVMON_UBUS_CMD="$BIN/ubus" \
+        DEVMON_IP_CMD="$BIN/ip" DEVMON_PING_CMD="$BIN/ping" \
+        DEVMON_NETDEV="$dir/netdev" DEVMON_ARP="$dir/arp" \
+        DEVMON_SOFTNET="$dir/softnet" \
+        DEVMON_NFQUEUE="$dir/nfqueue" \
+        DEVMON_CONNTRACK_STAT="$dir/nf_conntrack_stat" \
+        DEVMON_CT_COUNT_FILE="$dir/ct_count" \
+        DEVMON_CT_MAX_FILE="$dir/ct_max" \
+        DEVMON_CLOCK_DATE_CMD="$clock_date_cmd" \
+        DEVMON_CLOCK_RECOVER_ROUNDS="$clock_recover_rounds" \
+        DEVMON_BRIDGE_CMD="$bridge_cmd" DEVMON_IW_CMD="$iw_cmd" \
+        DEVMON_BRCTL_CMD="$brctl_cmd" DEVMON_IWCONFIG_CMD="$iwconfig_cmd" \
+        DEVMON_WIRELESS_ROOT="$wireless_root" \
+        DEVMON_WAN_CAPTURE_SCRIPT="$BIN/wan-capture" \
+        DEVMON_NSLOOKUP_CMD="$BIN/no-nslookup" \
+        DEVMON_CURL_CMD="$BIN/no-curl" \
+        DEVMON_LUA_BIN="$BIN/no-lua" \
+        DEVMON_LOGREAD_CMD="$BIN/no-logread" \
+        DEVMON_TEST_EVDIR="$WORK/evidence" \
+        DEVMON_PS_CMD="$BIN/fingerprint-ps" \
+        DEVMON_IPTABLES_SAVE_CMD="$BIN/fingerprint-iptables-save" \
+        DEVMON_LSMOD_CMD="$BIN/fingerprint-lsmod" \
+        DEVMON_HNAT_PATH="${WATCH_FP_HNAT_PATH:-$dir/hnat/hnat_entry}" \
+        DEVMON_FINGERPRINT_CACHE_SECONDS="${WATCH_FP_CACHE_SECONDS:-60}" \
+        WATCH_TEST_HTTP_UA="${WATCH_HTTP_UA-}" \
+        DEVMON_TEST_FP_UCI_DIR="${WATCH_FP_UCI_DIR:-}" \
+        DEVMON_TEST_FP_UCI_LOG="${WATCH_FP_UCI_LOG:-/dev/null}" \
+        WATCH_FP_PS_FILE="${WATCH_FP_PS_FILE:-/dev/null}" \
+        WATCH_FP_RULES_FILE="${WATCH_FP_RULES_FILE:-/dev/null}" \
+        WATCH_FP_LSMOD_FILE="${WATCH_FP_LSMOD_FILE:-/dev/null}" \
+        WATCH_FP_COMMAND_LOG="${WATCH_FP_COMMAND_LOG:-/dev/null}" \
+        WATCH_FP_SAVE_FAIL="${WATCH_FP_SAVE_FAIL:-0}" \
+        WATCH_FP_PS_FAIL="${WATCH_FP_PS_FAIL:-0}" \
+        WATCH_FP_LSMOD_FAIL="${WATCH_FP_LSMOD_FAIL:-0}" \
+        DEVMON_WATCH_SWEEP=0 \
+        PING_MODE="$ping_mode" PING_STATE_FILE="$dir/ping.state" PING_LOG="$PING_LOG" \
+        sh "$WATCH" >/dev/null 2>"${WATCH_ERR_FILE:-/dev/null}" &
+    WATCH_PID=$!
+}
+
+stop_watch() {
+    # Let the watcher's TERM trap release its worker children. Killing only the
+    # outer shell with -9 leaves those children behind on the Windows/BusyBox
+    # compatibility runtime and makes later timing scenarios flaky.
+    stop_pids="$WATCH_PID"
+    if [ -n "${CUR_DIR:-}" ] && [ -f "$CUR_DIR/watch.pid" ]; then
+        recorded_pid=$(cat "$CUR_DIR/watch.pid" 2>/dev/null)
+        case "$recorded_pid" in
+            ''|*[!0-9]*) : ;;
+            "$WATCH_PID") : ;;
+            *) stop_pids="$stop_pids $recorded_pid" ;;
+        esac
+    fi
+    for stop_pid in $stop_pids; do
+        kill -TERM "$stop_pid" 2>/dev/null
+    done
+    sleep 1
+    for stop_pid in $stop_pids; do
+        kill -9 "$stop_pid" 2>/dev/null
+    done
+    wait "$WATCH_PID" 2>/dev/null
+}
+
+# wait_status <dir> <max_seconds>
+# The target runtime is often under load, so a fixed sleep is not enough: poll until
+# status.json exists (the first heartbeat) or give up.
+wait_status() {
+    dir="$1"; limit="$2"
+    waited=0
+    while [ "$waited" -lt "$limit" ]; do
+        [ -f "$dir/status.json" ] && return 0
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 1
+}
+
+wait_path() {
+    path="$1"; limit="$2"
+    waited=0
+    while [ "$waited" -lt "$limit" ]; do
+        [ -e "$path" ] && return 0
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 1
+}
+
+state_of() {
+    grep -o '"state":"[a-z-]*"' "$1/status.json" 2>/dev/null | head -n1 | cut -d'"' -f4
+}
+
+# Keep seeded worker observations fresh while a slow host waits for a state
+# transition. The values (ok/local_rc/upstream_rc/codes) are intentionally left
+# unchanged; only their mono timestamp moves. Worker fixtures refresh these
+# files themselves, while the stale-result scenario below still writes an old
+# mono explicitly and does not call this helper.
+refresh_result_mono() {
+    dir=$1
+    mono=$(cut -d' ' -f1 "$MONO_FILE" 2>/dev/null || echo 0)
+    for result_name in http.result dns.result ip.result; do
+        result_file="$dir/$result_name"
+        [ -f "$result_file" ] || continue
+        result_tmp="$result_file.tmp"
+        awk -v m="$mono" '{ sub(/"mono":[^,}]*/, "\"mono\":" m); print }' \
+            "$result_file" > "$result_tmp" 2>/dev/null || continue
+        mv "$result_tmp" "$result_file" 2>/dev/null
+    done
+}
+
+# wait_state <dir> <expected-state> <max_seconds>
+# A busy router (and any CI runner under load) can stretch a tick well past
+# probe_interval, so recovery must be polled for rather than assumed after a
+# fixed sleep. Scenario 3 previously slept 10s and failed on slow machines.
+wait_state() {
+    dir="$1"; want="$2"; limit="$3"
+    waited=0
+    while [ "$waited" -lt "$limit" ]; do
+        refresh_result_mono "$dir"
+        [ "$(state_of "$dir")" = "$want" ] && return 0
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 1
+}
+
+degraded_of() {
+    grep -o '"degraded":\[[^]]*\]' "$1/status.json" 2>/dev/null | sed 's/"degraded":\[//; s/\]//'
+}
+# event_traces: an event exists while open (spool/event.meta directory) or
+# closed (overflow dir, since CAP_LUA=0 moves the spool there on close).
+event_traces() {
+    { [ -f "$1/spool/event.meta" ] || \
+      ls -1 "$1/overflow" 2>/dev/null | grep -q .; } && echo yes || echo no
+}
+
+begin "pub-only loss stays normal and records degraded, no event"
+WD_S1="$WORK/watch.s1"
+CUR_DIR="$WD_S1"
+start_watch "$WD_S1" fail 2 0
+wait_status "$WD_S1" 40 || fail "no status.json within 40s"
+sleep 4
+stop_watch
+st=$(state_of "$WD_S1")
+[ "$st" = "normal" ] || fail "expected normal, got '$st'"
+degraded_of "$WD_S1" | grep -q 'pub-only-loss' || fail "degraded missing pub-only-loss: $(degraded_of "$WD_S1")"
+[ "$(event_traces "$WD_S1")" = "no" ] || fail "pub-only loss created an event"
+[ ! -e "$WD_S1/spool/portal.tsv" ] || fail "healthy/no-event state contacted the portal"
+[ ! -e "$WD_S1/spool/snapshots" ] || fail "healthy/no-event state captured LAN-side evidence"
+[ ! -e "$WD_S1/capture.calls" ] || fail "healthy/no-event state started WAN capture"
+[ ! -s "$WD_S1/upstream.baseline.tsv" ] || \
+    fail "pub-only ICMP loss must not be recorded as a healthy upstream baseline"
+finish "pub-only loss did not escalate"
+
+begin "manual marks preserve immediate close without a passive-window wait"
+WD_MAN="$WORK/watch.manual"
+CUR_DIR="$WD_MAN"
+start_watch "$WD_MAN" ok 2 0  "${BIN}/uci" 1
+wait_status "$WD_MAN" 40 || fail "manual fixture has no status"
+mkdir -p "$WD_MAN/marks"
+: > "$WD_MAN/marks/test.req"
+wait_path "$WD_MAN/marks/test.req.done" 40 || fail "manual mark did not complete"
+stop_watch
+[ ! -e "$WD_MAN/capture.calls" ] || fail "manual mark launched a blocking capture"
+grep -q 'state=manual-no-window' "$WD_MAN"/overflow/*/snapshots/00-wan-capture.txt 2>/dev/null || fail "manual capture omission is not explicit"
+finish "manual marks do not wait for passive traffic"
+
+begin "healthy HTTP overrides a direct-DNS timeout"
+WD_S1B="$WORK/watch.s1b"
+CUR_DIR="$WD_S1B"
+start_watch "$WD_S1B" fail 2 124
+wait_status "$WD_S1B" 40 || fail "no status.json within 40s"
+sleep 4
+stop_watch
+st=$(state_of "$WD_S1B")
+[ "$st" = "normal" ] || fail "expected normal, got '$st'"
+degraded_of "$WD_S1B" | grep -q 'pub-only-loss' || \
+    fail "degraded missing pub-only-loss: $(degraded_of "$WD_S1B")"
+[ "$(event_traces "$WD_S1B")" = "no" ] || \
+    fail "healthy HTTP plus a DNS-only failure created an event"
+finish "DNS-only failure did not escalate while HTTP remained healthy"
+
+begin "real break (pub + HTTP + DNS all failing) triggers suspect/outage"
+WD_S2="$WORK/watch.s2"
+CUR_DIR="$WD_S2"
+start_watch "$WD_S2" fail 0 1
+wait_status "$WD_S2" 40 || fail "no status.json within 40s"
+wait_path "$WD_S2/spool/snapshots/l2_001.txt" 40 || fail "event start produced no LAN-side snapshot"
+cat > "$WD_S2/netdev" <<'EOF'
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+  br-lan: 1120 13 0 0 0 0 0 5 2300 23 0 0 0 0 0 0
+    eth1: 5100 53 0 0 0 0 0 0 6100 63 0 0 0 0 0 0
+EOF
+printf '00000009 00000001 00000002 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n' \
+    > "$WD_S2/softnet"
+printf '0000001e 00000002 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000\n' \
+    >> "$WD_S2/softnet"
+wait_path "$WD_S2/spool/snapshots/l2_002.txt" 40 || fail "event's second heartbeat produced no LAN-side snapshot"
+# The event is still active. A third heartbeat must not create a third scan.
+sleep 2
+l2_count=$(ls -1 "$WD_S2"/spool/snapshots/l2_*.txt 2>/dev/null | wc -l)
+[ "$l2_count" -eq 2 ] || fail "event captured more than two LAN-side snapshots ($l2_count)"
+stop_watch
+st=$(state_of "$WD_S2")
+[ "$st" = "suspect" ] || [ "$st" = "outage" ] || fail "expected suspect/outage, got '$st'"
+[ "$(event_traces "$WD_S2")" = "yes" ] || fail "real break created no event"
+[ -f "$WD_S2/spool/portal.tsv" ] || fail "real break did not create portal evidence"
+grep -q '^-' "$WD_S2/spool/activity.tsv" || \
+    fail "event omitted its aggregate pre-event activity sample"
+grep -q 'pre' "$WD_S2/spool/activity.tsv" || \
+    fail "event omitted the available pre-event aggregate sample"
+grep -Eq '192\.0\.2\.|02:00:00|syntheticclient|br-lan|eth1' \
+    "$WD_S2/spool/activity.tsv" && \
+    fail "aggregate activity evidence retained a device or interface identity"
+grep -q '192.0.2.10' "$WD_S2/spool/activity-devices.tsv" || \
+    fail "event omitted the observed LAN device address"
+grep -q '02:11:22:33:44:55' "$WD_S2/spool/activity-devices.tsv" || \
+    fail "event omitted the observed LAN device MAC address"
+grep -q 'syntheticclient' "$WD_S2/spool/activity-devices.tsv" || \
+    fail "event omitted the observed DHCP hostname"
+[ "$(wc -l < "$WD_S2/capture.calls" 2>/dev/null)" = 1 ] || fail "event did not capture exactly once after portal completion"
+grep -q 'eth1.*192.0.2.10.*192.0.2.1 192.0.2.2 192.0.2.3 203.0.113.53' "$WD_S2/capture.calls" || fail "capture lacks WAN identity or upstream/public target set"
+grep -q 'unavailable' "$WD_S2/spool/portal.tsv" 2>/dev/null || \
+    fail "no-curl portal evidence must say unavailable"
+awk -F '\t' '$1 == "meta" && $2 == "l2-snapshot" && $3 == 1 { found=1 }
+    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    fail "first LAN-side snapshot lacks bounded metadata"
+awk -F '\t' '$1 == "net" && $2 == "br-lan" && $3 == 1000 && $4 == 10 { found=1 }
+    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    fail "first LAN-side snapshot lacks interface counters"
+awk -F '\t' '$1 == "arp" && $2 == "br-lan" && $3 == "0x2" && $4 == 2 { found=1 }
+    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    fail "ARP evidence was not aggregated without addresses"
+awk -F '\t' '$1 == "fdb" && $2 == "unavailable" { found=1 }
+    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    fail "missing bridge command did not degrade cleanly"
+awk -F '\t' '$1 == "wifi" && $2 == "-" && $3 == "no-wireless" { found=1 }
+    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    fail "missing wireless devices did not degrade cleanly"
+awk -F '\t' '$1 == "delta" && $2 == "net" && $3 == "br-lan" &&
+    $4 == "RX_bytes" && $5 == 120 { found=1 } END { exit !found }' \
+    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    fail "second LAN-side snapshot did not compute the interface delta"
+awk -F '\t' '$1 == "delta" && $2 == "softnet" && $3 == 0 &&
+    $4 == "dropped" && $5 == 1 { found=1 } END { exit !found }' \
+    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    fail "second LAN-side snapshot did not compute the softnet delta"
+awk -F '\t' '$1 == "delta" && $2 == "softnet" && $3 == 1 &&
+    $4 == "processed" && $5 == 20 { found=1 } END { exit !found }' \
+    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    fail "softnet hexadecimal counters were not decoded"
+grep -qF 'aa:bb:cc' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null && \
+    fail "LAN-side evidence retained raw MAC addresses"
+grep -qF '192.0.2.10' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null && \
+    fail "LAN-side evidence retained a raw IP address"
+[ "$(wc -c < "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || echo 999999)" -lt 16384 ] || \
+    fail "LAN-side snapshot exceeded its bounded size"
+finish "real break escalated to an event"
+
+begin "LAN-side parsers aggregate bridge and Wi-Fi counters without identifiers"
+WD_S2B="$WORK/watch.s2b"
+CUR_DIR="$WD_S2B"
+cat > "$BIN/bridge-l2" <<'STUB'
+#!/bin/sh
+cat <<'EOF'
+02:00:00:10:00:20 dev lan1 vlan 1 master br-lan state reachable
+02:00:00:10:00:21 dev lan1 vlan 1 master br-lan state reachable
+02:00:00:10:00:22 dev lan2 vlan 1 self state permanent
+EOF
+STUB
+cat > "$BIN/iw-l2" <<'STUB'
+#!/bin/sh
+cat <<'EOF'
+Station 02:00:00:10:00:23 (on rai0)
+	inactive time:	5 ms
+	signal:  	-50 dBm
+	signal avg:	-48 dBm
+	rx bytes:	100
+	tx bytes:	200
+	tx retries:	4
+	tx failed:	1
+Station 02:00:00:10:00:24 (on rai0)
+	inactive time:	12 ms
+	signal:  	-40 dBm
+	signal avg:	-38 dBm
+	rx bytes:	200
+	tx bytes:	200
+	tx retries:	3
+	tx failed:	0
+EOF
+STUB
+chmod +x "$BIN/bridge-l2" "$BIN/iw-l2"
+mkdir -p "$WORK/l2-wireless/rai0/wireless"
+start_watch "$WD_S2B" fail 0 1 "$BIN/uci" 0 \
+    "$BIN/bridge-l2" "$BIN/iw-l2" "$WORK/l2-wireless"
+wait_status "$WD_S2B" 40 || fail "no status.json for parser fixture"
+wait_path "$WD_S2B/spool/snapshots/l2_001.txt" 40 || \
+    fail "parser fixture produced no LAN-side snapshot"
+stop_watch
+L2_FIX="$WD_S2B/spool/snapshots/l2_001.txt"
+awk -F '\t' '$1 == "fdb" && $2 == "master" && $3 == "lan1" &&
+    $4 == "reachable" && $5 == 2 { found=1 } END { exit !found }' "$L2_FIX" || \
+    fail "bridge FDB parser did not aggregate by scope/port/state"
+awk -F '\t' '$1 == "fdb" && $2 == "self" && $3 == "lan2" &&
+    $4 == "permanent" && $5 == 1 { found=1 } END { exit !found }' "$L2_FIX" || \
+    fail "bridge self-entry parser lost its state count"
+awk -F '\t' '$1 == "wifi" && $2 == "rai0" && $3 == 2 &&
+    $4 == 7 && $5 == 1 && $6 == 300 && $7 == 400 &&
+    $8 == -45 && $9 == -50 && $10 == 12 && NF == 11 &&
+    $11 ~ /^[0-9]+$/ { found=1 }
+    END { exit !found }' "$L2_FIX" || \
+    fail "Wi-Fi station parser did not aggregate counters"
+[ "$(awk -F '\t' '$1 == "wifistation" && NF == 5 {n++} END{print n+0}' "$L2_FIX")" = 2 ] || \
+    fail "Wi-Fi snapshot did not preserve per-station counters"
+grep -qF '02:00:00:10:00:23' "$L2_FIX" 2>/dev/null || \
+    fail "Wi-Fi snapshot did not preserve the first station MAC"
+grep -qF '02:00:00:10:00:24' "$L2_FIX" 2>/dev/null || \
+    fail "Wi-Fi snapshot did not preserve the second station MAC"
+finish "bridge and Wi-Fi evidence preserves station identity"
+
+begin "Wi-Fi set changes are not mistaken for counter increments"
+DELTA_FN="$WORK/network-snapshot-delta.sh"
+sed -n '/^network_snapshot_delta()/,/^}/p' "$WATCH" > "$DELTA_FN"
+[ -s "$DELTA_FN" ] || fail "could not extract network_snapshot_delta"
+. "$DELTA_FN"
+cat > "$WORK/l2-old.txt" <<'EOF'
+wifi	rai0	2	10	1	1000	2000	-50	-60	5	77
+wifistation	rai0	02:11:22:33:44:55	5	-50
+wifistation	rai0	02:11:22:33:44:56	10	-60
+EOF
+cat > "$WORK/l2-same.txt" <<'EOF'
+wifi	rai0	2	11	1	1200	2300	-49	-58	5	77
+wifistation	rai0	02:11:22:33:44:55	8	-49
+wifistation	rai0	02:11:22:33:44:56	15	-58
+EOF
+cat > "$WORK/l2-changed.txt" <<'EOF'
+wifi	rai0	2	20	2	2500	3000	-45	-55	2	88
+wifistation	rai0	02:11:22:33:44:56	20	-55
+wifistation	rai0	02:11:22:33:44:57	2	-45
+EOF
+cat > "$WORK/l2-unavailable.txt" <<'EOF'
+wifi	rai0	unavailable
+EOF
+same_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-same.txt")
+printf '%s\n' "$same_delta" | grep -q '^delta	wifi	rai0	tx_retries	1$' || \
+    fail "same station set did not preserve aggregate retry delta"
+printf '%s\n' "$same_delta" | grep -q '^station-delta	rai0	02:11:22:33:44:55	inactive	3$' || \
+    fail "same station set did not preserve per-station inactive delta"
+changed_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-changed.txt")
+printf '%s\n' "$changed_delta" | grep -q '^wifi-set	rai0	2	2$' || \
+    fail "station-set change was not labelled"
+printf '%s\n' "$changed_delta" | grep -q '^station-join	rai0	02:11:22:33:44:57$' || \
+    fail "station join was not reported"
+printf '%s\n' "$changed_delta" | grep -q '^station-leave	rai0	02:11:22:33:44:55$' || \
+    fail "station leave was not reported"
+printf '%s\n' "$changed_delta" | grep -q '^delta	wifi	' && \
+    fail "station-set change produced a misleading aggregate delta"
+unavailable_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-unavailable.txt")
+printf '%s\n' "$unavailable_delta" | grep -q 'station-leave' && \
+    fail "an unreadable station list was treated as an empty set"
+finish "Wi-Fi counter deltas stay scoped to an unchanged station set"
+
+begin "phy80211 and brctl-only firmware still yield Wi-Fi and FDB evidence"
+WD_S2C="$WORK/watch.s2c"
+CUR_DIR="$WD_S2C"
+cat > "$BIN/brctl-l2" <<'STUB'
+#!/bin/sh
+cat <<'EOF'
+port no	mac addr		is local?	ageing timer
+  2	02:00:00:10:00:1f	no		   0.97
+  3	02:00:00:10:00:41	no		   9.50
+  1	01:02:03:04:05:42	yes		   0.00
+EOF
+STUB
+cat > "$BIN/iw-l2b" <<'STUB'
+#!/bin/sh
+cat <<'EOF'
+Station 02:00:00:10:00:25 (on phy1-ap0)
+	inactive time:	300 ms
+	signal:  	-61 dBm
+	rx bytes:	900
+	tx bytes:	1200
+	tx retries:	2
+	tx failed:	0
+EOF
+STUB
+chmod +x "$BIN/brctl-l2" "$BIN/iw-l2b"
+mkdir -p "$WORK/l2-phy/phy1-ap0"
+: > "$WORK/l2-phy/phy1-ap0/phy80211"
+start_watch "$WD_S2C" fail 0 1 "$BIN/uci" 0 \
+    "$BIN/no-bridge" "$BIN/iw-l2b" "$WORK/l2-phy" "$BIN/brctl-l2"
+wait_status "$WD_S2C" 40 || fail "no status.json for phy80211 fixture"
+wait_path "$WD_S2C/spool/snapshots/l2_001.txt" 40 || \
+    fail "phy80211 fixture produced no LAN-side snapshot"
+stop_watch
+L2_PHY="$WD_S2C/spool/snapshots/l2_001.txt"
+awk -F '\t' '$1 == "wifi" && $2 == "phy1-ap0" && $3 == 1 &&
+    $4 == 2 && $5 == 0 && $6 == 900 && $7 == 1200 { found=1 }
+    END { exit !found }' "$L2_PHY" 2>/dev/null || \
+    fail "phy80211 symlink was not recognised as a wireless interface"
+awk -F '\t' '$1 == "fdb" && $2 == "brctl" && $3 == "port2" &&
+    $4 == "dynamic" && $5 == 1 { found=1 } END { exit !found }' "$L2_PHY" 2>/dev/null || \
+    fail "brctl fallback did not aggregate FDB entries by port"
+awk -F '\t' '$1 == "fdb" && $2 == "brctl" && $3 == "port2" &&
+    $4 == "fresh" && $5 == 1 { found=1 } END { exit !found }' "$L2_PHY" 2>/dev/null || \
+    fail "brctl fallback did not count freshly learned entries"
+grep -qF '16:d5:93' "$L2_PHY" 2>/dev/null && \
+    fail "brctl fallback retained a raw MAC address"
+finish "phy80211 and brctl-only firmware produce usable, private evidence"
+
+begin "recovery returns to normal after healthy rounds"
+# One watch process: break first, then flip ping to ok and let it recover.
+WD_S3="$WORK/watch.s3"
+CUR_DIR="$WD_S3"
+start_watch "$WD_S3" fail 0 1
+wait_status "$WD_S3" 40 || fail "no status.json within 40s"
+sleep 3
+printf 'ok\n' > "$WD_S3/ping.state"
+wait_state "$WD_S3" normal 40 || fail "did not return to normal within 40s (got '$(state_of "$WD_S3")')"
+stop_watch
+st=$(state_of "$WD_S3")
+[ "$st" = "normal" ] || fail "expected normal after recovery, got '$st'"
+degraded_of "$WD_S3" | grep -q 'pub-only-loss' && fail "pub-only-loss must not appear for a real break"
+finish "recovery path works"
+
+begin "memory-pressure label clears when memory recovers"
+WD_S4="$WORK/watch.s4"
+CUR_DIR="$WD_S4"
+MEMINFO="$WD_S4/meminfo"
+rm -rf "$WD_S4" "$WORK/evidence"
+mkdir -p "$WD_S4"
+printf 'MemAvailable:        2048 kB\n' > "$MEMINFO"
+seed_results "$WD_S4" 2 0
+env DEVMON_WATCH_DIR="$WD_S4" DEVMON_MEMINFO="$MEMINFO" \
+    DEVMON_UCI_CMD="$BIN/uci" DEVMON_UBUS_CMD="$BIN/ubus" \
+    DEVMON_IP_CMD="$BIN/ip" DEVMON_PING_CMD="$BIN/ping" \
+    DEVMON_NSLOOKUP_CMD="$BIN/no-nslookup" \
+    DEVMON_CURL_CMD="$BIN/no-curl" \
+    DEVMON_LUA_BIN="$BIN/no-lua" \
+    DEVMON_LOGREAD_CMD="$BIN/no-logread" \
+    DEVMON_TEST_EVDIR="$WORK/evidence" \
+    DEVMON_WATCH_SWEEP=0 \
+    PING_MODE="ok" \
+    sh "$WATCH" >/dev/null 2>&1 &
+WATCH_PID=$!
+wait_status "$WD_S4" 40 || { stop_watch; fail "no status.json within 40s"; }
+sleep 2
+degraded_of "$WD_S4" | grep -q 'memory-pressure' || { stop_watch; fail "low memory did not add memory-pressure: $(degraded_of "$WD_S4")"; }
+printf 'MemAvailable:       16384 kB\n' > "$MEMINFO"
+waited=0
+while [ "$waited" -lt 60 ]; do
+    degraded_of "$WD_S4" | grep -q 'memory-pressure' || break
+    sleep 1
+    waited=$((waited + 1))
+done
+stop_watch
+degraded_of "$WD_S4" | grep -q 'memory-pressure' && fail "memory-pressure remained after recovery: $(degraded_of "$WD_S4")"
+finish "memory-pressure tracks current availability"
+
+begin "fractional ping RTT: rtt_max_ms stays integral, http seq advances"
+# Two BusyBox printf "%d" traps lived here (both found in the target runtime, both
+# invisible to CI because the old stub emitted an integral "time=40.0 ms"):
+#   - pub_probe picked the peak with `awk print`, which preserves the string
+#     "88.756", so "${pub_rtt_max_ms}" reached printf "%d" as a float ->
+#     "sh: invalid number '88.756'" and the published peak became 0 (the UI
+#     shows "峰 Xms" only when rtt_max_ms > 0, so the field never appeared).
+#   - the http worker's publish_result passed six arguments to a seven-specifier
+#     format (seq missing) -> "sh: invalid number ''" and http.result always
+#     reported "seq":0.
+WD_S5="$WORK/watch.s5"
+CUR_DIR="$WD_S5"
+WATCH_ERR_FILE="$WORK/watch.s5.err"
+: > "$WATCH_ERR_FILE"
+start_watch "$WD_S5" ok 2 0
+wait_status "$WD_S5" 40 || { stop_watch; fail "no status.json within 40s"; }
+sleep 4
+stop_watch
+max=$(grep -o '"rtt_max_ms":[0-9]*' "$WD_S5/status.json" 2>/dev/null | tail -n1 | cut -d: -f2)
+avg=$(grep -o '"rtt_ms":[0-9]*' "$WD_S5/status.json" 2>/dev/null | tail -n1 | cut -d: -f2)
+# max(41.382, 88.756, 29.619) -> 88 ; (41.4+88.756+29.619)/3 -> 53
+[ "$max" = "88" ] || fail "rtt_max_ms expected 88, got '${max:-<empty>}'"
+[ "$avg" = "53" ] || fail "rtt_ms expected 53, got '${avg:-<empty>}'"
+# A float or empty %d argument is not just wrong data: BusyBox also writes an
+# error line, so pin the noise down as well.
+grep -q 'invalid number' "$WATCH_ERR_FILE" && \
+    fail "watch stderr reports invalid number: $(grep -m1 'invalid number' "$WATCH_ERR_FILE")"
+seq_n=$(sed -n 's/.*"seq":\([0-9][0-9]*\).*/\1/p' "$WD_S5/http.result" 2>/dev/null)
+[ -n "$seq_n" ] || fail "http.result missing or has no seq: $(cat "$WD_S5/http.result" 2>/dev/null)"
+[ "$seq_n" -ge 1 ] || fail "http.result seq must advance past 0, got '$seq_n'"
+finish "fractional RTT and http seq handled"
+
+begin "upstream evidence: one normal baseline, event rounds, no recovery blind spot"
+WD_S6="$WORK/watch.s6"
+CUR_DIR="$WD_S6"
+WATCH_ERR_FILE="$WORK/watch.s6.err"
+: > "$WATCH_ERR_FILE"
+start_watch "$WD_S6" ok 2 0
+wait_status "$WD_S6" 40 || { stop_watch; fail "no status.json within 40s"; }
+waited=0
+while [ "$waited" -lt 30 ]; do
+    [ -f "$WD_S6/upstream.baseline.tsv" ] && break
+    sleep 1
+    waited=$((waited + 1))
+done
+[ -f "$WD_S6/upstream.baseline.tsv" ] || { stop_watch; fail "normal state produced no upstream baseline"; }
+base_rows=$(wc -l < "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+[ "$base_rows" -eq 3 ] || { stop_watch; fail "baseline expected 3 targets, got '$base_rows'"; }
+grep -q 'baseline' "$WD_S6/upstream.baseline.tsv" || { stop_watch; fail "baseline stage missing"; }
+# The RTT column must survive BusyBox printf: ping reports "time=3.2 ms", and
+# handing that float to %d used to publish 0 in the target runtime while every local
+# (gawk) run stayed green.
+baseline_rtts=$(awk -F'\t' '$6 == "ok" && $7 + 0 > 0 { n++ } END { print n + 0 }' \
+    "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+[ "${baseline_rtts:-0}" -eq "$(grep -c 'ok' "$WD_S6/upstream.baseline.tsv" 2>/dev/null)" ] || \
+    fail "baseline RTT collapsed to 0 (rounded=$baseline_rtts)"
+baseline_probes=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
+[ "$baseline_probes" -ge 1 ] || fail "baseline did not probe the fixed upstream target"
+sleep 3
+after_baseline=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
+[ "$after_baseline" -eq "$baseline_probes" ] || \
+    fail "normal steady state repeated the upstream baseline ($baseline_probes -> $after_baseline)"
+# A real break requires HTTP/DNS failing too; pub-only loss stays normal.
+# Replace the worker results and flip ping, since these workers are disabled.
+write_results "$WD_S6" 0 1 2 0
+printf 'fail\n' > "$WD_S6/ping.state"
+# Wait for the confirmed outage, not just suspect: a suspect window can close
+# as a false alarm before the recovering stage (and its probe) ever runs.
+wait_state "$WD_S6" outage 40 || fail "did not reach confirmed outage within 40s (got '$(state_of "$WD_S6")')"
+waited=0
+while [ "$waited" -lt 30 ]; do
+    if [ -s "$WD_S6/spool/upstream.tsv" ]; then break; fi
+    for ov in "$WD_S6"/overflow/*; do
+        if [ -s "$ov/upstream.tsv" ]; then break 2; fi
+    done
+    sleep 1
+    waited=$((waited + 1))
+done
+UPSTREAM_TSV="$WD_S6/spool/upstream.tsv"
+if [ ! -s "$UPSTREAM_TSV" ]; then
+    UPSTREAM_TSV=$(ls -1 "$WD_S6"/overflow/*/upstream.tsv 2>/dev/null | head -n1)
+fi
+[ -n "$UPSTREAM_TSV" ] && [ -s "$UPSTREAM_TSV" ] || fail "event produced no upstream rows"
+grep -q 'start' "$UPSTREAM_TSV" 2>/dev/null || fail "event start stage missing"
+grep -q '192.0.2.1' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the live gateway"
+grep -q '192.0.2.2' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the fixed upstream target"
+ok_rows=$(grep -c 'ok' "$UPSTREAM_TSV" 2>/dev/null)
+positive_rtts=$(awk -F'\t' '$6 == "ok" && $7 + 0 > 0 { n++ } END { print n + 0 }' \
+    "$UPSTREAM_TSV" 2>/dev/null)
+[ "${positive_rtts:-0}" -eq "${ok_rows:-0}" ] || \
+    fail "event RTT collapsed to 0 (rounded=$positive_rtts of $ok_rows)"
+printf 'ok\n' > "$WD_S6/ping.state"
+write_results "$WD_S6" 2 0 3 1
+wait_state "$WD_S6" normal 40 || fail "did not return to normal within 40s (got '$(state_of "$WD_S6")')"
+stop_watch
+# event_close moves the whole spool into overflow when there is no Lua
+# exporter; resolve the path again instead of grepping the moved-away file.
+if [ ! -s "$UPSTREAM_TSV" ]; then
+    UPSTREAM_TSV=$(ls -1 "$WD_S6"/overflow/*/upstream.tsv 2>/dev/null | head -n1)
+fi
+grep -q 'recovering' "$UPSTREAM_TSV" 2>/dev/null || \
+    fail "recovery did not record an upstream round before closing"
+finish "upstream evidence is bounded and event-scoped"
+
+begin "recovering must not bounce back to outage on an ICMP-only failure"
+# The old `recovering` branch bounced back on `pub_fails >= 1`, so an
+# ICMP-only blip inside the recovery tail re-opened the outage even while
+# both HTTPS checks were healthy. The shared uci stub uses tail=0, where
+# `recovering` never sits long enough to be observed, so this scenario runs
+# its own stub with a visible tail.
+WD_S7="$WORK/watch.s7"
+CUR_DIR="$WD_S7"
+cat > "$BIN/uci-s7" <<'STUB'
+#!/bin/sh
+key="$3"
+case "$key" in
+    devmon.main.watch_enable) echo 1 ;;
+    devmon.main.probe_interval) echo 1 ;;
+    devmon.main.http_interval) echo 5 ;;
+    devmon.main.confirm_fail) echo 1 ;;
+    devmon.main.recover_ok) echo 1 ;;
+    devmon.main.tail_seconds) echo 8 ;;
+    devmon.main.http_timeout) echo 2 ;;
+    devmon.main.ping_timeout) echo 1 ;;
+    devmon.main.dns_timeout) echo 2 ;;
+    devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
+    devmon.main.upstream_probe_timeout) echo 1 ;;
+    devmon.main.event_max_count) echo 48 ;;
+    devmon.main.evidence_dir) echo "$DEVMON_TEST_EVDIR" ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$BIN/uci-s7"
+start_watch "$WD_S7" fail 0 1 "$BIN/uci-s7"
+wait_status "$WD_S7" 40 || { stop_watch; fail "no status.json within 40s"; }
+wait_state "$WD_S7" outage 40 || \
+    { stop_watch; fail "did not reach outage within 40s (got '$(state_of "$WD_S7")')"; }
+# Bridge to recovery: healthy probes bring it into the recovery tail...
+printf 'ok\n' > "$WD_S7/ping.state"
+write_results "$WD_S7" 2 0 3
+wait_state "$WD_S7" recovering 30 || \
+    { stop_watch; fail "did not reach recovering within 30s (got '$(state_of "$WD_S7")')"; }
+# ...then an ICMP-only failure inside the tail. HTTP/DNS stay healthy, so
+# this must not bounce back to outage; it must close into normal instead.
+printf 'fail\n' > "$WD_S7/ping.state"
+saw_outage=0
+saw_normal=0
+i=0
+# tail_seconds is 8; on a loaded machine the wait_state hand-off can consume
+# seconds before this loop starts, which once flaked a full-suite run. Allow
+# 20s so the tail always has room to close even when the tick loop is slow.
+while [ "$i" -lt 20 ]; do
+    s=$(state_of "$WD_S7")
+    [ "$s" = "outage" ] && saw_outage=1
+    if [ "$s" = "normal" ]; then saw_normal=1; break; fi
+    sleep 1
+    i=$((i + 1))
+done
+[ "$saw_outage" -eq 0 ] || fail "ICMP-only failure bounced recovering back to outage"
+[ "$saw_normal" -eq 1 ] || \
+    fail "recovery tail never closed into normal (last state '$(state_of "$WD_S7")')"
+# The tick that closes the event publishes state=normal before the normal
+# branch runs again, so the pub-only-loss label appears one tick later.
+waited=0
+while [ "$waited" -lt 5 ]; do
+    degraded_of "$WD_S7" | grep -q 'pub-only-loss' && break
+    sleep 1
+    waited=$((waited + 1))
+done
+stop_watch
+degraded_of "$WD_S7" | grep -q 'pub-only-loss' || \
+    fail "ICMP-only tail failure should surface as pub-only-loss degraded"
+finish "recovering ignores ICMP-only failures"
+
+begin "DNS and domain HTTP failing with an IP response stay degraded; TCP recovery closes outage"
+WD_S8="$WORK/watch.s8"
+CUR_DIR="$WD_S8"
+start_watch "$WD_S8" fail 0 124 "$BIN/uci" 1
+wait_status "$WD_S8" 40 || fail "no status.json"
+sleep 3
+[ "$(state_of "$WD_S8")" = "normal" ] || fail "IP response must prevent total-outage claim"
+[ "$(event_traces "$WD_S8")" = "no" ] || fail "DNS outage with IP response opened an event"
+degraded_of "$WD_S8" | grep -q 'dns-degraded' || fail "DNS failure not surfaced"
+grep -q '"ip":{"ok":1,"total":2' "$WD_S8/status.json" || fail "IP counts missing"
+awk -F'\t' 'NF >= 27 && $26 == 1 && $27 == 2 { found=1 } END { exit !found }' "$WD_S8/ram.tsv" || fail "IP counts not preserved in evidence"
+write_results "$WD_S8" 0 124 2 0
+wait_state "$WD_S8" outage 40 || fail "all independent paths failed but no outage"
+write_results "$WD_S8" 0 124 3 1
+wait_state "$WD_S8" normal 40 || fail "IP-only recovery could not close outage while ICMP/DNS stayed down"
+stop_watch
+finish "IP evidence separates DNS failure and allows recovery"
+
+begin "missing and expired IP results cannot confirm an outage"
+WD_S9="$WORK/watch.s9"
+CUR_DIR="$WD_S9"
+start_watch "$WD_S9" fail 0 124 "$BIN/uci" pending
+wait_status "$WD_S9" 40 || fail "no status.json"
+sleep 3
+[ "$(event_traces "$WD_S9")" = "no" ] || fail "pending IP result counted as a failed probe"
+printf '{"mono":1,"ok":0,"total":2,"elapsed_ms":10,"codes":"000.28,000.28"}\n' > "$WD_S9/ip.result"
+waited=0
+while [ "$waited" -lt 20 ]; do
+    grep -q '"state":"stale"' "$WD_S9/status.json" && break
+    sleep 1
+    waited=$((waited + 1))
+done
+[ "$(event_traces "$WD_S9")" = "no" ] || fail "expired IP failure opened event"
+grep -q '"state":"stale"' "$WD_S9/status.json" || fail "expired IP result not marked stale"
+printf '{"mono":1,"ok":2,"total":2,"elapsed_ms":10,"codes":"404.0,404.0"}\n' > "$WD_S9/ip.result"
+sleep 4
+grep -q '"ip":{"ok":0,"total":0' "$WD_S9/status.json" || fail "expired IP success was treated as usable"
+stop_watch
+finish "unmeasured and stale results are honest"
+
+begin "without curl, ICMP plus DNS failures retain reduced-evidence fallback"
+WD_S10="$WORK/watch.s10"
+CUR_DIR="$WD_S10"
+start_watch "$WD_S10" fail 0 124 "$BIN/uci" pending
+printf '{"mono":1,"ok":0,"total":0,"elapsed_ms":0,"codes":"nocurl"}\n' > "$WD_S10/http.result"
+wait_state "$WD_S10" outage 40 || fail "no-curl fallback failed to open event"
+stop_watch
+degraded_of "$WD_S10" | grep -q 'no-curl' || fail "reduced capability not surfaced"
+finish "no-curl fallback keeps its explicit limitation"
+
+begin "conntrack hex and both NFQUEUE loss counters are published with window deltas"
+WD_S11="$WORK/watch.s11"
+CUR_DIR="$WD_S11"
+start_watch "$WD_S11" ok 2 0
+wait_status "$WD_S11" 40 || { stop_watch; fail "no status.json for counter fixture"; }
+cat > "$WD_S11/nf_conntrack_stat" <<'EOF'
+entries  clash_res  found  drop  early_drop  insert_failed
+0000001a 00000000 00000000 00000010 0000000a 00000002
+0000001a 00000000 00000000 00000005 00000003 00000001
+EOF
+printf '0 12345 1 2 65535 7 9 0\n' > "$WD_S11/nfqueue"
+waited=0
+while [ "$waited" -lt 12 ]; do
+    grep -q '"ct_entries":26' "$WD_S11/status.json" 2>/dev/null && break
+    sleep 1
+    waited=$((waited + 1))
+done
+stop_watch
+grep -q '"ct_entries":26' "$WD_S11/status.json" || fail "hex conntrack entries were not decoded (1a => 26)"
+grep -q '"ct_drop":21' "$WD_S11/status.json" || fail "hex conntrack drop sum was not decoded"
+grep -q '"ct_early_drop":13' "$WD_S11/status.json" || fail "hex conntrack early_drop sum was not decoded"
+grep -q '"ct_insert_failed":3' "$WD_S11/status.json" || fail "hex conntrack insert_failed sum was not decoded"
+grep -q '"nfq_queue_full":7' "$WD_S11/status.json" || fail "NFQUEUE queue-full column was not counted"
+grep -q '"nfq_delivery_failed":9' "$WD_S11/status.json" || fail "NFQUEUE delivery-failure column was not counted"
+grep -q '"nfq_drop":16' "$WD_S11/status.json" || fail "compatibility NFQUEUE sum is wrong"
+grep -q '"window":{"ct_drop":21,"ct_early_drop":13,"ct_insert_failed":3,"softnet_drop":0,"nfq_queue_full":7,"nfq_delivery_failed":9}' \
+    "$WD_S11/status.json" || fail "counter window deltas were not published"
+awk -F '\t' 'NF == 46 && $29 == 7 && $30 == 9 && $31 == 21 && $35 == 7 && $36 == 9 && $40 == 1 && $41 == 0 && $42 == 0 && $43 == 0 && $44 == 0 && $45 == 0 && $46 == 0 {ok=1}
+    END{exit !ok}' "$WD_S11/ram.tsv" || fail "loss windows missing from durable event source rows"
+finish "diagnostic counters are decoded and separated"
+
+begin "sampling-gap clears after a healthy heartbeat"
+WD_S12="$WORK/watch.s12"
+CUR_DIR="$WD_S12"
+GAP_UPTIME="$WORK/uptime.gap"
+printf '1000.00 500.00\n' > "$GAP_UPTIME"
+WATCH_UPTIME_FILE="$GAP_UPTIME" start_watch "$WD_S12" ok 2 0
+wait_status "$WD_S12" 40 || { WATCH_UPTIME_FILE=; stop_watch; fail "no status.json for gap fixture"; }
+printf '1100.00 500.00\n' > "$GAP_UPTIME"
+waited=0
+while [ "$waited" -lt 12 ]; do
+    degraded_of "$WD_S12" | grep -q 'sampling-gap' && break
+    sleep 1
+    waited=$((waited + 1))
+done
+degraded_of "$WD_S12" | grep -q 'sampling-gap' || fail "large monotonic jump did not add sampling-gap"
+printf '1101.00 500.00\n' > "$GAP_UPTIME"
+waited=0
+while [ "$waited" -lt 12 ]; do
+    degraded_of "$WD_S12" | grep -q 'sampling-gap' || break
+    sleep 1
+    waited=$((waited + 1))
+done
+WATCH_UPTIME_FILE=
+stop_watch
+degraded_of "$WD_S12" | grep -q 'sampling-gap' && fail "sampling-gap stayed after a healthy heartbeat"
+finish "sampling-gap tracks the current condition"
+
+begin "clock-jump clears after the configured healthy recovery rounds"
+WD_S13="$WORK/watch.s13"
+CUR_DIR="$WD_S13"
+JUMP_UPTIME="$WORK/uptime.clock"
+JUMP_CLOCK="$WORK/clock.epoch"
+JUMP_CLOCK_CMD="$WORK/clock-date"
+printf '2000.00 500.00\n' > "$JUMP_UPTIME"
+printf '20000\n' > "$JUMP_CLOCK"
+cat > "$JUMP_CLOCK_CMD" <<EOF
+#!/bin/sh
+cat "$JUMP_CLOCK"
+EOF
+chmod +x "$JUMP_CLOCK_CMD"
+WATCH_UPTIME_FILE="$JUMP_UPTIME" \
+WATCH_CLOCK_DATE_CMD="$JUMP_CLOCK_CMD" \
+WATCH_CLOCK_RECOVER_ROUNDS=2 \
+    start_watch "$WD_S13" ok 2 0
+wait_status "$WD_S13" 40 || {
+    WATCH_UPTIME_FILE= WATCH_CLOCK_DATE_CMD= WATCH_CLOCK_RECOVER_ROUNDS=
+    stop_watch
+    fail "no status.json for clock fixture"
+}
+printf '20500\n' > "$JUMP_CLOCK"
+waited=0
+while [ "$waited" -lt 12 ]; do
+    degraded_of "$WD_S13" | grep -q 'clock-jump' && break
+    sleep 1
+    waited=$((waited + 1))
+done
+degraded_of "$WD_S13" | grep -q 'clock-jump' || fail "wall clock jump did not add clock-jump"
+printf '20501\n' > "$JUMP_CLOCK"
+waited=0
+while [ "$waited" -lt 12 ]; do
+    degraded_of "$WD_S13" | grep -q 'clock-jump' || break
+    sleep 1
+    waited=$((waited + 1))
+done
+WATCH_UPTIME_FILE= WATCH_CLOCK_DATE_CMD= WATCH_CLOCK_RECOVER_ROUNDS=
+stop_watch
+degraded_of "$WD_S13" | grep -q 'clock-jump' && fail "clock-jump stayed after recovery rounds"
+finish "clock-jump has a defined recovery"
+
+begin "fingerprint coverage is bounded, honest and refreshed from cache"
+FP_FIX="$WORK/fingerprint-fixture"
+mkdir -p "$FP_FIX/uci" "$FP_FIX/hnat"
+printf '1\n' > "$FP_FIX/uci/ua2f.enabled"
+printf 'FF\n' > "$FP_FIX/uci/ua2f.custom_ua"
+printf 'FF\n' > "$FP_FIX/uci/autoua2f.custom_ua"
+printf '0\n' > "$FP_FIX/uci/flow_offloading"
+printf '0\n' > "$FP_FIX/uci/flow_offloading_hw"
+printf 'PID USER COMMAND\n100 root /usr/bin/ua2f\n' > "$FP_FIX/ps"
+cat > "$FP_FIX/rules" <<'EOF'
+*mangle
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -j NFQUEUE --queue-num 10010
+-A POSTROUTING -j TTL --ttl-set 128
+-A POSTROUTING -m comment --comment "sensitive-fixture_field=not-for-status" -j ACCEPT
+COMMIT
+EOF
+: > "$FP_FIX/lsmod"
+: > "$FP_FIX/hnat/hnat_entry"
+printf '5000.00 2500.00\n' > "$FP_FIX/uptime"
+: > "$FP_FIX/commands.log"
+: > "$FP_FIX/uci.log"
+WD_FP="$WORK/watch.fingerprint"
+CUR_DIR="$WD_FP"
+WATCH_UPTIME_FILE="$FP_FIX/uptime"
+WATCH_FP_UCI_DIR="$FP_FIX/uci"
+WATCH_FP_UCI_LOG="$FP_FIX/uci.log"
+WATCH_FP_PS_FILE="$FP_FIX/ps"
+WATCH_FP_RULES_FILE="$FP_FIX/rules"
+WATCH_FP_LSMOD_FILE="$FP_FIX/lsmod"
+WATCH_FP_COMMAND_LOG="$FP_FIX/commands.log"
+WATCH_FP_HNAT_PATH="$FP_FIX/hnat/hnat_entry"
+WATCH_FP_CACHE_SECONDS=4
+WATCH_HTTP_UA=FF
+start_watch "$WD_FP" fail 0 1
+wait_status "$WD_FP" 40 || { stop_watch; fail "no status.json for fingerprint fixture"; }
+"$JSON_PYTHON" - "$WD_FP/status.json" <<'PY' || fail "aligned fingerprint status was invalid or incomplete"
+import json, sys
+fp = json.load(open(sys.argv[1]))["fingerprint"]
+assert fp["summary"] == "aligned", fp
+assert fp["http_ua_state"] == "configured", fp
+assert fp["refresh_s"] == 4, fp
+assert fp["ua2f"]["enabled"] == "1", fp
+assert fp["ua2f"]["process_count"] == "1", fp
+assert fp["ua2f"]["nfqueue"] == "present", fp
+assert fp["ua2f"]["custom_ua"] == "FF", fp
+assert fp["ua2f"]["http_ua_match"] is True, fp
+assert fp["ttl"] == {"active": True, "value": "128"}, fp
+assert fp["flow_offloading"] == "0" and fp["flow_offloading_hw"] == "0", fp
+assert fp["hnat"] == "present", fp
+assert fp["hint"] == "lower-bound" and fp["coverage"] == "lower-bound", fp
+PY
+initial_command_count=$(wc -l < "$FP_FIX/commands.log" 2>/dev/null)
+initial_uci_count=$(wc -l < "$FP_FIX/uci.log" 2>/dev/null)
+sleep 2
+printf 'ChangedBrowser/1.0\n' > "$FP_FIX/uci/ua2f.custom_ua"
+printf 'ChangedBrowser/1.0\n' > "$FP_FIX/uci/autoua2f.custom_ua"
+printf '1\n' > "$FP_FIX/uci/flow_offloading"
+printf '1\n' > "$FP_FIX/uci/flow_offloading_hw"
+cat > "$FP_FIX/rules" <<'EOF'
+*mangle
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -j NFQUEUE --queue-num 10010
+-A POSTROUTING -j TTL --ttl-set 127
+COMMIT
+EOF
+sleep 1
+cached_summary=$(sed -n 's/.*"fingerprint":{"summary":"\([^"]*\)".*/\1/p' "$WD_FP/status.json")
+[ "$cached_summary" = aligned ] || \
+    fail "fingerprint refreshed before its cache interval ($cached_summary)"
+[ "$(wc -l < "$FP_FIX/commands.log" 2>/dev/null)" -eq "$initial_command_count" ] || \
+    fail "fingerprint commands ran again before cache expiry"
+[ "$(wc -l < "$FP_FIX/uci.log" 2>/dev/null)" -eq "$initial_uci_count" ] || \
+    fail "fingerprint UCI reads ran again before cache expiry"
+printf '5004.00 2502.00\n' > "$FP_FIX/uptime"
+waited=0
+while [ "$waited" -lt 12 ]; do
+    grep -q '"summary":"ua-mismatch"' "$WD_FP/status.json" 2>/dev/null \
+        && break
+    sleep 1
+    waited=$((waited + 1))
+done
+stop_watch
+grep -q '"summary":"ua-mismatch"' "$WD_FP/status.json" 2>/dev/null || \
+    fail "fingerprint cache did not refresh changed UA/config/rules"
+grep -q '"http_ua_match":false' "$WD_FP/status.json" 2>/dev/null || \
+    fail "refreshed fingerprint did not report UA mismatch"
+[ "$(grep -c '^iptables-save$' "$FP_FIX/commands.log" 2>/dev/null)" -ge 2 ] || \
+    fail "iptables-save was not rerun after fingerprint cache expiry"
+fingerprint_snapshot=$(find "$WD_FP" -name fingerprint_001.txt -print -quit 2>/dev/null)
+if grep -Eiq 'sensitive|fixture_field|not-for-status' "$WD_FP/status.json" \
+    "$WD_FP/fingerprint.cache" "$fingerprint_snapshot" 2>/dev/null; then
+    fail "fingerprint status/cache/evidence leaked raw command output"
+fi
+grep -q 'fingerprint-summary' "$fingerprint_snapshot" 2>/dev/null || \
+    fail "event did not capture a fingerprint summary"
+finish "UA matching, HNAT lower-bound hint, bounded caching and event snapshot"
+
+begin "omitted probe UA is explicit, not a false match or mismatch"
+unset WATCH_HTTP_UA
+WATCH_FP_CACHE_SECONDS=60
+WD_FP_OMITTED="$WORK/watch.fingerprint-omitted"
+CUR_DIR="$WD_FP_OMITTED"
+start_watch "$WD_FP_OMITTED" fail 0 1
+wait_status "$WD_FP_OMITTED" 40 || { stop_watch; fail "no status.json for omitted-UA fixture"; }
+sleep 2
+stop_watch
+"$JSON_PYTHON" - "$WD_FP_OMITTED/status.json" <<'PY' || fail "omitted probe UA was misrepresented"
+import json, sys
+fp = json.load(open(sys.argv[1]))["fingerprint"]
+assert fp["http_ua_state"] == "omitted", fp
+assert fp["summary"] == "probe-ua-omitted", fp
+assert fp["ua2f"]["custom_ua"] == "ChangedBrowser/1.0", fp
+assert fp["ua2f"]["http_ua_match"] is None, fp
+assert fp["coverage"] == "lower-bound", fp
+PY
+omitted_snapshot=$(find "$WD_FP_OMITTED" -name fingerprint_001.txt -print -quit 2>/dev/null)
+grep -q 'http_ua_match=omitted' "$omitted_snapshot" 2>/dev/null || \
+    fail "omitted UA was missing from event fingerprint evidence"
+grep -q 'ua_state=omitted' "$omitted_snapshot" 2>/dev/null || \
+    fail "event did not record the probe UA state"
+finish "changed UA2F configuration is preserved and omitted probe identity is visible"
+
+begin "missing UA2F and TTL rules are distinguished from unreadable commands"
+FP_FIX="$WORK/fingerprint-unavailable"
+mkdir -p "$FP_FIX/uci"
+printf '1\n' > "$FP_FIX/uci/ua2f.enabled"
+printf 'FF\n' > "$FP_FIX/uci/ua2f.custom_ua"
+printf 'FF\n' > "$FP_FIX/uci/autoua2f.custom_ua"
+printf '0\n' > "$FP_FIX/uci/flow_offloading"
+printf '0\n' > "$FP_FIX/uci/flow_offloading_hw"
+printf 'PID USER COMMAND\n101 root /etc/init.d/autoua2f start\n102 root sh /etc/init.d/ua2f start\n' > "$FP_FIX/ps"
+cat > "$FP_FIX/rules" <<'EOF'
+*mangle
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -j NFQUEUE --queue-num 4242
+-A PREROUTING -m comment --comment "misleading -j NFQUEUE --queue-num 10010 and -j TTL --ttl-set 128 text" -j ACCEPT
+COMMIT
+EOF
+: > "$FP_FIX/lsmod"
+printf '6000.00 3000.00\n' > "$FP_FIX/uptime"
+WD_FP_ABSENT="$WORK/watch.fingerprint-absent"
+CUR_DIR="$WD_FP_ABSENT"
+WATCH_UPTIME_FILE="$FP_FIX/uptime"
+WATCH_FP_UCI_DIR="$FP_FIX/uci"
+WATCH_FP_UCI_LOG=
+WATCH_FP_PS_FILE="$FP_FIX/ps"
+WATCH_FP_RULES_FILE="$FP_FIX/rules"
+WATCH_FP_LSMOD_FILE="$FP_FIX/lsmod"
+WATCH_FP_COMMAND_LOG=/dev/null
+WATCH_FP_HNAT_PATH="$FP_FIX/no-hnat"
+WATCH_FP_CACHE_SECONDS=60
+start_watch "$WD_FP_ABSENT" ok 2 0
+wait_status "$WD_FP_ABSENT" 40 || { stop_watch; fail "no status.json for absent-UA2F fixture"; }
+sleep 2
+stop_watch
+"$JSON_PYTHON" - "$WD_FP_ABSENT/status.json" <<'PY' || fail "UA2F absence status invalid"
+import json, sys
+fp = json.load(open(sys.argv[1]))["fingerprint"]
+assert fp["summary"] == "ua2f-unavailable", fp
+assert fp["ua2f"]["process_count"] == "0", fp
+assert fp["ua2f"]["nfqueue"] == "absent", fp
+assert fp["ttl"] == {"active": False, "value": "unknown"}, fp
+PY
+
+FP_FIX="$WORK/fingerprint-no-ttl"
+mkdir -p "$FP_FIX/uci"
+printf '1\n' > "$FP_FIX/uci/ua2f.enabled"
+printf 'FF\n' > "$FP_FIX/uci/ua2f.custom_ua"
+printf 'FF\n' > "$FP_FIX/uci/autoua2f.custom_ua"
+printf '0\n' > "$FP_FIX/uci/flow_offloading"
+printf '0\n' > "$FP_FIX/uci/flow_offloading_hw"
+printf 'PID USER COMMAND\n100 root /usr/bin/ua2f\n' > "$FP_FIX/ps"
+cat > "$FP_FIX/rules" <<'EOF'
+*mangle
+:PREROUTING ACCEPT [0:0]
+:POSTROUTING ACCEPT [0:0]
+-A PREROUTING -j NFQUEUE --queue-num 10010
+COMMIT
+EOF
+: > "$FP_FIX/lsmod"
+printf '7000.00 3500.00\n' > "$FP_FIX/uptime"
+WD_FP_TTL="$WORK/watch.fingerprint-no-ttl"
+CUR_DIR="$WD_FP_TTL"
+WATCH_UPTIME_FILE="$FP_FIX/uptime"
+WATCH_FP_UCI_DIR="$FP_FIX/uci"
+WATCH_FP_UCI_LOG=
+WATCH_FP_PS_FILE="$FP_FIX/ps"
+WATCH_FP_RULES_FILE="$FP_FIX/rules"
+WATCH_FP_LSMOD_FILE="$FP_FIX/lsmod"
+WATCH_FP_COMMAND_LOG=/dev/null
+WATCH_FP_HNAT_PATH="$FP_FIX/no-hnat"
+start_watch "$WD_FP_TTL" ok 2 0
+wait_status "$WD_FP_TTL" 40 || { stop_watch; fail "no status.json for missing-TTL fixture"; }
+sleep 2
+stop_watch
+"$JSON_PYTHON" - "$WD_FP_TTL/status.json" <<'PY' || fail "missing TTL status invalid"
+import json, sys
+fp = json.load(open(sys.argv[1]))["fingerprint"]
+assert fp["summary"] == "ttl-unavailable", fp
+assert fp["ttl"] == {"active": False, "value": "unknown"}, fp
+PY
+
+FP_FIX="$WORK/fingerprint-command-failure"
+mkdir -p "$FP_FIX/uci"
+printf '1\n' > "$FP_FIX/uci/ua2f.enabled"
+printf 'FF\n' > "$FP_FIX/uci/ua2f.custom_ua"
+printf 'FF\n' > "$FP_FIX/uci/autoua2f.custom_ua"
+printf '0\n' > "$FP_FIX/uci/flow_offloading"
+printf '0\n' > "$FP_FIX/uci/flow_offloading_hw"
+printf 'PID USER COMMAND\n100 root /usr/bin/ua2f\n' > "$FP_FIX/ps"
+printf 'sensitive=fixture_field=not-for-status\n' > "$FP_FIX/rules"
+: > "$FP_FIX/lsmod"
+printf '8000.00 4000.00\n' > "$FP_FIX/uptime"
+WD_FP_FAIL="$WORK/watch.fingerprint-command-failure"
+CUR_DIR="$WD_FP_FAIL"
+WATCH_UPTIME_FILE="$FP_FIX/uptime"
+WATCH_FP_UCI_DIR="$FP_FIX/uci"
+WATCH_FP_UCI_LOG=
+WATCH_FP_PS_FILE="$FP_FIX/ps"
+WATCH_FP_RULES_FILE="$FP_FIX/rules"
+WATCH_FP_LSMOD_FILE="$FP_FIX/lsmod"
+WATCH_FP_COMMAND_LOG=/dev/null
+WATCH_FP_HNAT_PATH="$FP_FIX/no-hnat"
+WATCH_FP_SAVE_FAIL=1
+start_watch "$WD_FP_FAIL" ok 2 0
+wait_status "$WD_FP_FAIL" 40 || { stop_watch; fail "no status.json for command-failure fixture"; }
+sleep 2
+stop_watch
+WATCH_FP_SAVE_FAIL=0
+"$JSON_PYTHON" - "$WD_FP_FAIL/status.json" <<'PY' || fail "command failure was not reported as unknown"
+import json, sys
+fp = json.load(open(sys.argv[1]))["fingerprint"]
+assert fp["summary"] == "unknown", fp
+assert fp["ua2f"]["nfqueue"] == "unknown", fp
+assert fp["ttl"] == {"active": None, "value": "unknown"}, fp
+PY
+if grep -Eiq 'sensitive|fixture_redacted_value|not-for-status' "$WD_FP_FAIL/status.json" \
+    "$WD_FP_FAIL/fingerprint.cache" \
+    "$(find "$WD_FP_FAIL" -name fingerprint_001.txt -print -quit 2>/dev/null)" 2>/dev/null; then
+    fail "failed command output leaked into fingerprint artifacts"
+fi
+finish "missing UA2F/TTL and command failure stay explicit"
+
+echo "----------------------------------------"
+if [ "$failures" -eq 0 ]; then
+    echo "watch state tests PASSED"
+    exit 0
+fi
+echo "$failures assertion(s) failed"
+exit 1

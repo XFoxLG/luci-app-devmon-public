@@ -1,0 +1,77 @@
+#!/bin/sh
+# Select the architecture-specific timing helper. The Lua path is a field-tested
+# fallback for platforms outside the two shipped router builds.
+set -u
+
+HELPER_DIR="${DEVMON_RUNTIME_DIR:-/usr/libexec/devmon}"
+LUA_BIN="${DEVMON_RUNTIME_LUA:-lua}"
+
+runtime_arch="${DEVMON_RUNTIME_ARCH:-}"
+if [ -z "$runtime_arch" ]; then
+    # Both shipped musl roots expose a stable architecture marker. Checking it
+    # avoids launching uname in the 500 ms hot path.
+    if [ -e /lib/ld-musl-mipsel-sf.so.1 ]; then
+        runtime_arch=mipsel
+    elif [ -e /lib/ld-musl-aarch64.so.1 ]; then
+        runtime_arch=aarch64
+    else
+        runtime_arch=$(uname -m 2>/dev/null || true)
+    fi
+fi
+
+case "$runtime_arch" in
+    mips|mips32|mipsel|mips32el)
+        helper="$HELPER_DIR/devmon-runtime-mipsel"
+        ;;
+    aarch64|arm64)
+        helper="$HELPER_DIR/devmon-runtime-aarch64"
+        ;;
+    *)
+        helper=""
+        ;;
+esac
+
+if [ -n "$helper" ] && [ -x "$helper" ]; then
+    exec "$helper" "$@"
+fi
+
+case "${1:-}" in
+    mono-ms)
+        [ "$#" -eq 1 ] || exit 64
+        awk '{ printf "%.0f\n", ($1 + 0) * 1000; exit }' /proc/uptime 2>/dev/null \
+            || exit 70
+        ;;
+    sleep-ms)
+        [ "$#" -eq 2 ] || exit 64
+        case "$2" in ''|*[!0-9]*) exit 64 ;; esac
+        [ "$2" -ge 1 ] 2>/dev/null && [ "$2" -le 600000 ] 2>/dev/null \
+            || exit 64
+        command -v "$LUA_BIN" >/dev/null 2>&1 || exit 69
+        # Lua 5.1's positional arguments after -e depend on the host-visible
+        # command line. An environment value is unambiguous on every shipped
+        # shell and is consumed before exec replaces this wrapper.
+        export DEVMON_SLEEP_MS="$2"
+        exec "$LUA_BIN" -e '
+            local ok, n = pcall(require, "nixio")
+            if not ok or type(n.nanosleep) ~= "function" then os.exit(69) end
+            local ms = tonumber(os.getenv("DEVMON_SLEEP_MS"))
+            if not ms or ms < 1 or ms > 600000 or ms % 1 ~= 0 then
+                os.exit(64)
+            end
+            local sec = math.floor(ms / 1000)
+            local nsec = (ms % 1000) * 1000000
+            while true do
+                local slept, rem_sec, rem_nsec = n.nanosleep(sec, nsec)
+                if slept then os.exit(0) end
+                if type(rem_sec) ~= "number" or type(rem_nsec) ~= "number" then
+                    os.exit(70)
+                end
+                sec, nsec = rem_sec, rem_nsec
+            end
+        '
+        ;;
+    *)
+        echo "usage: devmon-runtime mono-ms | sleep-ms <1..600000>" >&2
+        exit 64
+        ;;
+esac

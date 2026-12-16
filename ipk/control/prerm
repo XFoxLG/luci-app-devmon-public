@@ -1,0 +1,51 @@
+#!/bin/sh
+[ -z "$IPKG_INSTROOT" ] || exit 0
+
+# Read the DHCP package before changing service state. A failed configuration
+# read must not look like an absent option and leave a dangling lease hook.
+dhcp_config=$(uci -q show dhcp 2>/dev/null) || {
+    printf 'devmon-prerm: cannot read DHCP configuration\n' >&2
+    exit 1
+}
+release_identity_hook=0
+if printf '%s\n' "$dhcp_config" |
+    grep -Fqx "dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'"; then
+    release_identity_hook=1
+elif printf '%s\n' "$dhcp_config" |
+    grep -Fqx 'dhcp.@dnsmasq[0].dhcpscript=/usr/bin/devmon-identity.sh'; then
+    release_identity_hook=1
+fi
+
+if [ -x /etc/init.d/devmon ]; then
+    /etc/init.d/devmon stop || {
+        printf 'devmon-prerm: cleanup failed; keeping service and ownership records\n' >&2
+        exit 1
+    }
+    /etc/init.d/devmon disable || {
+        printf 'devmon-prerm: disable failed\n' >&2
+        exit 1
+    }
+fi
+
+# Release the DHCP lease hook, but only when it is still ours. Matching on the
+# value rather than deleting unconditionally is what keeps a hook installed by
+# another package after this one is removed.
+#
+# Leaving a dangling dhcp-script behind would be worse than not hooking at all:
+# dnsmasq would try to run a deleted file on every lease event.
+if [ "$release_identity_hook" = 1 ]; then
+    uci -q delete dhcp.@dnsmasq[0].dhcpscript && uci -q commit dhcp || {
+        printf 'devmon-prerm: DHCP hook release failed\n' >&2
+        exit 1
+    }
+    /etc/init.d/dnsmasq reload || {
+        printf 'devmon-prerm: dnsmasq reload failed\n' >&2
+        exit 1
+    }
+fi
+
+# Saved evidence (/etc/devmon/evidence), the identity registry
+# (/etc/devmon/registry.tsv) and the capacity ledger (/etc/devmon/capacity.tsv)
+# are intentionally kept on removal: all are records the administrator may
+# still want, and none affects the system once the service is gone.
+exit 0

@@ -1,0 +1,33 @@
+dist/
+dist-release/
+**/__pycache__/
+*.py[cod]
+docs/router-precheck-*.txt
+native/devmon-runtime
+ipk/data/usr/libexec/devmon/devmon-runtime-aarch64
+ipk/data/usr/libexec/devmon/devmon-runtime-mipsel
+
+# Local evidence and generated test fixtures
+*.ipk
+/tests/**/*.tsv
+/tests/**/*.json
+/tests/**/*.jsonl
+/tests/**/*.meta
+/tests/bb-test/
+/tests/portal-activity-run-*/
+/tests/portal-diagnostics-*/
+/tests/.collector-activity-debug.sh
+/tests/.net-watch-race-*.sh
+
+# Keep private local notes and field records out of future commits
+/AGENTS.md
+/docs/handoff-*.md
+/docs/router-state-*.md
+/docs/incident-*.md
+/docs/research-*.md
+/docs/validation-*.md
+/docs/plans/
+/tools/router-*.py
+/tools/router-*.sh
+/tests/**/*.log
+/tools/**/*.log

@@ -1,0 +1,375 @@
+<%+header%>
+<link rel="stylesheet" href="/luci-static/resources/devmon/devmon.css?v=0.13.14">
+<div id="devmon-root"
+     data-url-status="<%=url("admin/status/devmon_status")%>"
+     data-url-events="<%=url("admin/status/devmon_events")%>"
+     data-url-event="<%=url("admin/status/devmon_event")%>"
+     data-url-mark="<%=url("admin/status/devmon_mark")%>"
+data-url-policy="<%=url("admin/status/devmon_policy")%>"
+data-url-policy-preview="<%=url("admin/status/devmon_policy_preview")%>"
+data-url-policy-save="<%=url("admin/status/devmon_policy_save")%>"
+data-url-identity="<%=url("admin/status/devmon_identity")%>"
+data-url-policy-device="<%=url("admin/status/devmon_policy_device")%>"
+data-url-shaping-save="<%=url("admin/status/devmon_shaping_save")%>"
+data-url-engine-save="<%=url("admin/status/devmon_engine_save")%>"
+data-url-capacity="<%=url("admin/status/devmon_capacity")%>"
+data-url-usage="<%=url("admin/status/devmon_usage")%>"
+data-url-upnp="<%=url("admin/status/devmon_upnp")%>"
+     data-url-stats-export="<%=url("admin/status/devmon_stats_export")%>"
+     data-url-stats-switch="<%=url("admin/status/devmon_stats_switch")%>"
+     data-url-stats-save="<%=url("admin/status/devmon_stats_save")%>"
+     data-url-stats-backup="<%=url("admin/status/devmon_stats_backup")%>"
+     data-url-stats-restore="<%=url("admin/status/devmon_stats_restore")%>"
+     data-token="<% if type(token) == "string" then %><%=token%><% end %>">
+  <div class="devmon-heading">
+    <h2>设备管理</h2>
+    <a href="https://github.com/XFoxLG/luci-app-devmon-public/blob/main/docs/user-guide.md" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">使用说明</a>
+  </div>
+
+  <div class="devmon-toolbar">
+    <button type="button" id="devmon-pause" aria-pressed="false">暂停页面刷新</button>
+    <button type="button" id="devmon-refresh-once">刷新一次</button>
+    <form id="devmon-mark-form" method="post" action="<%=url("admin/status/devmon_mark")%>" style="display:inline;">
+      <input type="hidden" name="token" value="<% if type(token) == "string" then %><%=token%><% end %>">
+      <button type="submit" id="devmon-mark-btn">现在网络异常，留证</button>
+    </form>
+    <span class="devmon-sub" id="devmon-mark-status" role="status" aria-live="polite"></span>
+  </div>
+
+  <div class="devmon-banner" id="devmon-collect-banner" role="status"></div>
+  <div class="devmon-banner" id="devmon-watch-banner" role="status"></div>
+  <div class="devmon-banner" id="devmon-pause-banner" role="status"></div>
+  <div id="devmon-live" class="devmon-visually-hidden" aria-live="polite"></div>
+
+  <div class="devmon-strip">
+    <span class="devmon-chip"><span class="devmon-chip-label">采集</span><span id="devmon-collect-state" class="devmon-state-idle">等待数据</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">采集周期</span><span id="devmon-collect-interval">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">更新</span><span id="devmon-updated">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">连接</span><span id="devmon-ct">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">全网下行</span><span id="devmon-wanrx">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">全网上行</span><span id="devmon-wantx">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">记录器</span><span id="devmon-watch-state" class="devmon-state-idle">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">WAN</span><span id="devmon-watch-wan">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">公网</span><span id="devmon-watch-pub">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">DNS</span><span id="devmon-watch-dns">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">HTTP</span><span id="devmon-watch-http">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">IP 直连</span><span id="devmon-watch-ip">-</span></span>
+    <span class="devmon-chip devmon-col-sm-hide"><span class="devmon-chip-label">系统</span><span id="devmon-watch-sys">-</span></span>
+    <span class="devmon-chip devmon-col-sm-hide"><span class="devmon-chip-label">NFQUEUE</span><span id="devmon-watch-nfq">-</span></span>
+    <span class="devmon-chip devmon-col-sm-hide"><span class="devmon-chip-label">丢包计数</span><span id="devmon-watch-counters">-</span></span>
+    <span class="devmon-chip"><span class="devmon-chip-label">降级</span><span id="devmon-watch-degraded">-</span></span>
+  </div>
+
+  <div class="devmon-tabs" role="tablist" aria-label="设备管理页面">
+    <button type="button" id="devmon-tab-devices" data-tab="devices" aria-selected="true" aria-controls="devmon-panel-devices" tabindex="0" role="tab">设备</button>
+    <button type="button" id="devmon-tab-events" data-tab="events" aria-selected="false" aria-controls="devmon-panel-events" tabindex="-1" role="tab">事件</button>
+    <button type="button" id="devmon-tab-policy" data-tab="policy" aria-selected="false" aria-controls="devmon-panel-policy" tabindex="-1" role="tab">限速与禁网</button>
+    <button type="button" id="devmon-tab-usage" data-tab="usage" aria-selected="false" aria-controls="devmon-panel-usage" tabindex="-1" role="tab">流量统计</button>
+    <button type="button" id="devmon-tab-upnp" data-tab="upnp" aria-selected="false" aria-controls="devmon-panel-upnp" tabindex="-1" role="tab">UPnP 映射</button>
+  </div>
+
+  <p class="devmon-sub" id="devmon-table-scroll-note">表格较宽时可横向滚动，键盘可聚焦表格后用左右方向键查看。</p>
+  <div class="devmon-tabpanel" id="devmon-panel-devices" data-panel="devices" role="tabpanel" aria-labelledby="devmon-tab-devices">
+    <div class="devmon-toolbar">
+      <label for="devmon-search">搜索</label>
+      <input type="search" id="devmon-search" placeholder="名称、IP 或 MAC">
+      <label for="devmon-filter">筛选</label>
+      <select id="devmon-filter">
+        <option value="all">全部</option>
+        <option value="online">最近可见</option>
+        <option value="offline">最近离线</option>
+      </select>
+      <label for="devmon-sort">排序</label>
+      <select id="devmon-sort">
+        <option value="default">默认（稳定）</option>
+        <option value="rx">按下行</option>
+        <option value="tx">按上行</option>
+        <option value="conns">按连接数</option>
+      </select>
+      <span class="devmon-sub" id="devmon-count"></span>
+    </div>
+    <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-table-caption" aria-describedby="devmon-table-scroll-note">
+    <table class="devmon-table" id="devmon-table">
+      <caption class="devmon-visually-hidden" id="devmon-table-caption">局域网设备列表：名称、地址、在线状态、速率、连接数与详情</caption>
+      <thead>
+        <tr>
+          <th scope="col">设备</th>
+          <th scope="col" class="devmon-col-sm-hide">IP</th>
+          <th scope="col">状态</th>
+          <th scope="col" class="num">下行</th>
+          <th scope="col" class="num">上行</th>
+          <th scope="col" class="num">连接数</th>
+          <th scope="col">详情</th>
+        </tr>
+      </thead>
+      <tbody id="devmon-rows">
+        <tr id="devmon-rows-loading"><td colspan="7">加载中…</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </div>
+
+  <div class="devmon-tabpanel" id="devmon-panel-events" data-panel="events" role="tabpanel" aria-labelledby="devmon-tab-events" hidden>
+    <h3>本次页面提示</h3>
+    <p class="devmon-sub">跨会话的记录见下方已保存事件。</p>
+    <ul id="devmon-notices" class="devmon-notices"></ul>
+
+    <h3 style="margin-top:14px;">已保存事件</h3>
+    <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-events-table-caption" aria-describedby="devmon-table-scroll-note">
+    <table class="devmon-table" id="devmon-events-table">
+      <caption class="devmon-visually-hidden" id="devmon-events-table-caption">已保存事件列表：编号、开始时间、结局、证据分类、门户响应、上游节点、大小与下载</caption>
+      <thead>
+        <tr>
+          <th scope="col">事件 ID</th>
+          <th scope="col">开始时间（本地）</th>
+          <th scope="col">结局</th>
+          <th scope="col">证据分类</th>
+          <th scope="col">网络门户（断网时）</th>
+          <th scope="col">上游节点（断网时）</th>
+          <th scope="col" class="num">大小</th>
+          <th scope="col">操作</th>
+        </tr>
+      </thead>
+      <tbody id="devmon-events-rows">
+        <tr id="devmon-events-loading"><td colspan="8">加载中…</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="devmon-sub">事件只保存在本机。证据分类用于定位，不能直接判定根因；ICMP 失败率不是应用丢包率。轻微卡顿可能未达到自动留证门槛，可点“现在网络异常，留证”。</p>
+  </div>
+
+  <div class="devmon-tabpanel" id="devmon-panel-policy" data-panel="policy" role="tabpanel" aria-labelledby="devmon-tab-policy" hidden>
+    <div class="devmon-banner" id="devmon-policy-banner" role="status"></div>
+
+    <div class="devmon-strip">
+      <span class="devmon-chip"><span class="devmon-chip-label">禁网状态</span><span id="devmon-policy-state" class="devmon-state-idle">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">生效规则</span><span id="devmon-policy-active">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">阻断方式</span><span id="devmon-policy-target">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">身份档案</span><span id="devmon-policy-registry">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">内核已装</span><span id="devmon-policy-verified">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">整形状态</span><span id="devmon-shaping-state" class="devmon-state-idle">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">下载整形口</span><span id="devmon-shaping-lan">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">上传整形口</span><span id="devmon-shaping-wan">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">有效下行</span><span id="devmon-shaping-effective">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">自适应</span><span id="devmon-autorate-action">-</span></span>
+    </div>
+
+    <div class="devmon-toolbar">
+      <label for="devmon-policy-enabled">
+        <input type="checkbox" id="devmon-policy-enabled">
+        启用设备禁网
+      </label>
+      <button type="button" id="devmon-policy-add">新增规则</button>
+      <button type="button" id="devmon-policy-save">保存并应用</button>
+      <span class="devmon-sub" id="devmon-policy-save-status" role="status" aria-live="polite"></span>
+    </div>
+    <div class="devmon-toolbar">
+      <label for="devmon-shaping-enabled">
+        <input type="checkbox" id="devmon-shaping-enabled">
+        启用总带宽整形
+      </label>
+      <label for="devmon-autorate-enabled">
+        <input type="checkbox" id="devmon-autorate-enabled">
+        自适应下行（实验）
+      </label>
+      <span class="devmon-sub" id="devmon-shaping-status" role="status" aria-live="polite"></span>
+    </div>
+    <div class="devmon-toolbar">
+      <label for="devmon-autorate-min">最低下行 kbit/s
+        <input type="number" id="devmon-autorate-min" min="1000" max="1000000" step="1000" inputmode="numeric">
+      </label>
+      <label for="devmon-autorate-max">最高下行 kbit/s
+        <input type="number" id="devmon-autorate-max" min="1001" max="1000000" step="1000" inputmode="numeric">
+      </label>
+      <label for="devmon-autorate-threshold">RTT 容忍 ms
+        <input type="number" id="devmon-autorate-threshold" min="5" max="1000" step="1" inputmode="numeric">
+      </label>
+      <label for="devmon-autorate-refractory">降速后恢复等待(秒)
+        <input type="number" id="devmon-autorate-refractory" min="10" max="3600" step="10" inputmode="numeric">
+      </label>
+      <button type="button" id="devmon-autorate-save">保存自适应参数</button>
+    </div>
+    <p class="devmon-sub" id="devmon-autorate-note">需启用总带宽整形并配置非零下行值。仅调整下行；信号不可用时保持最后确认值。</p>
+    <div class="devmon-toolbar">
+      <label for="devmon-engine-select">执行引擎</label>
+      <select id="devmon-engine-select">
+        <option value="legacy">分体引擎（默认）</option>
+        <option value="net">统一引擎</option>
+      </select>
+      <span class="devmon-sub" id="devmon-engine-status" role="status" aria-live="polite"></span>
+    </div>
+
+    <div class="devmon-capacity-card" id="devmon-capacity-card">
+      <div class="devmon-capacity-head">
+        <strong>每小时流量峰值</strong>
+        <span class="devmon-sub" id="devmon-capacity-summary" role="status" aria-live="polite">等待数据…</span>
+      </div>
+      <div class="devmon-bars" id="devmon-capacity-bars" role="img" aria-label="最近 24 小时每小时的下行峰值柱状图"></div>
+      <p class="devmon-sub" id="devmon-capacity-note">记录实际用到的带宽，不代表可用容量；空闲时读数偏低。</p>
+    </div>
+
+    <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-policy-table-caption" aria-describedby="devmon-table-scroll-note">
+    <table class="devmon-table" id="devmon-policy-table">
+      <caption class="devmon-visually-hidden" id="devmon-policy-table-caption">限速规则列表：启用、名称、目标地址、上下行上限、禁网、时段与星期</caption>
+      <thead>
+        <tr>
+          <th scope="col">启用</th>
+          <th scope="col">名称</th>
+          <th scope="col">目标地址</th>
+          <th scope="col" class="num">下行 kbit/s</th>
+          <th scope="col" class="num">上行 kbit/s</th>
+          <th scope="col">禁网</th>
+          <th scope="col">时段</th>
+          <th scope="col">星期</th>
+          <th scope="col">操作</th>
+        </tr>
+      </thead>
+      <tbody id="devmon-policy-rows"></tbody>
+    </table>
+    </div>
+    <p class="devmon-sub" id="devmon-policy-empty" hidden>还没有规则。点"新增规则"添加一条。</p>
+
+    <p class="devmon-sub" id="devmon-policy-address-note">目标支持单个 IPv4、网段或地址范围；设备规则请从设备详情添加。</p>
+    <p class="devmon-sub" id="devmon-policy-rate-note">限速单位 kbit/s；网段共享额度。逐设备上行不支持，下行需要统一引擎与可用硬件队列。</p>
+    <p class="devmon-sub" id="devmon-policy-time-note">起止相同表示全天；结束早于开始表示跨午夜。</p>
+    <p class="devmon-sub">禁网只限制 IPv4 外网转发，保留局域网和管理页；局域网代理仍可能转发。分体引擎只拦新连接，统一引擎会中断已建立的连接。切换引擎会重启服务。</p>
+    <p class="devmon-sub">“内核已装”用于确认规则生效。HNAT 上传可能绕过总带宽上行整形，请以实际流量为准。</p>
+  </div>
+
+  <div class="devmon-tabpanel" id="devmon-panel-usage" data-panel="usage" role="tabpanel" aria-labelledby="devmon-tab-usage" hidden>
+    <div class="devmon-strip">
+      <span class="devmon-chip"><span class="devmon-chip-label">统计日</span><span id="devmon-usage-day">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">本月已记</span><span id="devmon-usage-monthdays">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">读数年龄</span><span id="devmon-usage-updated">-</span></span>
+    </div>
+
+    <h3>每设备流量（今日 / 本月）</h3>
+    <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-usage-table-caption" aria-describedby="devmon-table-scroll-note">
+    <table class="devmon-table" id="devmon-usage-table">
+      <caption class="devmon-visually-hidden" id="devmon-usage-table-caption">每设备流量统计：今日与本月到现在为止的下行、上行总量</caption>
+      <thead>
+        <tr>
+          <th scope="col">设备</th>
+          <th scope="col" class="devmon-col-sm-hide">IP</th>
+          <th scope="col" class="num">今日下行</th>
+          <th scope="col" class="num">今日上行</th>
+          <th scope="col" class="num">本月下行</th>
+          <th scope="col" class="num">本月上行</th>
+        </tr>
+      </thead>
+      <tbody id="devmon-usage-rows">
+        <tr id="devmon-usage-loading"><td colspan="6">加载中…</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="devmon-sub" id="devmon-usage-rxnote"></p>
+
+    <div class="devmon-toolbar">
+      <label for="devmon-stats-backend-input">统计后端</label>
+      <select id="devmon-stats-backend-input">
+        <option value="auto">自动选择</option>
+        <option value="disabled">关闭每设备流量统计</option>
+      </select>
+      <label for="devmon-stats-protocol"><input type="checkbox" id="devmon-stats-protocol"> 启用协议/应用影子统计</label>
+      <label for="devmon-stats-domains"><input type="checkbox" id="devmon-stats-domains"> 保存域名历史</label>
+      <label for="devmon-stats-topn">每设备 Top-N <input type="number" id="devmon-stats-topn" min="1" max="500" step="1"></label>
+      <label for="devmon-stats-flush">落盘间隔秒 <input type="number" id="devmon-stats-flush" min="60" max="86400" step="60"></label>
+      <label for="devmon-stats-retention">明细保留天数 <input type="number" id="devmon-stats-retention" min="1" max="3650" step="1"></label>
+      <button type="button" id="devmon-stats-save">保存统计设置</button>
+      <span class="devmon-sub" id="devmon-stats-save-status" role="status" aria-live="polite"></span>
+    </div>
+
+    <h3 style="margin-top:14px;">协议、应用与 IPv6</h3>
+    <div class="devmon-strip">
+      <span class="devmon-chip"><span class="devmon-chip-label">总量后端</span><span id="devmon-stats-backend">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">分类后端</span><span id="devmon-stats-classification-backend">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">采样覆盖</span><span id="devmon-stats-coverage">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">影子观察</span><span id="devmon-stats-shadow">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">最近采集</span><span id="devmon-stats-cost">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">今日明细写入</span><span id="devmon-stats-budget">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">历史占用</span><span id="devmon-stats-history">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">切换门槛</span><span id="devmon-stats-ready">-</span></span>
+    </div>
+    <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-app-table-caption" aria-describedby="devmon-table-scroll-note">
+    <table class="devmon-table" id="devmon-app-table">
+      <caption class="devmon-visually-hidden" id="devmon-app-table-caption">按设备和应用汇总的协议分类流量</caption>
+      <thead>
+        <tr><th>设备</th><th class="devmon-col-sm-hide">地址族</th><th>应用/协议</th><th class="num">下行</th><th class="num">上行</th><th>置信度</th></tr>
+      </thead>
+      <tbody id="devmon-app-rows"><tr id="devmon-app-loading"><td colspan="6">加载中…</td></tr></tbody>
+    </table>
+    </div>
+    <p class="devmon-sub" id="devmon-app-note"></p>
+
+    <h3 style="margin-top:14px;">域名历史</h3>
+    <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-domain-table-caption" aria-describedby="devmon-table-scroll-note">
+    <table class="devmon-table" id="devmon-domain-table">
+      <caption class="devmon-visually-hidden" id="devmon-domain-table-caption">按设备和域名汇总的流量</caption>
+      <thead><tr><th>设备</th><th>域名</th><th class="num">下行</th><th class="num">上行</th></tr></thead>
+      <tbody id="devmon-domain-rows"><tr id="devmon-domain-loading"><td colspan="4">加载中…</td></tr></tbody>
+    </table>
+    </div>
+    <p class="devmon-sub">域名只在本机保存；没有可信解析源时为空。</p>
+
+    <h3 style="margin-top:14px;">导出与接管 nlbwmon</h3>
+    <div class="devmon-toolbar">
+      <button type="button" id="devmon-export-devices">导出设备总量 CSV</button>
+      <button type="button" id="devmon-export-devices-json">导出设备总量 JSON</button>
+      <button type="button" id="devmon-export-apps">导出应用 CSV</button>
+      <button type="button" id="devmon-export-apps-json">导出应用 JSON</button>
+      <button type="button" id="devmon-export-domains">导出域名 CSV</button>
+      <button type="button" id="devmon-export-domains-json">导出域名 JSON</button>
+      <button type="button" id="devmon-stats-backup" aria-describedby="devmon-stats-backup-note">下载历史备份</button>
+      <label for="devmon-stats-restore-file">恢复备份
+        <input type="file" id="devmon-stats-restore-file" accept="application/json,.json">
+      </label>
+      <button type="button" id="devmon-stats-restore-backup">校验并恢复</button>
+      <button type="button" id="devmon-stats-takeover">成为主统计并停用 nlbwmon</button>
+      <button type="button" id="devmon-stats-restore">恢复 nlbwmon</button>
+      <span class="devmon-sub" id="devmon-stats-switch-status" role="status" aria-live="polite"></span>
+      <p class="devmon-sub" id="devmon-stats-backup-note">截断备份不能恢复；需要全部明细时使用 CSV / JSON 导出。</p>
+    </div>
+
+    <p class="devmon-sub">总量包含包头，按路由器本地日期累计。应用分类只覆盖可见流量，不能视为完整用量；接管门槛未通过时继续保留 nlbwmon。</p>
+  </div>
+
+  <div class="devmon-tabpanel" id="devmon-panel-upnp" data-panel="upnp" role="tabpanel" aria-labelledby="devmon-tab-upnp" hidden>
+    <div class="devmon-strip">
+      <span class="devmon-chip"><span class="devmon-chip-label">服务</span><span id="devmon-upnp-running">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">UPnP</span><span id="devmon-upnp-enabled">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">NAT-PMP</span><span id="devmon-upnp-natpmp">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">活动映射</span><span id="devmon-upnp-count">-</span></span>
+      <span class="devmon-chip"><span class="devmon-chip-label">来源</span><span id="devmon-upnp-source">-</span></span>
+    </div>
+
+    <h3>活动端口映射</h3>
+    <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-upnp-table-caption" aria-describedby="devmon-table-scroll-note">
+    <table class="devmon-table" id="devmon-upnp-table">
+      <caption class="devmon-visually-hidden" id="devmon-upnp-table-caption">当前由 UPnP / NAT-PMP 自动申请并在内核生效的端口映射</caption>
+      <thead>
+        <tr>
+          <th scope="col">协议</th>
+          <th scope="col" class="num">外部端口</th>
+          <th scope="col">设备</th>
+          <th scope="col">内部地址</th>
+          <th scope="col" class="devmon-col-sm-hide">内部端口</th>
+          <th scope="col" class="devmon-col-sm-hide">描述</th>
+        </tr>
+      </thead>
+      <tbody id="devmon-upnp-rows">
+        <tr id="devmon-upnp-loading"><td colspan="6">加载中…</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <p class="devmon-sub" id="devmon-upnp-note"></p>
+
+    <p class="devmon-sub">此页只读，配置请到“服务 → UPnP”。映射由设备临时申请，重启后需重新申请；空列表可能正常。</p>
+  </div>
+
+  <noscript>
+    <p>启用 JavaScript 后可查看和操作此页面。</p>
+  </noscript>
+  <p class="devmon-foot" id="devmon-foot"></p>
+</div>
+<script src="/luci-static/resources/devmon/devmon.js?v=0.13.14"></script>
+<%+footer%>

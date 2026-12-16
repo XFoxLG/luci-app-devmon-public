@@ -1,0 +1,211 @@
+#!/bin/sh
+# Guard against running on a build host during offline/ipk extraction.
+[ -z "$IPKG_INSTROOT" ] || exit 0
+[ -x /etc/init.d/devmon ] || exit 0
+set -e
+# Missing keys are expected in the conditional reads below. A failed write or
+# service action must instead make opkg report that configuration is incomplete.
+trap 'postinst_rc=$?; if [ "$postinst_rc" -ne 0 ]; then printf "devmon-postinst: configuration failed (exit %s)\n" "$postinst_rc" >&2; fi' EXIT
+
+IDENTITY_SCRIPT="/usr/bin/devmon-identity.sh"
+
+# /etc/config/devmon is a conffile, so an upgrade keeps the administrator's
+# existing file and never gains sections added by a newer package. Without this
+# migration the policy feature would be unreachable after upgrading from 0.3.x:
+# the UI would have no section to write to.
+#
+# Every write below is conditional, so reinstalling cannot overwrite settings
+# that are already there. The feature is created disabled on purpose: upgrading
+# a package must never begin shaping or blocking traffic on its own.
+if ! uci -q get devmon.policy >/dev/null 2>&1; then
+    uci -q set devmon.policy=policy
+    uci -q set devmon.policy.enabled='0'
+    uci -q set devmon.policy.lan_device='br-lan'
+    uci -q set devmon.policy.wan_device=''
+    uci -q set devmon.policy.interval='20'
+    uci -q set devmon.policy.total_down_kbit='0'
+    uci -q set devmon.policy.total_up_kbit='0'
+    uci -q set devmon.policy.autorate_enabled='0'
+    uci -q set devmon.policy.autorate_min_kbit='20000'
+    uci -q set devmon.policy.autorate_max_kbit='150000'
+    uci -q set devmon.policy.autorate_rtt_threshold_ms='15'
+    uci -q set devmon.policy.autorate_refractory_s='60'
+    uci -q commit devmon
+fi
+
+# Adaptive shaping (0.11.0) is an opt-in controller around the existing HTB
+# class. Old conffiles do not gain new options automatically, so seed each one
+# only when absent. The switch is created disabled: an upgrade must not start
+# moving a live bandwidth ceiling without an explicit user action.
+autorate_defaults_added=0
+if ! uci -q get devmon.policy.autorate_enabled >/dev/null 2>&1; then
+    uci -q set devmon.policy.autorate_enabled='0'
+    autorate_defaults_added=1
+fi
+if ! uci -q get devmon.policy.autorate_min_kbit >/dev/null 2>&1; then
+    uci -q set devmon.policy.autorate_min_kbit='20000'
+    autorate_defaults_added=1
+fi
+if ! uci -q get devmon.policy.autorate_max_kbit >/dev/null 2>&1; then
+    uci -q set devmon.policy.autorate_max_kbit='150000'
+    autorate_defaults_added=1
+fi
+if ! uci -q get devmon.policy.autorate_rtt_threshold_ms >/dev/null 2>&1; then
+    uci -q set devmon.policy.autorate_rtt_threshold_ms='15'
+    autorate_defaults_added=1
+fi
+if ! uci -q get devmon.policy.autorate_refractory_s >/dev/null 2>&1; then
+    uci -q set devmon.policy.autorate_refractory_s='60'
+    autorate_defaults_added=1
+fi
+if [ "$autorate_defaults_added" = "1" ]; then
+    uci -q commit devmon
+fi
+
+# The blocking switch is separate from the shaping switch on purpose: a device
+# block must not silently start reshaping the whole network, and upgrading to
+# 0.7.0 must not start blocking anything on its own. Created disabled, every
+# write conditional, so a reinstall cannot flip a setting that is already there.
+if ! uci -q get devmon.block >/dev/null 2>&1; then
+    uci -q set devmon.block=block
+    uci -q set devmon.block.enabled='0'
+    uci -q set devmon.block.interval='20'
+    uci -q commit devmon
+fi
+
+# Optional network-portal outage evidence is read-only and upgrade-safe. Keep a custom
+# URL if an administrator already supplied one. Missing URLs stay unconfigured so
+# an installation does not contact a network-specific portal.
+portal_defaults_added=0
+if ! uci -q get devmon.main.portal_probe_url >/dev/null 2>&1; then
+    uci -q set devmon.main.portal_probe_url=''
+    portal_defaults_added=1
+fi
+if ! uci -q get devmon.main.portal_success_url >/dev/null 2>&1; then
+    uci -q set devmon.main.portal_success_url=''
+    portal_defaults_added=1
+fi
+if ! uci -q get devmon.main.portal_probe_timeout >/dev/null 2>&1; then
+    uci -q set devmon.main.portal_probe_timeout='2'
+    portal_defaults_added=1
+fi
+if ! uci -q get devmon.main.portal_recheck_seconds >/dev/null 2>&1; then
+    uci -q set devmon.main.portal_recheck_seconds='60'
+    portal_defaults_added=1
+fi
+if [ "$portal_defaults_added" = "1" ]; then
+    uci -q commit devmon
+fi
+
+# Upstream-node evidence is bounded ICMP-only. Preserve an administrator-supplied
+# list untouched. Missing targets stay unconfigured, while the timeout remains
+# bounded so configured probes cannot materially lengthen the heartbeat.
+upstream_defaults_added=0
+if ! uci -q get devmon.main.upstream_target >/dev/null 2>&1; then
+    upstream_defaults_added=1
+fi
+if ! uci -q get devmon.main.upstream_probe_timeout >/dev/null 2>&1; then
+    uci -q set devmon.main.upstream_probe_timeout='1'
+    upstream_defaults_added=1
+fi
+if [ "$upstream_defaults_added" = "1" ]; then
+    uci -q commit devmon
+fi
+
+# Old conffiles also need the independent HTTP list; never replace a custom one.
+if ! uci -q get devmon.main.ip_target >/dev/null 2>&1; then
+    uci -q commit devmon
+fi
+
+# Literal-IP HTTP targets are an independent TCP cross-check, while the public
+# ICMP heartbeat remains at five seconds. Rechecking blackholed HTTP ports every
+# worker round kept curl in D-state on the MIPS target. Existing conffiles gain
+# the 30-second normal cadence, then the worker switches back to every round
+# during suspect/outage/recovering.
+if ! uci -q get devmon.main.ip_probe_interval >/dev/null 2>&1; then
+    uci -q set devmon.main.ip_probe_interval='30'
+    uci -q commit devmon
+fi
+
+# Per-device traffic accounting (0.10.0). Upgrades keep the previous behaviour
+# until the option exists, and the defaults are the safe ones: accounting on,
+# a 15-minute worst-case flush cadence, 90 day files kept.
+stats_defaults_added=0
+if ! uci -q get devmon.main.stats_enable >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_enable='1'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.stats_flush_interval >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_flush_interval='900'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.stats_backend >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_backend='auto'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.stats_protocol_enabled >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_protocol_enabled='0'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.stats_domain_history >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_domain_history='1'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.stats_detail_topn >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_detail_topn='50'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.stats_detail_flush_interval >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_detail_flush_interval='3600'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.stats_detail_retention_days >/dev/null 2>&1; then
+    uci -q set devmon.main.stats_detail_retention_days='90'
+    stats_defaults_added=1
+fi
+if ! uci -q get devmon.main.usage_retention_days >/dev/null 2>&1; then
+    uci -q set devmon.main.usage_retention_days='90'
+    stats_defaults_added=1
+fi
+if [ "$stats_defaults_added" = "1" ]; then
+    uci -q commit devmon
+fi
+
+# Keep more outage history without widening the daily flash-write budget.
+# Only migrate the historical defaults; a deliberate custom setting is left
+# untouched.
+event_count=$(uci -q get devmon.main.event_max_count 2>/dev/null || true)
+persist_quota=$(uci -q get devmon.main.persist_quota_bytes 2>/dev/null || true)
+if [ "$event_count" = "6" ] && [ "$persist_quota" = "2097152" ]; then
+    uci -q set devmon.main.event_max_count='48'
+    uci -q set devmon.main.persist_quota_bytes='8388608'
+    uci -q commit devmon
+fi
+
+# Hook the DHCP lease events so a device that rotates its MAC and IP is tracked
+# within seconds instead of at the next reconcile.
+#
+# Only claim the hook when nobody else holds it. dnsmasq supports exactly one
+# dhcp-script, so overwriting an existing value would silently disable whatever
+# feature depended on it. Without the hook this package still works: the policy
+# engine re-reads the lease file every cycle, so tracking degrades from
+# immediate to one interval late.
+existing_dhcp_script=$(uci -q get dhcp.@dnsmasq[0].dhcpscript 2>/dev/null || true)
+if [ -z "$existing_dhcp_script" ]; then
+    uci -q set dhcp.@dnsmasq[0].dhcpscript="$IDENTITY_SCRIPT"
+    uci -q commit dhcp
+    /etc/init.d/dnsmasq reload
+elif [ "$existing_dhcp_script" != "$IDENTITY_SCRIPT" ]; then
+    # Leave it alone and say so, rather than fighting another package for it.
+    logger -t devmon "dhcp-script already set to $existing_dhcp_script; \
+identity tracking will refresh on the policy interval instead"
+fi
+
+# Seed the registry from the leases that already exist, so the device list has
+# identities on first open rather than only after the next lease renewal.
+if [ -x "$IDENTITY_SCRIPT" ]; then "$IDENTITY_SCRIPT" sync; fi
+
+/etc/init.d/devmon enable
+/etc/init.d/devmon start
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache*
+exit 0

@@ -1,0 +1,56 @@
+#!/bin/sh
+# luci-app-devmon: nudge the shaper to reconcile early when an interface
+# appears.
+#
+# Why this exists: the init script is START=99, and so is mtkwifi. Under the
+# rc.d dictionary ordering S99devmon can run before S99mtkwifi, so at boot the
+# WAN device or the wireless members (ra0, rai0) may not exist yet when the
+# shaper first resolves what to attach to. Its 20s reconcile loop would
+# eventually pick the change up, but that leaves a window at boot where traffic
+# runs unshaped.
+#
+# This hook closes that window: when a relevant interface comes up, it pokes
+# the shaper's wake file so the next reconcile happens within a second instead
+# of at the end of the interval. It never applies shaping itself; it only asks
+# the already-running engine to reconcile now.
+
+[ "$ACTION" = "add" ] || exit 0
+[ -n "$DEVICE" ] || exit 0
+
+# Only real bridge members matter. Ignore the ifb twins this plugin creates
+# (ifb-*), or an add event on one of them would trigger a reconcile that
+# creates the next ifb, and so on.
+case "$DEVICE" in
+    ifb-*|ifb[0-9]*) exit 0 ;;
+esac
+
+# With the unified engine (devmon.main.engine=net) the single loop reconciles
+# shaping, blocking and hardware groups together, so any relevant interface
+# event should wake it regardless of the two individual switches.
+if [ "$(uci -q get devmon.main.engine 2>/dev/null)" = "net" ]; then
+    mkdir -p /tmp/devmon/net 2>/dev/null
+    : > /tmp/devmon/net/wake 2>/dev/null
+    exit 0
+fi
+
+# Legacy generation: shaping must be enabled; otherwise there is nothing to
+# reconcile on the interface event.
+[ "$(uci -q get devmon.policy.enabled 2>/dev/null)" = "1" ] || exit 0
+
+# React to the WAN device itself, or to interfaces that are (or can be)
+# members of br-lan. A member has a directory under the bridge's brif. This
+# keeps an unrelated interface coming up (a USB tether, a VPN tun) from
+# forcing a reconcile.
+wan_device=$(ip -4 route show default 2>/dev/null | awk '/dev/ { for (i=1;i<=NF;i++) if ($i=="dev") { print $(i+1); exit } }')
+case "$DEVICE" in
+    "$wan_device") : ;;
+    *) [ -e "/sys/class/net/br-lan/brif/$DEVICE" ] || exit 0 ;;
+esac
+
+# The daemon watches this file and breaks its sleep when it appears. Creating
+# the directory first keeps the hook working even if it races the daemon's own
+# first-run mkdir.
+mkdir -p /tmp/devmon/policy 2>/dev/null
+: > /tmp/devmon/policy/wake 2>/dev/null
+
+exit 0

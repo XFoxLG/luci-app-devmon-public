@@ -1,0 +1,462 @@
+#!/bin/sh /etc/rc.common
+# luci-app-devmon service: collector loop under procd
+
+USE_PROCD=1
+START=99
+STOP=10
+EXTRA_COMMANDS="quiesce"
+
+# Never unlink this inode. The shared descriptor is inherited by each daemon's
+# children, so an exclusive lock also waits for children after their main exits.
+DEVMON_SERVICE_LOCK="${DEVMON_SERVICE_LOCK:-/var/lock/devmon-service.lock}"
+DEVMON_STOP_WAIT="${DEVMON_STOP_WAIT:-35}"
+DEVMON_PROCESS_FILE="${DEVMON_SERVICE_LOCK}.processes"
+case "$DEVMON_STOP_WAIT" in ''|*[!0-9]*) echo 'devmon: invalid stop wait' >&2; return 1 ;; esac
+devmon_processes=""
+
+service_query() {
+    local reply query_rc
+    reply=$(ubus -t 3 call service list "{\"name\":\"$(basename "${basescript:-$initscript}")\"}")
+    query_rc=$?
+    [ "$query_rc" = 0 ] || {
+        echo "devmon: procd list failed ($query_rc)" >&2
+        return "$query_rc"
+    }
+    printf '%s\n' "$reply" | jsonfilter -e '@' >/dev/null || {
+        echo 'devmon: invalid procd list response' >&2
+        return 1
+    }
+    # jsonfilter returns a nonzero status for a valid response with no matches.
+    devmon_main_pids=$(printf '%s\n' "$reply" | jsonfilter -e '@.*.instances.*.pid')
+    devmon_service_present=0
+    [ -z "$(printf '%s\n' "$reply" | jsonfilter -e '@.*')" ] || devmon_service_present=1
+    return 0
+}
+
+delete_result() {
+    local result=$1
+    case "$result" in
+        4|252)
+            # ubus CLI versions return either the status or its negative byte.
+            # Only a second successful query proving absence makes NOT_FOUND
+            # an idempotent stop; a live service or a failed query stays failed.
+            service_query || return $?
+            [ "$devmon_service_present" = 0 ] && return 0
+            ;;
+    esac
+    return "$result"
+}
+
+process_identity() {
+    local record
+    [ -r "/proc/$1/stat" ] || return 1
+    read -r record < "/proc/$1/stat" || return 1
+    # comm can contain spaces and parentheses. Fields after its final ')' start
+    # at state (3), making starttime (22) the twentieth field here.
+    record=${record##*) }
+    set -- $record
+    [ "$#" -ge 20 ] || return 1
+    [ "$1" != Z ] || return 1
+    shift 19
+    printf '%s\n' "$1"
+}
+
+signal_process() {
+    local signal=$1 known=$2 record tries=0
+    [ "$(process_identity "${known%%:*}")" = "${known#*:}" ] || return 0
+    kill "-$signal" "${known%%:*}" || {
+        [ "$(process_identity "${known%%:*}")" != "${known#*:}" ] || return 1
+    }
+    [ "$signal" = STOP ] || return 0
+    while [ "$(process_identity "${known%%:*}")" = "${known#*:}" ]; do
+        read -r record < "/proc/${known%%:*}/stat" || return 1
+        record=${record##*) }
+        case "$record" in T\ *|t\ *) return 0 ;; esac
+        [ "$tries" -lt 3 ] || {
+            echo "devmon: process ${known%%:*} did not stop for enumeration" >&2
+            return 1
+        }
+        tries=$((tries + 1))
+        sleep 1
+    done
+}
+
+save_processes() {
+    printf '%s\n' "$devmon_processes" > "$DEVMON_PROCESS_FILE.tmp" &&
+        mv "$DEVMON_PROCESS_FILE.tmp" "$DEVMON_PROCESS_FILE"
+}
+
+prepare_stop() {
+    local known
+    command -v flock >/dev/null 2>&1 || { echo 'devmon: flock unavailable' >&2; return 1; }
+    devmon_processes=""
+    if [ -f "$DEVMON_PROCESS_FILE" ]; then
+        devmon_processes=$(cat "$DEVMON_PROCESS_FILE") || return 1
+    fi
+    for known in $devmon_processes; do
+        case "$known" in *[!0-9:]*|:*|*:) echo 'devmon: invalid process receipt' >&2; return 1 ;; esac
+        case "${known#*:}" in *:*) echo 'devmon: invalid process receipt' >&2; return 1 ;; esac
+        [ "${known%%:*}" -gt 1 ] || { echo 'devmon: invalid process receipt' >&2; return 1; }
+    done
+    service_query || return $?
+    # Freeze before enumerating children. This also closes the first upgrade's
+    # fork/reparent race for daemons without the inherited descriptor or traps.
+    for known in $devmon_main_pids; do
+        case "$known" in ''|*[!0-9]*) echo 'devmon: invalid procd PID' >&2; return 1 ;; esac
+        [ "$known" -gt 1 ] || { echo 'devmon: invalid procd PID' >&2; return 1; }
+        known="$known:$(process_identity "$known")"
+        case "$known" in *:) continue ;; esac
+        case " $devmon_processes " in *" $known "*) ;; *) devmon_processes="$devmon_processes $known" ;; esac
+    done
+    save_processes || return 1
+    trap 'resume_processes' EXIT
+    for known in $devmon_processes; do
+        signal_process STOP "$known" || return 1
+    done
+    remember_process_tree || return 1
+    save_processes
+}
+
+resume_processes() {
+    local known resume_failed=0
+    for known in $devmon_processes; do
+        signal_process CONT "$known" || resume_failed=1
+    done
+    return "$resume_failed"
+}
+
+remember_process_tree() {
+    local pid identity proc record parent changed known
+    for pid in $devmon_main_pids; do
+        case "$pid" in ''|*[!0-9]*) echo 'devmon: invalid procd PID' >&2; return 1 ;; esac
+        identity=$(process_identity "$pid") || continue
+        case " $devmon_processes " in *" $pid:$identity "*) ;; *) devmon_processes="$devmon_processes $pid:$identity" ;; esac
+    done
+    changed=1
+    while [ "$changed" = 1 ]; do
+        changed=0
+        for proc in /proc/[0-9]*/stat; do
+            [ -r "$proc" ] || continue
+            read -r record < "$proc" || continue
+            pid=${proc#/proc/}; pid=${pid%/stat}
+            case "$pid" in ''|*[!0-9]*) continue ;; esac
+            record=${record##*) }
+            set -- $record
+            [ "$#" -ge 20 ] || continue
+            [ "$1" != Z ] || continue
+            parent=$2
+            shift 19
+            identity=$1
+            case " $devmon_processes " in *" $pid:$identity "*) continue ;; esac
+            for known in $devmon_processes; do
+                [ "${known%%:*}" = "$parent" ] || continue
+                [ "$(process_identity "$parent")" = "${known#*:}" ] || continue
+                devmon_processes="$devmon_processes $pid:$identity"
+                save_processes || return 1
+                signal_process STOP "$pid:$identity" || return 1
+                changed=1
+                break
+            done
+        done
+    done
+}
+
+wait_for_writers() {
+    local known live start_time now_time
+    exec 9>"$DEVMON_SERVICE_LOCK" || return 1
+    start_time=$(cut -d' ' -f1 /proc/uptime) || return 1
+    start_time=${start_time%%.*}
+    while :; do
+        service_query || return $?
+        for known in $devmon_processes; do
+            signal_process STOP "$known" || { resume_processes; return 1; }
+        done
+        remember_process_tree || { resume_processes; return 1; }
+        save_processes || { resume_processes; return 1; }
+        resume_processes || return 1
+        live=0
+        for known in $devmon_processes; do
+            [ "$(process_identity "${known%%:*}")" != "${known#*:}" ] || live=1
+        done
+        if [ "$live" = 0 ] && [ -z "$devmon_main_pids" ] && flock -n 9; then
+            rm -f "$DEVMON_PROCESS_FILE" || return 1
+            return 0
+        fi
+        now_time=$(cut -d' ' -f1 /proc/uptime) || return 1
+        now_time=${now_time%%.*}
+        [ "$((now_time - start_time))" -lt "$DEVMON_STOP_WAIT" ] || {
+            echo 'devmon: stop timed out; writers remain, recovery and ownership records retained' >&2
+            # procd escalates only its main PID. An old worker can ignore TERM
+            # after that main is gone. Escalate only the recorded identities,
+            # still fail this stop, and let a retry recover retained state.
+            for known in $devmon_processes; do
+                signal_process TERM "$known" || return 1
+                signal_process KILL "$known" || return 1
+            done
+            return 1
+        }
+        sleep 1
+    done
+}
+
+release_owner() {
+    if ! /bin/sh "$1" "$2" >/dev/null; then
+        echo "devmon: $1 $2 failed, kernel ownership was not fully released" >&2
+        return 1
+    fi
+}
+
+# Installed from the callbacks, after rc.common has loaded procd.sh. The
+# framework's namespace wrapper and json_cleanup overwrite ubus's return code;
+# retain it at the actual submission boundary for this service's result hooks.
+capture_procd_result() {
+    devmon_procd_rc=0
+    _procd_ubus_call() {
+        local cmd="$1" call_rc
+        case "$cmd" in
+            set|add)
+                if [ "$cleanup_failed" != 0 ]; then
+                    json_cleanup
+                    devmon_procd_rc=1
+                    return 1
+                fi
+                ;;
+            delete)
+                if [ "$cleanup_failed" != 0 ]; then
+                    json_cleanup
+                    devmon_procd_rc=$cleanup_failed
+                    return "$cleanup_failed"
+                fi
+                ;;
+        esac
+        [ -z "${PROCD_DEBUG:-}" ] || json_dump >&2
+        ubus call service "$cmd" "$(json_dump)"
+        call_rc=$?
+        if [ "$cmd" = delete ]; then
+            delete_result "$call_rc"
+            call_rc=$?
+            # procd has queued TERM for each frozen main. Resume the recorded
+            # tree so current transactions finish and new traps stop new rounds.
+            resume_processes || cleanup_failed=1
+        fi
+        json_cleanup
+        case "$cmd" in
+            set|add|delete)
+                devmon_procd_rc=$call_rc
+                [ "$call_rc" = 0 ] || echo "devmon: procd $cmd failed ($call_rc)" >&2
+                ;;
+        esac
+        return "$call_rc"
+    }
+}
+
+start_service() {
+    capture_procd_result
+    cleanup_failed=0
+    prepare_stop || {
+        cleanup_failed=$?
+        resume_processes
+        return "$cleanup_failed"
+    }
+    if [ -n "$devmon_main_pids" ]; then
+        ubus -t 3 call service delete "{\"name\":\"$(basename "${basescript:-$initscript}")\"}"
+        delete_result "$?" || {
+            cleanup_failed=$?
+            echo "devmon: procd delete failed ($cleanup_failed)" >&2
+            resume_processes
+            return "$cleanup_failed"
+        }
+    fi
+    resume_processes || cleanup_failed=1
+    [ "$cleanup_failed" = 0 ] || return "$cleanup_failed"
+    wait_for_writers || { cleanup_failed=$?; return "$cleanup_failed"; }
+    # Same-generation start also settles the previous collector's final delta
+    # before replacement writers can enter their first round.
+    release_owner /usr/bin/devmon-collect.sh cleanup || cleanup_failed=1
+    [ "$cleanup_failed" = 0 ] || return "$cleanup_failed"
+    engine=$(uci -q get devmon.main.engine 2>/dev/null)
+    if [ "$engine" = "net" ]; then
+        release_owner /usr/bin/devmon-policy.sh stop || cleanup_failed=1
+        release_owner /usr/bin/devmon-sqm.sh stop || cleanup_failed=1
+    else
+        release_owner /usr/bin/devmon-net.sh stop || cleanup_failed=1
+        release_owner /usr/bin/devmon-policy.sh stop || cleanup_failed=1
+        if [ "$(uci -q get devmon.policy.enabled)" != "1" ]; then
+            release_owner /usr/bin/devmon-sqm.sh stop || cleanup_failed=1
+        fi
+    fi
+    [ "$cleanup_failed" = 0 ] || return 1
+
+    # The quiesce entry saved this RAM state before the previous prerm could
+    # remove it. Restore under the exclusive service lock, after cleanup and
+    # before any replacement collector is submitted. This preserves the live
+    # day/flow baseline without changing the published history granularity.
+    if [ -n "${DEVMON_UPGRADE_DPI:-}" ]; then
+        case "$DEVMON_UPGRADE_DPI" in
+            /tmp/devmon-upgrade.*/dpi-state) ;;
+            *) echo 'devmon: invalid upgrade DPI source' >&2; cleanup_failed=1; return 1 ;;
+        esac
+        upgrade_suffix=${DEVMON_UPGRADE_DPI#/tmp/devmon-upgrade.}
+        upgrade_suffix=${upgrade_suffix%/dpi-state}
+        case "$upgrade_suffix" in
+            ''|*[!a-zA-Z0-9_-]*) echo 'devmon: invalid upgrade DPI directory' >&2; cleanup_failed=1; return 1 ;;
+        esac
+        if [ -d "$DEVMON_UPGRADE_DPI" ]; then
+            mkdir -p /tmp/devmon/stats/dpi && cp -a "$DEVMON_UPGRADE_DPI/." /tmp/devmon/stats/dpi/ || {
+                echo 'devmon: upgrade DPI restoration failed' >&2
+                cleanup_failed=1
+                return 1
+            }
+        fi
+    fi
+
+    procd_open_instance collector
+    procd_set_param command /bin/sh /usr/bin/devmon-collect.sh
+    procd_set_param respawn 3600 5 0
+    procd_set_param term_timeout 30
+    procd_set_param file /etc/config/devmon
+    procd_set_param stdout 0
+    procd_set_param stderr 0
+    procd_close_instance
+
+    procd_open_instance watch
+    procd_set_param command /bin/sh /usr/bin/devmon-watch.sh
+    procd_set_param respawn 3600 5 0
+    # Let the current bounded jobs finish before procd escalates the main PID.
+    procd_set_param term_timeout 30
+    procd_set_param file /etc/config/devmon
+    procd_set_param stdout 0
+    procd_set_param stderr 0
+    procd_close_instance
+
+    # Enforcement has two generations, selected by devmon.main.engine:
+    #
+    #   legacy (default): two independent engines with two independent
+    #     switches, so asking for one can never turn on the other:
+    #       devmon.block.enabled   -> devmon-policy.sh (DEVMON_BLOCK chain)
+    #       devmon.policy.enabled  -> devmon-sqm.sh   (WAN device qdiscs)
+    #
+    #   net: one unified engine (devmon-net.sh) that owns shaping, blocking,
+    #     hardware download groups and the established-flow kill in a single
+    #     reconcile. net is opt-in and an upgrade never switches it on its
+    #     own; switching between generations restarts the service, which
+    #     releases the other generation's kernel objects first.
+    #
+    # The retired per-member shaping path is stopped unconditionally in the
+    # legacy branch: an upgrade from the pre-SQM design must not leave member
+    # qdiscs or ifb twins behind, and that cleanup never touches the WAN device.
+    if [ "$engine" = "net" ]; then
+        # One writer only: the legacy engines are stopped before the unified
+        # loop starts, or two loops would fight over the same chains.
+        procd_open_instance net
+        procd_set_param command /bin/sh /usr/bin/devmon-net.sh loop
+        procd_set_param respawn 3600 5 0
+        procd_set_param term_timeout 30
+        procd_set_param file /etc/config/devmon
+        procd_set_param stdout 0
+        procd_set_param stderr 0
+        procd_close_instance
+    else
+        # Switching back from net must release its objects before the legacy
+        # engines take over the same chains and devices.
+
+        if [ "$(uci -q get devmon.block.enabled)" = "1" ]; then
+            procd_open_instance block
+            procd_set_param command /bin/sh /usr/bin/devmon-policy.sh loop
+            procd_set_param respawn 3600 5 0
+            procd_set_param term_timeout 30
+            procd_set_param file /etc/config/devmon
+            procd_set_param stdout 0
+            procd_set_param stderr 0
+            procd_close_instance
+        fi
+
+        # The shaper shapes total bandwidth with flow-level fairness, which is
+        # the only design that works while the hardware offload bypasses per-packet
+        # netfilter classification. It removes its own tc objects first so a
+        # restart cannot leave a stale queue behind.
+        if [ "$(uci -q get devmon.policy.enabled)" = "1" ]; then
+            procd_open_instance sqm
+            procd_set_param command /bin/sh /usr/bin/devmon-sqm.sh loop
+            procd_set_param respawn 3600 5 0
+            procd_set_param term_timeout 30
+            procd_set_param file /etc/config/devmon
+            procd_set_param stdout 0
+            procd_set_param stderr 0
+            procd_close_instance
+        fi
+    fi
+}
+
+stop_service() {
+    capture_procd_result
+    cleanup_failed=0
+    prepare_stop || {
+        cleanup_failed=$?
+        resume_processes
+        return "$cleanup_failed"
+    }
+}
+
+cleanup_service() {
+    # Always remove our iptables jump + chain when the service stops
+    release_owner /usr/bin/devmon-collect.sh cleanup || cleanup_failed=1
+    # Release blocking and shaping too; leaving a rate limit or a block
+    # installed after the service is stopped would be an invisible state nobody
+    # can see or undo. The unified engine owns hardware queues as well, so its
+    # stop must run even when the current generation is legacy (a switch or a
+    # crash can leave those objects behind).
+    release_owner /usr/bin/devmon-net.sh stop || cleanup_failed=1
+    release_owner /usr/bin/devmon-policy.sh stop || cleanup_failed=1
+    release_owner /usr/bin/devmon-sqm.sh stop || cleanup_failed=1
+    return "$cleanup_failed"
+}
+
+# rc.common continues with procd_close_service/procd_kill after these callbacks.
+# Its final result hooks run in the same shell, after those procd operations, so
+# preserve the aggregate cleanup result through the public start/stop entries.
+service_started() {
+    exec 9>&-
+    [ "$cleanup_failed" = 0 ] || return "$cleanup_failed"
+    return "$devmon_procd_rc"
+}
+
+service_stopped() {
+    local stop_rc
+    [ "$cleanup_failed" = 0 ] || return "$cleanup_failed"
+    [ "$devmon_procd_rc" = 0 ] || return "$devmon_procd_rc"
+    wait_for_writers || return $?
+    cleanup_service
+    stop_rc=$?
+    exec 9>&-
+    return "$stop_rc"
+}
+
+# The first upgrade from daemons without inherited locks must drain them before
+# opkg calls the OLD prerm. Deployment runs this candidate entry from a private
+# directory named devmon; it stops writers without releasing any data/objects.
+quiesce() {
+    stop_service || return $?
+    procd_kill "$(basename "${basescript:-$initscript}")"
+    [ "$cleanup_failed" = 0 ] || return "$cleanup_failed"
+    [ "$devmon_procd_rc" = 0 ] || return "$devmon_procd_rc"
+    wait_for_writers
+    local quiesce_rc=$?
+    exec 9>&-
+    return "$quiesce_rc"
+}
+
+# rc.common's default restart ignores stop's result and always starts again.
+restart() {
+    local stop_rc
+    trap '' TERM
+    stop "$@"
+    stop_rc=$?
+    trap - TERM
+    [ "$stop_rc" -eq 0 ] || return "$stop_rc"
+    start "$@"
+}
+
+reload_service() {
+    restart "$@"
+}

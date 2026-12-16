@@ -1,0 +1,8 @@
+Package: luci-app-devmon
+Version: 0.13.14
+Depends: luci-base, iptables, lua, kmod-sched-core
+Architecture: all
+Maintainer: XFoxLG
+Section: luci
+Description: Per-device connection/quality monitor with optional rate limiting and internet blocking (compact LuCI UI, bounded outage evidence) for OpenWrt-compatible/LEDE.
+Source: https://github.com/XFoxLG/luci-app-devmon-public
