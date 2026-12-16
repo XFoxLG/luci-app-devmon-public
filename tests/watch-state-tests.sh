@@ -135,6 +135,7 @@ case "$key" in
     devmon.main.http_timeout) echo 2 ;;
     devmon.main.ping_timeout) echo 1 ;;
     devmon.main.dns_timeout) echo 2 ;;
+    devmon.main.pub_target) echo '203.0.113.53 198.51.100.53' ;;
     devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
     devmon.main.upstream_probe_timeout) echo 1 ;;
     devmon.main.event_max_count) echo 48 ;;
@@ -890,6 +891,7 @@ case "$key" in
     devmon.main.http_timeout) echo 2 ;;
     devmon.main.ping_timeout) echo 1 ;;
     devmon.main.dns_timeout) echo 2 ;;
+    devmon.main.pub_target) echo '203.0.113.53 198.51.100.53' ;;
     devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
     devmon.main.upstream_probe_timeout) echo 1 ;;
     devmon.main.event_max_count) echo 48 ;;
