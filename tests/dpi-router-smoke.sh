@@ -289,11 +289,22 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
                 exit 1
             fi ;;
     esac
-    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv"
+    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" || {
+        echo "FAIL: day $stage changed the conntrack baseline" >&2
+        diff -u "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" >&2 || :
+        exit 1
+    }
     case "$stage" in
         withdraw)
-            [ "$(cat "$DAY_STATE/today.day")" = "$DAY_OLD" ]
-            grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_STATE/protocols.tsv" ;;
+            [ "$(cat "$DAY_STATE/today.day")" = "$DAY_OLD" ] || {
+                echo "FAIL: withdraw changed the published day to $(cat "$DAY_STATE/today.day")" >&2
+                exit 1
+            }
+            grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_STATE/protocols.tsv" || {
+                echo "FAIL: withdraw did not preserve the old protocol aggregate" >&2
+                cat "$DAY_STATE/protocols.tsv" >&2
+                exit 1
+            } ;;
         receipt)
             [ "$(cat "$DAY_STATE/today.day")" = "$DAY_NEW" ]
             grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv" ;;
