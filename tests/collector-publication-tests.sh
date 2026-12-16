@@ -102,7 +102,7 @@ cat > "$WORK/stats.sh" <<'EOF'
 case "$1" in
     poll)
         n=$(cat "$TEST_WORK/counter")
-        printf '192.0.2.10 rx %s\n198.51.100.10 tx %s\n' "$n" "$n" > "$DEVMON_STATS_DIR/counters.tsv" ;;
+        printf '192.0.2.10 rx %s\n192.0.2.10 tx %s\n' "$n" "$n" > "$DEVMON_STATS_DIR/counters.tsv" ;;
     fold)
         if [ "${TEST_KILL_FOLD:-}" = entry ]; then kill -KILL $$; fi
         if [ "${TEST_REAL_FOLD:-0}" = 1 ]; then
