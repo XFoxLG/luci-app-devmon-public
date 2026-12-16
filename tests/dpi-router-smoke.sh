@@ -214,6 +214,7 @@ run_day() {
 }
 seed_old_day() {
     : > "$WORK/day-budget"
+    : > "$WORK/day-budget"
     printf '%s\n' "$DAY_OLD" > "$DAY_STATE/today.day"
     printf '192.0.2.10|down|ipv4|tcp|443|example.test|observed|100|0\n' > "$DAY_STATE/services.tsv"
     printf '192.0.2.10|old-day.test 300 400\n' > "$DAY_STATE/domains.tsv"
@@ -379,6 +380,7 @@ cp "$INC_STATE/flows.prev.tsv" "$WORK/inc-prev.seed"
 cp "$INC_STATE/domains.tsv" "$WORK/inc-domains.seed"
 for name in protocols.tsv classification.tsv aggregate.meta; do cp "$INC_STATE/$name" "$WORK/inc-$name.seed"; done
 reset_increment() {
+    : > "$WORK/inc-budget"
     : > "$WORK/inc-budget"
     cp "$WORK/inc-services.seed" "$INC_STATE/services.tsv"
     cp "$WORK/inc-prev.seed" "$INC_STATE/flows.prev.tsv"
