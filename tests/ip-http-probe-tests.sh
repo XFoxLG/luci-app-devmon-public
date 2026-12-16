@@ -377,7 +377,7 @@ sed -n '/^ip_probe_due()/,/^}/p' \
 ip_probe_due 100 200 0 && { echo "FAIL: early normal IP probe"; exit 1; }
 ip_probe_due 200 200 0 || { echo "FAIL: due normal IP probe was skipped"; exit 1; }
 ip_probe_due 100 200 1 || { echo "FAIL: fast IP probe was skipped"; exit 1; }
-grep -q '"state":"(suspect|outage|recovering)"' \
+grep -Eq '"state":"(suspect|outage|recovering)"' \
     "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" \
     || { echo "FAIL: unstable-state status matcher missing"; exit 1; }
 echo "IP HTTP worker tests PASSED"
