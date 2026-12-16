@@ -821,6 +821,17 @@ fi
 rm -rf "$WATCH"; mkdir -p "$WATCH"
 rm -rf "$EVDIR"; mkdir -p "$EVDIR"
 : > "$IPT_LOG"
+# This outage scenario needs configured independent layers. Empty targets
+# correctly leave the live watcher in normal state, so provide documentation
+# addresses and make every test-only probe stub fail until recovery below.
+cat >> "$DEVMON_TEST_CFG" <<'EOF'
+pub_target=203.0.113.53 198.51.100.53
+http_target=https://example.invalid/health
+ip_target=http://203.0.113.54/health
+ip_probe_interval=5
+dns_host=example.invalid
+dns_server=192.0.2.53
+EOF
 env DEVMON_WATCH_DIR="$WATCH" DEVMON_CONNTRACK="$PROC/nf_conntrack" \
     DEVMON_UPTIME="$PROC/uptime" DEVMON_BOOT_FILE="$PROC/boot_id" \
     DEVMON_MEMINFO="$WORK/meminfo" DEVMON_LOADAVG="$WORK/loadavg" \
@@ -863,9 +874,10 @@ while [ "$waited" -lt 60 ]; do
 done
 state_is_escalated || {
     echo "--- WATCH DIR:"; ls -la "$WATCH" 2>/dev/null
+    echo "--- WATCH STATUS:"; cat "$WATCH/status.json" 2>/dev/null
     echo "--- WATCH LOG:"; cat "$WATCH/watch.log" 2>/dev/null
     echo "--- WATCH STDERR:"; cat "$WORK/watch.stderr" 2>/dev/null
-    fail "watch status.json missing after ${waited}s"
+    fail "watch did not confirm the configured outage after ${waited}s"
 }
 python3 - "$WATCH/status.json" <<'PYEOF' || fail "watch status JSON invalid or outage not confirmed"
 import json, sys
