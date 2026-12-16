@@ -1120,7 +1120,7 @@ day1_name=$(date -d "@$day1" +%Y-%m-%d)
 day2=$((day1 + 86400))
 day2_name=$(date -d "@$day2" +%Y-%m-%d)
 
-printf '192.0.2.10 tx 1000\n198.51.100.10 rx 2000\n' > "$WORK/delta1.txt"
+printf '192.0.2.10 tx 1000\n192.0.2.10 rx 2000\n' > "$WORK/delta1.txt"
 env $STATS_ENV DEVMON_STATS_FLUSH_INTERVAL=0 sh "$SCRIPT" fold "$day1" "$WORK/delta1.txt" \
     || fail "fold exited non-zero"
 [ -f "$USAGE/$day1_name.tsv" ] || fail "day file was not flushed"
