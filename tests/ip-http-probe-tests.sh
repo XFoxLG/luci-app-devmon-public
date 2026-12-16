@@ -158,7 +158,6 @@ cat > "$WORK/bin/curl" <<'EOF'
 curl_rc=$?
 code=$(sed -n '1p' "$TEST_CURL_LOG.response")
 redirect=$(sed -n '2p' "$TEST_CURL_LOG.response")
-case "$code" in ''|*[!0-9]*) code=000 ;; esac
 timing=$(sed -n '3p' "$TEST_CURL_LOG.response")
 [ -n "$timing" ] || timing='0.001000	0.002000	0.003000	0.004000	0.005000'
 printf '%s\n%s\n%s\n' "$code" "$redirect" "$timing"
@@ -303,7 +302,12 @@ run_probe temporary-login
 grep -q '"login_redirects":2' "$WORK/watch/http.result"
 run_probe crlf-login
 grep -q '"login_redirects":2' "$WORK/watch/http.result"
-grep -q '"login_redirects":2' "$WORK/watch/ip.result"
+grep -q '"login_redirects":2' "$WORK/watch/ip.result" || {
+    echo "FAIL: CRLF IP login redirect was not counted"
+    cat "$WORK/watch/ip.result"
+    cat "$TEST_CURL_LOG"
+    exit 1
+}
 run_probe port-login
 grep -q '"login_redirects":2' "$WORK/watch/http.result"
 for redirect_mode in foreign-login ordinary-redirect failed-login success-redirect query-login relative-login; do
