@@ -647,7 +647,7 @@ DOMAIN_CAP_STATE="$WORK/domain-cap-state"
 DOMAIN_CAP_DAYS="$WORK/domain-cap-days"
 DOMAIN_CAP_SUMMARY="$WORK/domain-cap-summary"
 mkdir "$DOMAIN_CAP_STATE" "$DOMAIN_CAP_DAYS" "$DOMAIN_CAP_SUMMARY" "$WORK/domain-cap-detail" "$WORK/domain-cap-app-summary"
-for d in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 28; do
+for d in 01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28; do
     awk -v day="$d" 'BEGIN {for(i=1;i<=1000;i++) printf "192.0.2.1\tday-%s-domain-%04d.test\t10\t20\n",day,i}' > "$DOMAIN_CAP_DAYS/2026-11-$d.tsv"
 done
 printf '192.0.2.1\tlegacy-month.test\t123\t456\n' > "$DOMAIN_CAP_SUMMARY/2026-11.tsv"
