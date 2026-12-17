@@ -1809,7 +1809,7 @@ reset_queues
 test_identity_script="$ROOT/../ipk/data/usr/bin/devmon-identity.sh"
 printf '0 02:00:00:10:00:65 192.0.2.65 overlap-client *\n0 02:00:00:10:00:77 192.0.2.77 temporary-client *\n' > "$WORK/leases"
 cfg_engine=net cfg_block=1
-block_ip64=$(printf '%s\n' "$RULE_BLOCK" | sed 's#192\.168\.1\.64/26#192.0.2.65/32#')
+block_ip64=$(printf '%s\n' "$RULE_BLOCK" | sed 's#192\.0\.2\.64/26#192.0.2.65/32#')
 cfg_rules="$block_ip64
 devmon.@rule[1]=rule
 devmon.@rule[1].enable=1
