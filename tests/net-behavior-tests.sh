@@ -2645,6 +2645,7 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=150000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
+printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2716,6 +2717,7 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
+printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2741,6 +2743,7 @@ printf 'MemAvailable: 2048 kB\n' > "$FAKE_MEMINFO_FILE"
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
+printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2765,6 +2768,7 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
+printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2795,6 +2799,7 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
+printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2829,6 +2834,7 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
+printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
