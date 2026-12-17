@@ -278,7 +278,10 @@ def verify_ipk(ipk_path: Path) -> list:
                 for member in tar.getmembers()
                 if member.isfile()
             }
-            for unexpected in sorted(data_file_names - ALLOWED_DATA_FILES):
+            # tar members use the package-root form "./usr/...", while the
+            # source manifest intentionally uses paths relative to data/.
+            allowed_data_tar_files = {f"./{path}" for path in ALLOWED_DATA_FILES}
+            for unexpected in sorted(data_file_names - allowed_data_tar_files):
                 problems.append(f"unexpected data.tar.gz file: {unexpected}")
             for required in REQUIRED_DATA_FILES:
                 if required not in data_names:

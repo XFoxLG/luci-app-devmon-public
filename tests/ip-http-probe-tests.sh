@@ -158,7 +158,6 @@ cat > "$WORK/bin/curl" <<'EOF'
 curl_rc=$?
 code=$(sed -n '1p' "$TEST_CURL_LOG.response")
 redirect=$(sed -n '2p' "$TEST_CURL_LOG.response")
-case "$code" in ''|*[!0-9]*) code=000 ;; esac
 timing=$(sed -n '3p' "$TEST_CURL_LOG.response")
 [ -n "$timing" ] || timing='0.001000	0.002000	0.003000	0.004000	0.005000'
 printf '%s\n%s\n%s\n' "$code" "$redirect" "$timing"
@@ -176,6 +175,7 @@ run_probe() {
     export TEST_DNS_MODE="${2:-success}"
     TEST_HTTP_TARGETS='http://domain.test/a http://domain.test/b'
     TEST_IP_TARGETS="${TEST_IP_TARGETS_OVERRIDE-${TEST_IP_TARGETS:-http://203.0.113.1/ http://203.0.113.2/}}"
+    export TEST_HTTP_TARGETS TEST_IP_TARGETS
     : > "$TEST_CURL_LOG"
     : > "$TEST_CURL_LOG.ua"
     : > "$TEST_DNS_LOG"
@@ -303,7 +303,12 @@ run_probe temporary-login
 grep -q '"login_redirects":2' "$WORK/watch/http.result"
 run_probe crlf-login
 grep -q '"login_redirects":2' "$WORK/watch/http.result"
-grep -q '"login_redirects":2' "$WORK/watch/ip.result"
+grep -q '"login_redirects":2' "$WORK/watch/ip.result" || {
+    echo "FAIL: CRLF IP login redirect was not counted"
+    cat "$WORK/watch/ip.result"
+    cat "$TEST_CURL_LOG"
+    exit 1
+}
 run_probe port-login
 grep -q '"login_redirects":2' "$WORK/watch/http.result"
 for redirect_mode in foreign-login ordinary-redirect failed-login success-redirect query-login relative-login; do
@@ -325,8 +330,18 @@ unset TEST_IP_TARGETS
 run_probe policy-403
 grep -q '"ok":0,"total":2' "$WORK/watch/http.result"
 grep -q '"policy_restrictions":2' "$WORK/watch/http.result"
-grep -q '"ok":0,"total":2' "$WORK/watch/ip.result"
-grep -q '"policy_restrictions":2' "$WORK/watch/ip.result"
+grep -q '"ok":0,"total":2' "$WORK/watch/ip.result" || {
+    echo "FAIL: IP policy response was not counted as a restriction"
+    cat "$WORK/watch/ip.result"
+    cat "$TEST_CURL_LOG"
+    exit 1
+}
+grep -q '"policy_restrictions":2' "$WORK/watch/ip.result" || {
+    echo "FAIL: IP policy restriction count mismatch"
+    cat "$WORK/watch/ip.result"
+    cat "$TEST_CURL_LOG"
+    exit 1
+}
 grep -Eq '禁止共享网络|您的网络连接已被限制|根据安全策略' "$WORK/watch/"*.result && exit 1
 [ -z "$(find "$WORK/watch" -name 'http.body.*')" ]
 
@@ -377,7 +392,7 @@ sed -n '/^ip_probe_due()/,/^}/p' \
 ip_probe_due 100 200 0 && { echo "FAIL: early normal IP probe"; exit 1; }
 ip_probe_due 200 200 0 || { echo "FAIL: due normal IP probe was skipped"; exit 1; }
 ip_probe_due 100 200 1 || { echo "FAIL: fast IP probe was skipped"; exit 1; }
-grep -q '"state":"(suspect|outage|recovering)"' \
+grep -Eq '"state":"(suspect|outage|recovering)"' \
     "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" \
     || { echo "FAIL: unstable-state status matcher missing"; exit 1; }
 echo "IP HTTP worker tests PASSED"
