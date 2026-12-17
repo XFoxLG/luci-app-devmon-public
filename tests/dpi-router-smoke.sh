@@ -456,13 +456,41 @@ reset_increment() {
     increment_ct 24 42
 }
 check_increment() {
-    grep -qx '192.0.2.10|down|ipv4|tcp|443|example.test|observed|22|0' "$INC_STATE/services.tsv"
-    grep -qx '192.0.2.10|up|ipv4|tcp|443|example.test|observed|0|14' "$INC_STATE/services.tsv"
-    grep -qx '192.0.2.10	ipv4	example.test	22	14	observed' "$INC_STATE/protocols.tsv"
-    grep -qx 'observed	2	36' "$INC_STATE/classification.tsv"
-    grep -qx '36 2 1 0' "$INC_STATE/aggregate.meta"
-    cmp -s "$INC_STATE/flows.now.tsv" "$INC_STATE/flows.prev.tsv"
-    [ ! -d "$INC_STATE/poll.commit" ] && [ ! -f "$INC_STATE/aggregate.dirty" ]
+    grep -qx '192.0.2.10|down|ipv4|tcp|443|example.test|observed|22|0' "$INC_STATE/services.tsv" || {
+        echo "FAIL: incremental down-service total" >&2
+        cat "$INC_STATE/services.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10|up|ipv4|tcp|443|example.test|observed|0|14' "$INC_STATE/services.tsv" || {
+        echo "FAIL: incremental up-service total" >&2
+        cat "$INC_STATE/services.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10	ipv4	example.test	22	14	observed' "$INC_STATE/protocols.tsv" || {
+        echo "FAIL: incremental protocol aggregate" >&2
+        cat "$INC_STATE/protocols.tsv" >&2
+        exit 1
+    }
+    grep -qx 'observed	2	36' "$INC_STATE/classification.tsv" || {
+        echo "FAIL: incremental classification aggregate" >&2
+        cat "$INC_STATE/classification.tsv" >&2
+        exit 1
+    }
+    grep -qx '36 2 1 0' "$INC_STATE/aggregate.meta" || {
+        echo "FAIL: incremental aggregate metadata" >&2
+        cat "$INC_STATE/aggregate.meta" >&2
+        exit 1
+    }
+    cmp -s "$INC_STATE/flows.now.tsv" "$INC_STATE/flows.prev.tsv" || {
+        echo "FAIL: incremental conntrack baseline" >&2
+        diff -u "$INC_STATE/flows.now.tsv" "$INC_STATE/flows.prev.tsv" >&2 || :
+        exit 1
+    }
+    [ ! -d "$INC_STATE/poll.commit" ] && [ ! -f "$INC_STATE/aggregate.dirty" ] || {
+        echo "FAIL: incremental commit or dirty marker remains" >&2
+        ls -la "$INC_STATE" "$INC_STATE/poll.commit" >&2
+        exit 1
+    }
 }
 reset_increment
 run_increment poll "$WANTED"
@@ -496,7 +524,7 @@ for invalid in columns confidence duplicate order; do
     cmp -s "$WORK/inc-prev.seed" "$INC_STATE/flows.prev.tsv"
     [ ! -f "$INC_STATE/poll.commit/ready" ]
 done
-for stage in generate-protocols generate-classes generate-meta stage-protocols stage-classes stage-meta syntheticservice-1 syntheticservice-1 syntheticservice-1 dirty-delete stage-delete temp-delete uncommitted-delete; do
+for stage in generate-protocols generate-classes generate-meta stage-protocols stage-classes stage-meta live-protocols live-classes live-meta dirty-delete stage-delete temp-delete uncommitted-delete; do
     reset_increment
     printf '192.0.2.10 down once.test 19\n' > "$INC_SOURCE"
     DEVMON_TEST_INC_MOVE= DEVMON_TEST_INC_DELETE= DEVMON_TEST_INC_RMDIR= DEVMON_TEST_INC_GENERATE=
@@ -507,9 +535,9 @@ for stage in generate-protocols generate-classes generate-meta stage-protocols s
         stage-protocols) DEVMON_TEST_INC_MOVE="$INC_STATE/poll.commit/protocols.tsv" ;;
         stage-classes) DEVMON_TEST_INC_MOVE="$INC_STATE/poll.commit/classification.tsv" ;;
         stage-meta) DEVMON_TEST_INC_MOVE="$INC_STATE/poll.commit/aggregate.meta" ;;
-        syntheticservice-1) DEVMON_TEST_INC_MOVE="$INC_STATE/protocols.tsv" ;;
-        syntheticservice-1) DEVMON_TEST_INC_MOVE="$INC_STATE/classification.tsv" ;;
-        syntheticservice-1) DEVMON_TEST_INC_MOVE="$INC_STATE/aggregate.meta" ;;
+        live-protocols) DEVMON_TEST_INC_MOVE="$INC_STATE/protocols.tsv" ;;
+        live-classes) DEVMON_TEST_INC_MOVE="$INC_STATE/classification.tsv" ;;
+        live-meta) DEVMON_TEST_INC_MOVE="$INC_STATE/aggregate.meta" ;;
         dirty-delete) DEVMON_TEST_INC_DELETE="$INC_STATE/aggregate.dirty" ;;
         stage-delete) DEVMON_TEST_INC_RMDIR="$INC_STATE/poll.commit" ;;
         temp-delete) DEVMON_TEST_INC_DELETE="$INC_STATE/classification.tsv.tmp" ;;
