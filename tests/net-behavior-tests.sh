@@ -694,6 +694,11 @@ devmon.policy.autorate_rtt_threshold_ms=${cfg_auto_threshold:-15}
 devmon.policy.autorate_refractory_s=${cfg_auto_refractory:-60}
 ${cfg_rules:-}
 EOF
+    if [ "${cfg_autorate:-0}" = "1" ]; then
+        test_pub_targets=${cfg_pub_targets-203.0.113.246 203.0.113.247}
+        [ -z "$test_pub_targets" ] || \
+            printf 'devmon.main.pub_target=%s\n' "$test_pub_targets" >> "$CFG"
+    fi
 }
 
 RULE_BLOCK='devmon.@rule[0]=rule
@@ -833,6 +838,7 @@ reset_quick_fixtures() {
     test_net_max_wait_steps=""
     test_net_max_apply_passes=""
     test_autorate_script=""
+    unset cfg_pub_targets
     test_uptime_file="/dev/null"
     test_now_mono_cmd="$BIN/mono"
 }
@@ -2645,7 +2651,6 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=150000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
-printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2668,8 +2673,8 @@ reset_queues
 reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
+cfg_pub_targets="203.0.113.249 203.0.113.248"
 write_config
-printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2717,7 +2722,6 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
-printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2743,7 +2747,6 @@ printf 'MemAvailable: 2048 kB\n' > "$FAKE_MEMINFO_FILE"
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
-printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2768,7 +2771,6 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
-printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2799,7 +2801,6 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
-printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
@@ -2834,7 +2835,6 @@ reset_quick_fixtures
 cfg_engine=net cfg_block=0 cfg_shaping=1 cfg_down=60000 cfg_up=30000
 cfg_autorate=1 cfg_rules=""
 write_config
-printf 'devmon.main.pub_target=203.0.113.249 203.0.113.248\n' >> "$CFG"
 : > "$FAKE_QDISC"; : > "$FAKE_LINKS"; : > "$FAKE_CLASSES"; : > "$FAKE_FILTER"
 : > "$FAKE_IPT.filter"; : > "$FAKE_IPT.mangle"
 rm -f "$STATE/plan.applied.tsv" "$STATE/sqm.applied" \
