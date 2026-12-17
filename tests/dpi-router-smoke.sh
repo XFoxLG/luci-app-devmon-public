@@ -250,7 +250,7 @@ grep -qx '192.0.2.10	ipv4	example.test	11	7	observed' "$DAY_STATE/protocols.tsv"
 # Failed withdrawal, release, seed, aggregate and final date publication
 # cannot leave a misleading valid date. Retry seeds the new carry once, leaves
 # the old archive intact and preserves the conntrack baseline throughout.
-printf 'D\t%s\nR\t%s\t198.51.100.10\tipv4\tcarry-app\t13\t17\tobserved\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_SUMMARY/$DAY_NEW.carry.tsv"
+printf 'D\t%s\nR\t%s\t192.0.2.10\tipv4\tcarry-app\t13\t17\tobserved\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_SUMMARY/$DAY_NEW.carry.tsv"
 printf 'D\t%s\nR\t%s\t198.51.100.10\tcarry-day.test\t19\t23\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_DOMAIN_SUMMARY/$DAY_NEW.carry.tsv"
 for stage in withdraw release seed generate protocols classes meta datewrite date receipt; do
     seed_old_day
