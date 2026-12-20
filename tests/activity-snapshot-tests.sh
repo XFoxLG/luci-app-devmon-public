@@ -188,7 +188,7 @@ done > "$ACTIVITY_LEASE_SOURCE.rows"
 } > "$ACTIVITY_LEASE_SOURCE"
 ACTIVITY_TEST_NOW=1200
 activity_snapshot_take
-activity_first=$(awk -F '\t' 'NR==2 { print $12 }' "$SPOOL/activity-leases.tsv")
+activity_first=$(awk -F '\t' 'NR==1 { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_last=$(awk -F '\t' 'END { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_lines=$(wc -l < "$SPOOL/activity-leases.tsv")
 [ "$activity_first:$activity_last:$activity_lines" = "2:129:128" ] || {
@@ -197,7 +197,7 @@ activity_lines=$(wc -l < "$SPOOL/activity-leases.tsv")
 }
 ACTIVITY_TEST_NOW=1200
 activity_lease_snapshot_take "$ACTIVITY_TEST_NOW"
-activity_first=$(awk -F '\t' 'NR==2 { print $12 }' "$SPOOL/activity-leases.tsv")
+activity_first=$(awk -F '\t' 'NR==1 { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_last=$(awk -F '\t' 'END { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_lines=$(wc -l < "$SPOOL/activity-leases.tsv")
 [ "$activity_first:$activity_last:$activity_lines" = "2:129:128" ] || {
