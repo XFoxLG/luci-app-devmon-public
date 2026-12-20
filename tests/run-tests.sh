@@ -267,6 +267,7 @@ sh -c '
     STATUS_DIR=$2
     LOG_FILE=$2/collect.log
     LEASES_FILE=/dev/null
+    LEASES_TSV=$2/leases.tsv
     NEIGH_ONLINE=$2/neigh.online
     CONNS_NOW=$2/conns.now
     CT_GLOBAL=$2/ct.global
