@@ -162,16 +162,13 @@ jobs:
           [ -x "$DEVMON_TEST_BUSYBOX" ]
           node --check ipk/data/www/luci-static/resources/devmon/devmon.js
           node --version
-          busybox ash tests/run-tests.sh
-
-      - name: Trace IP HTTP probe test after behavior failure
-        if: failure()
-        run: |
-          trace="$RUNNER_TEMP/ip-http-probe-tests.trace"
-          set +e
-          sh -x tests/ip-http-probe-tests.sh > "$trace" 2>&1
-          tail -n 260 "$trace"
-          exit 0
+          trace="$RUNNER_TEMP/behavior-tests.log"
+          if busybox ash tests/run-tests.sh > "$trace" 2>&1; then
+            tail -n 40 "$trace"
+          else
+            tail -n 240 "$trace"
+            exit 1
+          fi
 
       - name: Build and self-verify ipk
         run: python3 build-ipk.py
