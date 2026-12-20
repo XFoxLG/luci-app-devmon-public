@@ -269,6 +269,8 @@ assert(json:find('"dns":[]', 1, true) and json:find('"http":[]', 1, true),
     "legacy events without probe rows must still export")
 assert(json:find('"probe_truncated":false', 1, true),
     "missing legacy probe files were incorrectly reported as truncated")
+assert(not json:find('"wifi_station_events_', 1, true),
+    "legacy events without Wi-Fi sidecars gained empty Wi-Fi fields")
 
 -- A later successful portal sample must not erase an earlier explicit policy
 -- page from the event classification. The response body is never exported.
@@ -342,7 +344,7 @@ assert(json:find("conntrack-sources\\tentries=1\\tconnections=8", 1, true),
 assert(json:find("tcp-state\\tESTABLISHED\\t7", 1, true),
     "snapshot TCP states were not retained")
 assert(json:find("wifi\\taggregate\\t3", 1, true),
-    "aggregate Wi-Fi activity was not retained")
+    "aggregate Wi-Fi activity was not retained: " .. json)
 assert(json:find("station-changes\\tjoins=1", 1, true),
     "station activity changes were not retained")
 assert(json:find("wifi-station\\trai0\\t02:11:22:33:44:55", 1, true)

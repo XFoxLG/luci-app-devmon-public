@@ -1411,12 +1411,19 @@ function M.export_event(dir, max_bytes)
             ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]" ..
             ',"lease_events_missing":' .. (activity_leases_missing and "true" or "false") ..
             ',"lease_events_truncated":' .. (activity_leases_truncated and "true" or "false") ..
-            ',"lease_events":[' .. table.concat(activity_leases, ",") .. "]" ..
-            ',"wifi_station_events_missing":' .. (activity_wifi_missing and "true" or "false") ..
-            ',"wifi_station_events_truncated":' .. (activity_wifi_truncated and "true" or "false") ..
-            ',"wifi_station_events_available":' .. (activity_wifi_available and "true" or "false") ..
-            ',"wifi_samples":[' .. table.concat(activity_wifi_samples, ",") .. ']' ..
-            ',"wifi_station_events":[' .. table.concat(activity_wifi, ",") .. "]}"
+            ',"lease_events":[' .. table.concat(activity_leases, ",") .. "]"
+        if activity_wifi_available or activity_wifi_missing or activity_wifi_truncated
+            or #activity_wifi > 0 or #activity_wifi_samples > 0 then
+            parts[#parts + 1] = ',"wifi_station_events_missing":' ..
+                (activity_wifi_missing and "true" or "false") ..
+                ',"wifi_station_events_truncated":' ..
+                (activity_wifi_truncated and "true" or "false") ..
+                ',"wifi_station_events_available":' ..
+                (activity_wifi_available and "true" or "false") ..
+                ',"wifi_samples":[' .. table.concat(activity_wifi_samples, ",") .. ']' ..
+                ',"wifi_station_events":[' .. table.concat(activity_wifi, ",") .. ']'
+        end
+        parts[#parts + 1] = "}"
         parts[#parts + 1] = ',"snapshots":[' .. table.concat(
             (function()
                 local ss = {}
