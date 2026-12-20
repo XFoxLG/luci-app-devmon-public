@@ -35,6 +35,10 @@ fi
 # Command overrides (tests inject stubs without relying on PATH).
 UCI_CMD="${DEVMON_UCI_CMD:-uci}"
 IP_CMD="${DEVMON_IP_CMD:-ip}"
+IW_CMD="${DEVMON_IW_CMD:-iw}"
+IWCONFIG_CMD="${DEVMON_IWCONFIG_CMD:-iwconfig}"
+WIRELESS_ROOT="${DEVMON_WIRELESS_ROOT:-/sys/class/net}"
+WIFI_TIMEOUT_CMD="${DEVMON_WIFI_TIMEOUT_CMD:-timeout}"
 IPTABLES_CMD="${DEVMON_IPTABLES_CMD:-iptables}"
 CAPACITY_CMD="${DEVMON_CAPACITY_CMD:-/usr/bin/devmon-capacity.sh}"
 # Per-device byte counters. The tc backend (devmon-stats.sh) is preferred when
@@ -96,6 +100,9 @@ ACTIVITY_DEVICE_SOURCE="$STATUS_DIR/activity-devices.tsv"
 ACTIVITY_DEVICE_PREVIOUS="$STATUS_DIR/activity-devices.previous.tsv"
 ACTIVITY_DEVICE_LAST="$STATUS_DIR/activity-devices.sampled"
 ACTIVITY_DEVICE_TRUNCATED="$STATUS_DIR/activity-devices.truncated"
+ACTIVITY_WIFI_HISTORY="$STATUS_DIR/activity-wifi.tsv"
+ACTIVITY_WIFI_LAST="$STATUS_DIR/activity-wifi.sampled"
+ACTIVITY_WIFI_MISSING="$STATUS_DIR/activity-wifi.missing"
 LOG_FILE="$STATUS_DIR/collect.log"
 
 readonly_mode=0
@@ -1290,6 +1297,9 @@ publish_activity_sample() {
     fi
 
     publish_activity_device_sample "$activity_mono" "$ts" "$seq" || return 1
+    if ! publish_activity_wifi_sample "$activity_mono" "$ts"; then
+        error_note "wifi-activity-write-failed" || :
+    fi
 }
 
 publish_activity_device_sample() {
@@ -1387,6 +1397,332 @@ publish_activity_device_sample() {
     printf '%s\n' "$activity_mono" > "$ACTIVITY_DEVICE_LAST.tmp.$$" || return 1
     mv "$ACTIVITY_DEVICE_LAST.tmp.$$" "$ACTIVITY_DEVICE_LAST" || return 1
 }
+
+publish_activity_wifi_sample() {
+    activity_mono="$1"
+    activity_epoch="$2"
+    activity_last=$(cat "$ACTIVITY_WIFI_LAST" 2>/dev/null)
+    case "$activity_last" in ''|*[!0-9.]*) activity_last=0 ;; esac
+    activity_due=$(awk -v now="$activity_mono" -v last="$activity_last" \
+        'BEGIN { if (now - last >= 30 || now < last) print 1; else print 0 }')
+    [ "$activity_due" = "1" ] || return 0
+
+    activity_wifi_tmp="$ACTIVITY_WIFI_HISTORY.tmp.$$"
+    activity_wifi_raw="$STATUS_DIR/activity-wifi.raw.$$"
+    activity_wifi_interfaces="$STATUS_DIR/activity-wifi.interfaces.$$"
+    activity_wifi_dump="$STATUS_DIR/activity-wifi.dump.$$"
+    activity_wifi_reason=""
+    if [ ! -d "$WIRELESS_ROOT" ] || [ ! -r "$WIRELESS_ROOT" ]; then
+        activity_wifi_reason="wireless-interface-list-unreadable"
+    fi
+    if ! : > "$activity_wifi_interfaces"; then
+        rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+            "$activity_wifi_dump"
+        return 1
+    fi
+    for activity_wifi_mark in "$WIRELESS_ROOT"/*/wireless "$WIRELESS_ROOT"/*/phy80211; do
+        [ -e "$activity_wifi_mark" ] || continue
+        activity_wifi_if=${activity_wifi_mark%/*}
+        activity_wifi_if=${activity_wifi_if##*/}
+        case "$activity_wifi_if" in
+            ''|*[!a-zA-Z0-9.@_-]*) continue ;;
+        esac
+        printf '%s\n' "$activity_wifi_if" >> "$activity_wifi_interfaces"
+    done
+    if [ -z "$activity_wifi_reason" ] && [ ! -s "$activity_wifi_interfaces" ] \
+        && command -v "$IWCONFIG_CMD" >/dev/null 2>&1; then
+        activity_wifi_iwconfig_available=1
+        if ! "$IWCONFIG_CMD" > "$activity_wifi_dump" 2>/dev/null; then
+            activity_wifi_reason="wireless-interface-discovery-failed"
+        else
+            awk '
+                /^[^[:space:]]/ && /(Mode:Master|SoftAP)/ && /ESSID:"[^"]+"/ {
+                    if ($1 ~ /^[a-zA-Z0-9.@_-]+$/) print $1
+                }' "$activity_wifi_dump" > "$activity_wifi_interfaces" || {
+                    rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+                        "$activity_wifi_dump"
+                    return 1
+                }
+        fi
+    elif [ -z "$activity_wifi_reason" ]; then
+        activity_wifi_iwconfig_available=0
+    fi
+    sort -u "$activity_wifi_interfaces" -o "$activity_wifi_interfaces" || {
+        rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+            "$activity_wifi_dump"
+        return 1
+    }
+    if [ -s "$activity_wifi_interfaces" ] && {
+        ! command -v "$IW_CMD" >/dev/null 2>&1 ||
+        ! command -v "$WIFI_TIMEOUT_CMD" >/dev/null 2>&1
+    }; then
+        activity_wifi_reason="station-reader-unavailable"
+    fi
+    activity_wifi_interfaces_count=$(wc -l < "$activity_wifi_interfaces") || {
+        rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+            "$activity_wifi_dump"
+        return 1
+    }
+    activity_wifi_ok=0
+    if ! : > "$activity_wifi_raw"; then
+        rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+            "$activity_wifi_dump"
+        return 1
+    fi
+    if [ -z "$activity_wifi_reason" ]; then
+      while IFS= read -r activity_wifi_if; do
+        [ -n "$activity_wifi_if" ] || continue
+        if "$WIFI_TIMEOUT_CMD" 2 "$IW_CMD" dev "$activity_wifi_if" station dump \
+            > "$activity_wifi_dump" 2>/dev/null; then
+            activity_wifi_rc=0
+        else
+            activity_wifi_rc=$?
+        fi
+        if [ "$activity_wifi_rc" -ne 0 ]; then
+            activity_wifi_reason="station-read-failed"
+            rm -f "$activity_wifi_dump"
+            continue
+        fi
+        if ! awk -v ifname="$activity_wifi_if" '
+                $1 == "Station" && $2 ~ /^[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]$/ {
+                    if (mac != "") printf "station\t%s\t%s\t%d\n",
+                        ifname, mac, inactive
+                    mac=tolower($2); inactive=0; signal=0; next
+                }
+                $1 == "inactive" && $2 == "time:" && $3 ~ /^[0-9]+$/ {
+                    inactive=$3; next
+                }
+                $1 == "signal:" && $2 ~ /^-?[0-9]+$/ {
+                    signal=$2; next
+                }
+                END {
+                    if (mac != "") printf "station\t%s\t%s\t%d\n",
+                        ifname, mac, inactive
+                }' "$activity_wifi_dump" >> "$activity_wifi_raw"; then
+            rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+                "$activity_wifi_dump"
+            return 1
+        fi
+        activity_wifi_ok=$((activity_wifi_ok + 1))
+        rm -f "$activity_wifi_dump"
+      done < "$activity_wifi_interfaces"
+    fi
+    if [ -n "$activity_wifi_reason" ] || [ "$activity_wifi_ok" -ne "$activity_wifi_interfaces_count" ]; then
+        if [ -n "$activity_wifi_reason" ]; then
+            mark_activity_wifi_missing || {
+                rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+                    "$activity_wifi_dump"
+                return 1
+            }
+            printf '%s\n' "$activity_mono" > "$ACTIVITY_WIFI_LAST.tmp.$$" \
+                && mv "$ACTIVITY_WIFI_LAST.tmp.$$" "$ACTIVITY_WIFI_LAST" || {
+                    rm -f "$ACTIVITY_WIFI_LAST.tmp.$$" "$activity_wifi_tmp" "$activity_wifi_raw" \
+                        "$activity_wifi_interfaces" "$activity_wifi_dump"
+                    return 1
+                }
+            rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+                "$activity_wifi_dump"
+            return 0
+        fi
+        mark_activity_wifi_missing || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+                "$activity_wifi_dump"
+            return 1
+        }
+        rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+        return 0
+    fi
+    activity_wifi_mono=$(printf '%.3f' "$activity_mono")
+    activity_wifi_station_count=$(wc -l < "$activity_wifi_raw") || {
+        rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+            "$activity_wifi_dump"
+        return 1
+    }
+    activity_wifi_last_tmp="$ACTIVITY_WIFI_LAST.tmp.$$"
+    activity_wifi_last_backup="$ACTIVITY_WIFI_LAST.rollback.$$"
+    activity_wifi_backup="$ACTIVITY_WIFI_HISTORY.rollback.$$"
+    activity_wifi_missing_backup="$ACTIVITY_WIFI_MISSING.rollback.$$"
+    if [ -e "$ACTIVITY_WIFI_LAST" ] && [ ! -f "$ACTIVITY_WIFI_LAST" ]; then
+        rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_raw" \
+            "$activity_wifi_interfaces" "$activity_wifi_dump"
+        return 1
+    fi
+    if [ -f "$ACTIVITY_WIFI_LAST" ]; then
+        cp "$ACTIVITY_WIFI_LAST" "$activity_wifi_last_backup" || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_last_backup" \
+                "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+        chmod 600 "$activity_wifi_last_backup" 2>/dev/null || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_last_backup" \
+                "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+    fi
+    if ! printf '%s\n' "$activity_mono" > "$activity_wifi_last_tmp"; then
+        rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_last_backup" \
+            "$activity_wifi_raw" \
+            "$activity_wifi_interfaces" "$activity_wifi_dump"
+        return 1
+    fi
+    chmod 600 "$activity_wifi_last_tmp" 2>/dev/null || {
+        rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_last_backup" \
+            "$activity_wifi_raw" \
+            "$activity_wifi_interfaces" "$activity_wifi_dump"
+        return 1
+    }
+    if [ -f "$ACTIVITY_WIFI_HISTORY" ]; then
+        [ ! -d "$activity_wifi_backup" ] || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_raw" \
+                "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+        cp "$ACTIVITY_WIFI_HISTORY" "$activity_wifi_backup" || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+        chmod 600 "$activity_wifi_backup" 2>/dev/null || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+    fi
+    if [ -e "$ACTIVITY_WIFI_MISSING" ]; then
+        [ ! -d "$activity_wifi_missing_backup" ] || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+        cp "$ACTIVITY_WIFI_MISSING" "$activity_wifi_missing_backup" || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                "$activity_wifi_missing_backup" "$activity_wifi_raw" \
+                "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+        chmod 600 "$activity_wifi_missing_backup" 2>/dev/null || {
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                "$activity_wifi_missing_backup" "$activity_wifi_raw" \
+                "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        }
+    fi
+    {
+        if [ -e "$ACTIVITY_WIFI_HISTORY" ] && [ ! -f "$ACTIVITY_WIFI_HISTORY" ]; then
+            rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+            return 1
+        fi
+        if [ -f "$ACTIVITY_WIFI_HISTORY" ]; then
+            awk -F '\t' -v cutoff="$activity_mono" '
+                {
+                    keep = ($1 == "sample" && NF == 7) ||
+                        ($1 == "station" && NF == 7)
+                    if (keep && $2 == "1" && $3 ~ /^[0-9]+([.][0-9]+)?$/ &&
+                        $3 + 0 >= cutoff - 600 && !seen[$0]++) rows[++count] = $0
+                }
+                END {
+                    first = count > 1200 ? count - 1199 : 1
+                    for (i = first; i <= count; i++) print rows[i]
+                }
+            ' "$ACTIVITY_WIFI_HISTORY" || {
+                rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                    "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+                return 1
+            }
+        fi
+        printf 'sample\t1\t%s\t%s\t1\t%s\t0\n' "$activity_wifi_mono" "$activity_epoch" \
+            "$activity_wifi_station_count" || {
+                rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                    "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+                return 1
+            }
+        awk -F '\t' -v mono="$activity_wifi_mono" -v epoch="$activity_epoch" '
+            NF == 4 && $1 == "station" &&
+                $2 ~ /^[a-zA-Z0-9.@_-]+$/ &&
+                $3 ~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/ &&
+                $4 ~ /^[0-9]+$/ {
+                printf "station\t1\t%s\t%s\t%s\t%s\t%s\n",
+                    mono, epoch, $2, tolower($3), $4
+            }' "$activity_wifi_raw" || {
+                rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+                    "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+                return 1
+            }
+    } > "$activity_wifi_tmp" || {
+        rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+            "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+        return 1
+    }
+    chmod 600 "$activity_wifi_tmp" 2>/dev/null || {
+        rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+            "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+        return 1
+    }
+    mv "$activity_wifi_tmp" "$ACTIVITY_WIFI_HISTORY" || {
+        rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
+            "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+        return 1
+    }
+    if ! mv "$activity_wifi_last_tmp" "$ACTIVITY_WIFI_LAST"; then
+        if [ -f "$activity_wifi_last_backup" ]; then
+            mv "$activity_wifi_last_backup" "$ACTIVITY_WIFI_LAST" || :
+        fi
+        if [ -f "$activity_wifi_missing_backup" ]; then
+            mv "$activity_wifi_missing_backup" "$ACTIVITY_WIFI_MISSING" || :
+        fi
+        if [ -f "$activity_wifi_backup" ]; then
+            mv "$activity_wifi_backup" "$ACTIVITY_WIFI_HISTORY" || :
+        else
+            rm -f "$ACTIVITY_WIFI_HISTORY"
+        fi
+        rm -f "$activity_wifi_last_tmp" "$activity_wifi_last_backup" "$activity_wifi_backup" \
+            "$activity_wifi_missing_backup" "$activity_wifi_raw" "$activity_wifi_interfaces" \
+            "$activity_wifi_dump"
+        return 1
+    fi
+    if ! rm -f "$ACTIVITY_WIFI_MISSING"; then
+        rm -f "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+        if [ -f "$activity_wifi_backup" ]; then
+            mv "$activity_wifi_backup" "$ACTIVITY_WIFI_HISTORY" || :
+        else
+            rm -f "$ACTIVITY_WIFI_HISTORY"
+        fi
+        if [ -f "$activity_wifi_last_backup" ]; then
+            mv "$activity_wifi_last_backup" "$ACTIVITY_WIFI_LAST" || :
+        else
+            rm -f "$ACTIVITY_WIFI_LAST"
+        fi
+        if [ -f "$activity_wifi_missing_backup" ]; then
+            mv "$activity_wifi_missing_backup" "$ACTIVITY_WIFI_MISSING" || :
+        fi
+        rm -f "$activity_wifi_last_backup" "$activity_wifi_backup" \
+            "$activity_wifi_missing_backup"
+        return 1
+    fi
+    rm -f "$activity_wifi_last_backup"
+    rm -f "$activity_wifi_backup"
+    rm -f "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
+}
+
+mark_activity_wifi_missing() {
+    [ -f "$ACTIVITY_WIFI_MISSING" ] && return 0
+    [ ! -e "$ACTIVITY_WIFI_MISSING" ] || return 1
+    activity_wifi_missing_tmp="$ACTIVITY_WIFI_MISSING.tmp.$$"
+    printf '1\n' > "$activity_wifi_missing_tmp" || {
+        rm -f "$activity_wifi_missing_tmp"
+        return 1
+    }
+    chmod 600 "$activity_wifi_missing_tmp" 2>/dev/null || {
+        rm -f "$activity_wifi_missing_tmp"
+        return 1
+    }
+    mv "$activity_wifi_missing_tmp" "$ACTIVITY_WIFI_MISSING" || {
+        rm -f "$activity_wifi_missing_tmp"
+        return 1
+    }
+}
+
 with_writer_lock() {
     # Keep the lock inode outside the state directory cleaned by helpers.
     command -v flock >/dev/null 2>&1 || { echo 'devmon-collect: flock unavailable' >&2; return 1; }

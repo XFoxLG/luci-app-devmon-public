@@ -1066,6 +1066,219 @@ local function read_activity_leases(dir)
     return rows, truncated, #M.read_lines(dir .. "/activity-leases.missing", 1) > 0
 end
 
+local function read_activity_wifi(dir)
+    local lines = M.read_lines(dir .. "/activity-wifi.tsv", 1025)
+    local samples = {}
+    local events = {}
+    local truncated = #lines > 1024
+        or #M.read_lines(dir .. "/activity-wifi.truncated", 1) > 0
+    local missing = #M.read_lines(dir .. "/activity-wifi.missing", 1) > 0
+    local current
+    local previous_offset
+    local previous_epoch
+    local previous_phase
+    local pending_gap = false
+    local row_count = #lines
+    if row_count > 1024 then
+        local retained = {}
+        for index = row_count - 1023, row_count do
+            retained[#retained + 1] = lines[index]
+        end
+        lines = retained
+    end
+
+    local function finish_sample()
+        if not current then return end
+        if #current.stations ~= current.station_count then
+            current.complete = false
+            truncated = true
+        end
+        samples[#samples + 1] = current
+        current = nil
+    end
+
+    for _, line in ipairs(lines) do
+        local fields = M.split_tsv(line)
+        if fields[1] == "sample" then
+            finish_sample()
+            local offset = probe_integer(fields[3], -600000, 86400000)
+            local epoch = probe_integer(fields[4], 0, 4102444800)
+            local phase = fields[5]
+            local station_count = probe_integer(fields[6], 0, 64)
+            local gap_before = fields[7]
+            local phase_valid = (phase == "pre" and offset and offset < 0)
+                or ((phase == "during" or phase == "recovering")
+                    and offset and offset >= 0)
+            local time_valid = true
+            if previous_offset then
+                local offset_delta = offset and offset - previous_offset
+                local epoch_delta = epoch and epoch - previous_epoch
+                time_valid = offset_delta and epoch_delta
+                    and offset_delta > 0 and epoch_delta > 0
+                    and math.abs(epoch_delta - offset_delta / 1000) <= 2
+                    and not (previous_phase == "recovering" and phase ~= "recovering")
+            end
+            if #fields ~= 7 or fields[2] ~= "1" or not offset or not epoch
+                or not phase_valid or not station_count
+                or (gap_before ~= "0" and gap_before ~= "1") or not time_valid then
+                truncated = true
+                pending_gap = true
+                current = nil
+                if offset and epoch then
+                    previous_offset = offset
+                    previous_epoch = epoch
+                    previous_phase = phase
+                end
+            else
+                current = {
+                    offset_ms = offset, epoch = epoch, phase = phase,
+                    station_count = station_count, gap_before = gap_before == "1",
+                    complete = true, stations = {}
+                }
+                current.gap_before = current.gap_before or pending_gap
+                pending_gap = false
+                previous_offset = offset
+                previous_epoch = epoch
+                previous_phase = phase
+            end
+        elseif fields[1] == "station" then
+            local offset = probe_integer(fields[3], -600000, 86400000)
+            local epoch = probe_integer(fields[4], 0, 4102444800)
+            local phase = fields[5]
+            local interface = fields[6]
+            local mac = string.lower(fields[7] or "")
+            local inactive = probe_integer(fields[8], 0, 86400000)
+            if not current or #fields ~= 8 or fields[2] ~= "1"
+                or offset ~= current.offset_ms or epoch ~= current.epoch
+                or phase ~= current.phase
+                or not interface or #interface > 32
+                or not interface:match("^[%w%._@%-]+$")
+                or not valid_activity_mac(mac) or mac == "-" or inactive == nil then
+                truncated = true
+                pending_gap = true
+                if current then current.complete = false end
+            else
+                local duplicate = false
+                for _, station in ipairs(current.stations) do
+                    if station.mac == mac and station.interface == interface then
+                        duplicate = true
+                        break
+                    end
+                end
+                if duplicate or #current.stations >= 64 then
+                    truncated = true
+                    current.complete = false
+                    pending_gap = true
+                else
+                    current.stations[#current.stations + 1] = {
+                        interface = interface, mac = mac, inactive_ms = inactive
+                    }
+                end
+            end
+        else
+            truncated = true
+            pending_gap = true
+            if current then current.complete = false end
+        end
+    end
+    finish_sample()
+
+    local previous
+    for _, sample in ipairs(samples) do
+        if previous then
+            local delta_ms = sample.offset_ms - previous.offset_ms
+            local adjacent = previous.complete and sample.complete
+                and not previous.gap_before and not sample.gap_before
+                and delta_ms > 0 and delta_ms <= 60000
+                and sample.epoch > previous.epoch
+                and math.abs((sample.epoch - previous.epoch) - delta_ms / 1000) <= 2
+                and not (previous.phase == "recovering" and sample.phase ~= "recovering")
+            if adjacent then
+                local previous_by_mac = {}
+                local current_by_mac = {}
+                for _, station in ipairs(previous.stations) do
+                    previous_by_mac[station.mac] = station
+                end
+                for _, station in ipairs(sample.stations) do
+                    current_by_mac[station.mac] = station
+                    local old = previous_by_mac[station.mac]
+                    if not old then
+                        events[#events + 1] = {
+                            offset_ms = sample.offset_ms, epoch = sample.epoch,
+                            phase = sample.phase, interface = station.interface,
+                            mac = station.mac, inactive_ms = station.inactive_ms,
+                            kind = "join"
+                        }
+                    elseif old.interface ~= station.interface then
+                        events[#events + 1] = {
+                            offset_ms = sample.offset_ms, epoch = sample.epoch,
+                            phase = sample.phase, interface = station.interface,
+                            mac = station.mac, inactive_ms = station.inactive_ms,
+                            kind = "changed", previous_interface = old.interface
+                        }
+                    end
+                end
+                for _, station in ipairs(previous.stations) do
+                    if not current_by_mac[station.mac] then
+                        events[#events + 1] = {
+                            offset_ms = sample.offset_ms, epoch = sample.epoch,
+                            phase = sample.phase, interface = station.interface,
+                            mac = station.mac, inactive_ms = station.inactive_ms,
+                            kind = "leave"
+                        }
+                    end
+                end
+            elseif sample.complete then
+                for _, station in ipairs(sample.stations) do
+                    events[#events + 1] = {
+                        offset_ms = sample.offset_ms, epoch = sample.epoch,
+                        phase = sample.phase, interface = station.interface,
+                        mac = station.mac, inactive_ms = station.inactive_ms,
+                        kind = "observed"
+                    }
+                end
+            end
+        else
+            if sample.complete then
+                for _, station in ipairs(sample.stations) do
+                    events[#events + 1] = {
+                        offset_ms = sample.offset_ms, epoch = sample.epoch,
+                        phase = sample.phase, interface = station.interface,
+                        mac = station.mac, inactive_ms = station.inactive_ms,
+                        kind = "observed"
+                    }
+                end
+            end
+        end
+        if sample.complete then previous = sample else previous = nil end
+    end
+
+    local function encode_sample(sample)
+        return string.format(
+            '{"offset_ms":%d,"epoch":%d,"phase":"%s","station_count":%d,"complete":%s,"gap_before":%s}',
+            sample.offset_ms, sample.epoch, sample.phase, sample.station_count,
+            sample.complete and "true" or "false",
+            sample.gap_before and "true" or "false")
+    end
+    local function encode_event(row)
+        return string.format(
+            '{"offset_ms":%d,"epoch":%d,"phase":"%s","interface":"%s","mac":"%s","inactive_ms":%d,"kind":"%s","previous_interface":"%s"}',
+            row.offset_ms, row.epoch, M.json_escape(row.phase),
+            M.json_escape(row.interface), M.json_escape(row.mac),
+            row.inactive_ms, row.kind,
+            M.json_escape(row.previous_interface or ""))
+    end
+    local encoded_samples = {}
+    for index, sample in ipairs(samples) do
+        encoded_samples[index] = encode_sample(sample)
+    end
+    local encoded_events = {}
+    for index, row in ipairs(events) do
+        encoded_events[index] = encode_event(row)
+    end
+    return encoded_events, #samples > 0, truncated, missing, encoded_samples
+end
+
 -- Build the final evidence JSON for one spool directory, capped at max_bytes.
 -- Truncation drops middle "during" samples first; flags are reported in meta.
 function M.export_event(dir, max_bytes)
@@ -1123,6 +1336,8 @@ function M.export_event(dir, max_bytes)
     local activity_devices, activity_devices_available, activity_devices_truncated,
         activity_devices_stale, activity_devices_missing = read_activity_devices(dir)
     local activity_leases, activity_leases_truncated, activity_leases_missing = read_activity_leases(dir)
+    local activity_wifi, activity_wifi_available, activity_wifi_truncated,
+        activity_wifi_missing, activity_wifi_samples = read_activity_wifi(dir)
     local portal_stage, portal_state, portal_kind, portal_code, portal_location = "", "", "", 0, ""
     if portal_summary then
         local f = portal_summary
@@ -1196,7 +1411,12 @@ function M.export_event(dir, max_bytes)
             ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]" ..
             ',"lease_events_missing":' .. (activity_leases_missing and "true" or "false") ..
             ',"lease_events_truncated":' .. (activity_leases_truncated and "true" or "false") ..
-            ',"lease_events":[' .. table.concat(activity_leases, ",") .. "]}"
+            ',"lease_events":[' .. table.concat(activity_leases, ",") .. "]" ..
+            ',"wifi_station_events_missing":' .. (activity_wifi_missing and "true" or "false") ..
+            ',"wifi_station_events_truncated":' .. (activity_wifi_truncated and "true" or "false") ..
+            ',"wifi_station_events_available":' .. (activity_wifi_available and "true" or "false") ..
+            ',"wifi_samples":[' .. table.concat(activity_wifi_samples, ",") .. ']' ..
+            ',"wifi_station_events":[' .. table.concat(activity_wifi, ",") .. "]}"
         parts[#parts + 1] = ',"snapshots":[' .. table.concat(
             (function()
                 local ss = {}
@@ -1290,6 +1510,25 @@ function M.export_event(dir, max_bytes)
             local remove_index = #activity_leases > 2 and math.floor(#activity_leases / 2) + 1 or 1
             table.remove(activity_leases, remove_index)
             activity_leases_truncated = true
+            truncated = true
+            json = assemble()
+        end
+    end
+    if #json > max_bytes then
+        while #activity_wifi > 0 and #json > max_bytes do
+            local remove_index = #activity_wifi > 2 and math.floor(#activity_wifi / 2) + 1 or 1
+            table.remove(activity_wifi, remove_index)
+            activity_wifi_truncated = true
+            truncated = true
+            json = assemble()
+        end
+    end
+    if #json > max_bytes then
+        while #activity_wifi_samples > 0 and #json > max_bytes do
+            local remove_index = #activity_wifi_samples > 2
+                and math.floor(#activity_wifi_samples / 2) + 1 or 1
+            table.remove(activity_wifi_samples, remove_index)
+            activity_wifi_truncated = true
             truncated = true
             json = assemble()
         end

@@ -1632,6 +1632,15 @@
     var labels = { add: '租约新增', old: '租约续期', del: '租约删除' };
     return labels[event.action] || '租约事件未知';
   }
+  function eventWifiChangeText(kind) {
+    var labels = {
+      observed: '采样时已关联',
+      join: '新关联',
+      leave: '后续样本未观察到',
+      changed: '接口变化'
+    };
+    return labels[kind] || '关联状态未知';
+  }
   function renderEventLeaseEvents(activity, container) {
     var rows = Array.isArray(activity.lease_events) ? activity.lease_events : [];
     var missing = activity.lease_events_missing === true;
@@ -1720,6 +1729,80 @@
       container.appendChild(viewLimit);
     }
   }
+  function renderEventWifiEvents(activity, container) {
+    var rows = Array.isArray(activity.wifi_station_events) ? activity.wifi_station_events : [];
+    var samples = Array.isArray(activity.wifi_samples) ? activity.wifi_samples : [];
+    var missing = activity.wifi_station_events_missing === true;
+    var truncated = activity.wifi_station_events_truncated === true;
+    var available = activity.wifi_station_events_available === true;
+    if (!rows.length && !samples.length && !missing && !truncated && !available) { return; }
+    var heading = document.createElement('h4');
+    heading.textContent = 'Wi‑Fi 关联记录';
+    container.appendChild(heading);
+    var note = document.createElement('p');
+    note.className = 'devmon-sub';
+    var completeEmpty = samples.some(function (sample) {
+      return sample.complete === true && sample.station_count === 0;
+    });
+    note.textContent = (missing ? 'Wi‑Fi 关联数据缺失，相关期间不能推断离开。' : '') +
+      (completeEmpty ? '已记录成功空样本。' :
+        (!rows.length && available ? '已有成功采样，但没有可显示的站点记录。' : '')) +
+      (truncated ? ' Wi‑Fi 关联记录已截断。' : '') +
+      ' “后续样本未观察到”仅表示该站点未出现在后续完整样本中，无法据此确认物理离开。';
+    container.appendChild(note);
+    if (!rows.length && !samples.length) { return; }
+    var table = document.createElement('table');
+    table.className = 'devmon-table';
+    var caption = document.createElement('caption');
+    caption.textContent = '事件前后 Wi‑Fi 关联记录';
+    table.appendChild(caption);
+    var head = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['阶段', '相对时间', '采样记录', '关联记录', '接口', 'MAC', '不活跃时间'].forEach(function (label) {
+      var th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = document.createElement('tbody');
+    samples.slice(0, 256).forEach(function (sample) {
+      var row = document.createElement('tr');
+      var values = [eventPhaseText(sample.phase), eventOffsetText(sample.offset_ms),
+        sample.complete && sample.station_count === 0 ? '已记录成功空样本'
+          : (sample.complete ? '完整采样 · ' + sample.station_count + ' 个站点'
+            : '采样不完整')];
+      while (values.length < 7) { values.push('—'); }
+      values.forEach(function (value) {
+        var cell = document.createElement('td');
+        cell.textContent = String(value);
+        row.appendChild(cell);
+      });
+      if (sample.gap_before) {
+        row.title = '此前存在缺失或截断，不能与前一样本推断关联变化';
+      }
+      body.appendChild(row);
+    });
+    rows.slice(0, 256).forEach(function (event) {
+      var row = document.createElement('tr');
+      [eventPhaseText(event.phase), eventOffsetText(event.offset_ms),
+        '', eventWifiChangeText(event.kind), event.interface || '—', event.mac || '—',
+        typeof event.inactive_ms === 'number' ? String(event.inactive_ms) + ' ms' : '未知'
+      ].forEach(function (value) {
+        var cell = document.createElement('td');
+        cell.textContent = String(value);
+        row.appendChild(cell);
+      });
+      if (event.kind === 'changed' && event.previous_interface) {
+        row.title = '接口从 ' + event.previous_interface + ' 变为 ' +
+          (event.interface || '未知');
+      }
+      body.appendChild(row);
+    });
+    table.appendChild(body);
+    container.appendChild(table);
+  }
   function renderEventDetails(detail, container) {
     if (!container) { return; }
     container.textContent = '';
@@ -1743,6 +1826,7 @@
       return;
     }
     renderEventLeaseEvents(activity, container);
+    renderEventWifiEvents(activity, container);
     if (activity.state !== 'recorded') {
       status.textContent = activity.missing
         ? '设备活动记录不可用：事件期间未取得可读的设备样本。'

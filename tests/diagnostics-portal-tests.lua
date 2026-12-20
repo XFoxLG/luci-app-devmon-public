@@ -470,16 +470,93 @@ write("activity-leases.tsv",
     "lease\t1\t1125\t1700000031\tadd\t192.0.2.25\t02:11:22:33:44:60\tarriving-device\t-\t-\t01234567-89ab-cdef\t1\tduring\n" ..
     "lease\t1\t2250\t1700000032\told\t192.0.2.26\t02:11:22:33:44:60\tarriving-device\t192.0.2.25\t02:11:22:33:44:60\t01234567-89ab-cdef\t2\trecovering\n" ..
     "lease\t1\t3000\t1700000033\tadd\t192.0.2.256\t02:11:22:33:44:60\tinvalid-arrival\t-\t-\t01234567-89ab-cdef\t3\tduring\n")
+write("activity-wifi.tsv",
+    "sample\t1\t-5000\t1700000030\t1\t1\t0\n" ..
+    "station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t1125\t1700000031\tduring\t2\t0\n" ..
+    "station\t1\t1125\t1700000031\tduring\twlan0\t02:11:22:33:44:55\t35\n" ..
+    "station\t1\t1125\t1700000031\tduring\twlan0\t02:11:22:33:44:56\t5\n" ..
+    "sample\t1\t2000\t1700000032\tduring\t2\t0\n" ..
+    "station\t1\t2000\t1700000032\tduring\twlan1\t02:11:22:33:44:55\t40\n" ..
+    "station\t1\t2000\t1700000032\tduring\twlan0\t02:11:22:33:44:57\t5\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"offset_ms":1125', 1, true)
     and json:find('"source":"dhcp","action":"add","kind":"dhcp-add"', 1, true)
     and json:find('"kind":"lease-association"', 1, true)
     and json:find('"previous_ip":"192.0.2.25"', 1, true)
     and json:find('"lease_events_truncated":true', 1, true)
+    and json:find('"wifi_station_events_missing":false', 1, true)
+    and json:find('"wifi_station_events_truncated":true', 1, true)
+    and json:find('"wifi_station_events"', 1, true)
+    and json:find('"interface":"wlan0"', 1, true)
+    and json:find('"phase":"pre","interface":"wlan0"', 1, true)
+    and json:find('"phase":"during","interface":"wlan1"', 1, true)
+    and json:find('"kind":"observed"', 1, true)
+    and json:find('"kind":"join"', 1, true)
+    and json:find('"kind":"changed"', 1, true)
+    and json:find('"kind":"leave"', 1, true)
+    and json:find('"previous_interface":"wlan0"', 1, true)
     and not json:find("invalid%-arrival"), "DHCP timing, association or privacy validation was lost")
 local lease_export = json
 json = d.export_event(dir, 20000)
 assert(json == lease_export, "event-owned lease sidecar was consumed on re-export")
+write("activity-wifi.tsv",
+    "sample\t1\t-5000\t1700000030\tpre\t1\t0\n" ..
+    "station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t1125\t1700000031\tduring\t1\t0\n" ..
+    "station\t1\t1125\t1700000031\tduring\twlan0\tbad-mac\t25\n" ..
+    "sample\t1\t2000\t1700000032\tduring\t1\t0\n" ..
+    "station\t1\t2000\t1700000032\tduring\twlan0\t02:11:22:33:44:56\t5\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"wifi_station_events_truncated":true', 1, true)
+    and json:find('"wifi_station_events_missing":false', 1, true)
+    and json:find('"mac":"02:11:22:33:44:55"', 1, true)
+    and not json:find("bad%-mac")
+    and json:find('"kind":"observed"', 1, true)
+    and not json:find('"kind":"leave"', 1, true),
+    "valid Wi-Fi records were lost or malformed records were exported")
+local large_wifi = {}
+write("during.tsv", "")
+for sample_index = 1, 4 do
+    local offset = (sample_index - 2) * 2000
+    local epoch = 1700000030 + offset / 1000
+    local phase = offset < 0 and "pre" or "during"
+    large_wifi[#large_wifi + 1] = string.format(
+        "sample\t1\t%d\t%d\t%s\t32\t0\n", offset, epoch, phase)
+    for station_index = 1, 32 do
+        local suffix = (sample_index - 1) * 32 + station_index
+        large_wifi[#large_wifi + 1] = string.format(
+            "station\t1\t%d\t%d\t%s\twlan0\t02:11:22:33:44:%02x\t25\n",
+            offset, epoch, phase, suffix)
+    end
+end
+write("activity-wifi.tsv", table.concat(large_wifi))
+json = d.export_event(dir, 8192)
+assert(#json <= 8192
+    and json:find('"wifi_station_events_truncated":true', 1, true)
+    and json:find('"truncated":true', 1, true),
+    "Wi-Fi evidence exceeded the JSON byte budget or hid its truncation")
+write("activity-wifi.tsv",
+    "sample\t1\t-5000\t1700000030\tpre\t1\t0\n" ..
+    "station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t70000\t1700000105\tduring\t1\t0\n" ..
+    "station\t1\t70000\t1700000105\tduring\twlan0\t02:11:22:33:44:56\t5\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"kind":"observed"', 1, true)
+    and not json:find('"kind":"leave"', 1, true),
+    "an interval over 60 seconds inferred a station leave")
+write("activity-wifi.missing", "1\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"wifi_station_events_missing":true', 1, true)
+    and json:find('"wifi_station_events_truncated":true', 1, true),
+    "Wi-Fi missing evidence was not reported")
+write("activity-wifi.tsv", "sample\t1\t-5000\t1700000030\tpre\t0\t0\n")
+write("activity-wifi.missing", "")
+json = d.export_event(dir, 20000)
+assert(json:find('"wifi_station_events_available":true', 1, true)
+    and json:find('"wifi_station_events_missing":false', 1, true)
+    and json:find('"wifi_station_events_truncated":false', 1, true),
+    "successful empty Wi-Fi sample was treated as missing or truncated")
 write("activity-leases.missing", "1\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"lease_events_missing":true', 1, true), "DHCP capture loss was hidden")

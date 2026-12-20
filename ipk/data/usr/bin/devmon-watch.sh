@@ -43,6 +43,7 @@ ACTIVITY_SOURCE="${DEVMON_ACTIVITY_HISTORY_PATH:-/tmp/devmon/activity.tsv}"
 ACTIVITY_DEVICE_SOURCE="${DEVMON_ACTIVITY_DEVICE_HISTORY_PATH:-/tmp/devmon/activity-devices.tsv}"
 ACTIVITY_DEVICE_PREVIOUS="${DEVMON_ACTIVITY_DEVICE_PREVIOUS_PATH:-/tmp/devmon/activity-devices.previous.tsv}"
 ACTIVITY_LEASE_SOURCE="${DEVMON_ACTIVITY_LEASE_PATH:-/tmp/devmon/activity-leases.tsv}"
+ACTIVITY_WIFI_SOURCE="${DEVMON_ACTIVITY_WIFI_HISTORY_PATH:-/tmp/devmon/activity-wifi.tsv}"
 MARKS="$WDIR/marks"
 SPOOL="$WDIR/spool"
 OVERFLOW="$WDIR/overflow"
@@ -2537,6 +2538,7 @@ activity_snapshot_take() {
     activity_now=$(awk -v value="$activity_now_mono" 'BEGIN { printf "%.0f", value }')
     activity_device_snapshot_take "$activity_now_mono" "$activity_now"
     activity_lease_snapshot_take "$activity_now_mono"
+    activity_wifi_snapshot_take "$activity_now_mono"
     activity_source_available=1
     if [ ! -r "$ACTIVITY_SOURCE" ]; then
         : > "$SPOOL/activity.missing"
@@ -2763,6 +2765,310 @@ activity_lease_snapshot_take() {
     rm -f "$activity_lease_input"
 }
 
+activity_wifi_snapshot_take() {
+    activity_wifi_now="$1"
+    activity_wifi_file="$SPOOL/activity-wifi.tsv"
+    activity_wifi_cursor_file="$SPOOL/activity-wifi.cursor"
+    [ -d "$SPOOL" ] || return 0
+    [ -r "$ACTIVITY_WIFI_SOURCE" ] || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        return 0
+    }
+    activity_wifi_input="$activity_wifi_file.input"
+    activity_wifi_old="$activity_wifi_file.old"
+    head -n 1301 "$ACTIVITY_WIFI_SOURCE" > "$activity_wifi_input" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input"
+        return 0
+    }
+    if [ -e "$ACTIVITY_WIFI_SOURCE.missing" ] \
+        || [ -e "$ACTIVITY_WIFI_SOURCE.truncated" ]; then
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+    fi
+    if [ -f "$activity_wifi_file" ]; then
+        cp "$activity_wifi_file" "$activity_wifi_old" 2>/dev/null || {
+            : > "$SPOOL/activity-wifi.missing"
+            : > "$SPOOL/activity-wifi.gap"
+            rm -f "$activity_wifi_input" "$activity_wifi_old"
+            return 0
+        }
+    else
+        (umask 077; : > "$activity_wifi_old") || {
+            : > "$SPOOL/activity-wifi.missing"
+            : > "$SPOOL/activity-wifi.gap"
+            rm -f "$activity_wifi_input" "$activity_wifi_old"
+            return 0
+        }
+    fi
+    activity_wifi_cursor=$(cat "$activity_wifi_cursor_file" 2>/dev/null || :)
+    if [ -n "$activity_wifi_cursor" ]; then
+        case "$activity_wifi_cursor" in
+            *[!0-9.]*|*.*.*|.)
+                : > "$SPOOL/activity-wifi.missing"
+                : > "$SPOOL/activity-wifi.gap"
+                rm -f "$activity_wifi_input" "$activity_wifi_old"
+                return 0
+                ;;
+        esac
+    else
+        activity_wifi_cursor=0
+    fi
+    activity_wifi_gap=0
+    [ -e "$SPOOL/activity-wifi.gap" ] && activity_wifi_gap=1
+    activity_wifi_gap_tmp="$activity_wifi_file.gap.$$"
+    activity_wifi_cursor_tmp="$activity_wifi_cursor_file.tmp.$$"
+    (umask 077; : > "$activity_wifi_cursor_tmp") || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp"
+        return 0
+    }
+    awk -F '\t' -v now="$activity_wifi_now" -v started="$event_started_mono" \
+        -v cursor="$activity_wifi_cursor" \
+        -v recovery="${state_since_mono:-0}" -v state="$state" \
+        -v gap="$activity_wifi_gap" \
+        -v gap_out="$activity_wifi_gap_tmp" \
+        -v marker="$SPOOL/activity-wifi.truncated" \
+        -v cursor_out="$activity_wifi_cursor_tmp" '
+        function valid_mac(value, parts, i) {
+            if (length(value) != 17 || split(value, parts, ":") != 6) return 0
+            for (i=1; i<=6; i++)
+                if (parts[i] !~ /^[[:xdigit:]][[:xdigit:]]$/) return 0
+            return 1
+        }
+        function mark_truncated() {
+            print "1" > marker
+        }
+        function finish_sample(    i, phase) {
+            if (!have_sample) return
+            if (!sample_valid || station_count != expected_stations ||
+                source_dropped != 0) {
+                mark_truncated()
+                if (sample_mono > cursor) gap=1
+                have_sample=0
+                return
+            }
+            if (sample_mono <= now && sample_mono > newest)
+                newest=sample_mono
+            if (sample_mono > cursor && sample_mono >= started-600 &&
+                sample_mono <= now) {
+                phase=sample_mono < started ? "pre" : "during"
+                if (state == "recovering" && recovery > 0 &&
+                    sample_mono >= started && sample_mono >= recovery)
+                    phase="recovering"
+                printf "sample\t1\t%.0f\t%s\t%s\t%d\t%d\n",
+                    (sample_mono-started)*1000, sample_epoch, phase,
+                    station_count, gap
+                for (i=1; i<=station_count; i++)
+                    printf "station\t1\t%.0f\t%s\t%s\t%s\t%s\t%s\n",
+                        (sample_mono-started)*1000, sample_epoch, phase,
+                        station_if[i], station_mac[i], station_inactive[i]
+                gap=0
+            }
+            have_sample=0
+        }
+        FILENAME == ARGV[1] {
+            if ($1 == "sample") {
+                finish_sample()
+                if (NF != 7 || $2 != "1" ||
+                    $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
+                    $5 != "1" || $6 !~ /^[0-9]+$/ || $6+0 > 64 ||
+                    ($7 != "0" && $7 != "1")) {
+                    mark_truncated()
+                    gap=1
+                    next
+                }
+                sample_mono=$3+0
+                sample_epoch=$4
+                expected_stations=$6+0
+                source_dropped=$7+0
+                station_count=0
+                sample_valid=1
+                delete station_seen
+                if (previous_sample_mono != "" &&
+                    sample_mono < previous_sample_mono) {
+                    sample_valid=0
+                    mark_truncated()
+                    gap=1
+                }
+                previous_sample_mono=sample_mono
+                have_sample=1
+                next
+            }
+            if (!have_sample || $1 != "station" || NF != 7 ||
+                $2 != "1" ||
+                $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
+                ($3+0) != sample_mono || $4 != sample_epoch ||
+                length($5) > 32 || $5 !~ /^[a-zA-Z0-9.@_-]+$/ ||
+                !valid_mac(tolower($6)) || $7 !~ /^[0-9]+$/ ||
+                $7+0 > 86400000 || station_count >= 64 ||
+                station_seen[$5 SUBSEP tolower($6)]++) {
+                mark_truncated()
+                sample_valid=0
+                gap=1
+                next
+            }
+            station_count++
+            station_if[station_count]=$5
+            station_mac[station_count]=tolower($6)
+            station_inactive[station_count]=$7
+            next
+        }
+        END {
+            finish_sample()
+            if (newest > cursor) printf "%.3f\n", newest > cursor_out
+            print gap > gap_out
+        }
+    ' "$activity_wifi_input" > "$activity_wifi_file.tmp.new" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_file.tmp.append" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    activity_wifi_rows="$activity_wifi_file.tmp.append"
+    cat "$activity_wifi_old" "$activity_wifi_file.tmp.new" > "$activity_wifi_rows" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_rows" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    awk -F '\t' -v marker="$SPOOL/activity-wifi.truncated" '
+        function valid_mac(value, parts, i) {
+            if (length(value) != 17 || split(value, parts, ":") != 6) return 0
+            for (i=1; i<=6; i++)
+                if (parts[i] !~ /^[[:xdigit:]][[:xdigit:]]$/) return 0
+            return 1
+        }
+        function mark_truncated() { print "1" > marker }
+        function finish_group(    i, key) {
+            if (!have_group) return
+            if (group_valid && station_count == expected_count &&
+                station_count <= 64) {
+                group_count++
+                headers[group_count]=group_header
+                counts[group_count]=station_count
+                for (i=1; i<=station_count; i++) {
+                    key=group_count SUBSEP i
+                    stations[key]=group_station[i]
+                }
+            } else {
+                mark_truncated()
+            }
+            have_group=0
+        }
+        $1 == "sample" {
+            finish_group()
+            if (NF != 7 || $2 != "1" || $3 !~ /^-?[0-9]+$/ ||
+                $4 !~ /^[0-9]+$/ ||
+                length($5) > 10 ||
+                ($5 != "pre" && $5 != "during" && $5 != "recovering") ||
+                $6 !~ /^[0-9]+$/ || $6+0 > 64 ||
+                ($7 != "0" && $7 != "1")) {
+                mark_truncated()
+                next
+            }
+            group_header=$0
+            group_offset=$3
+            group_epoch=$4
+            group_phase=$5
+            expected_count=$6+0
+            group_valid=1
+            station_count=0
+            have_group=1
+            next
+        }
+        {
+            if (!have_group || $1 != "station" || NF != 8 ||
+                $2 != "1" || $3 != group_offset || $4 != group_epoch ||
+                $5 != group_phase || $6 !~ /^[a-zA-Z0-9.@_-]+$/ ||
+                length($6) > 32 || !valid_mac(tolower($7)) || $7 == "-" ||
+                $8 !~ /^[0-9]+$/ || $8+0 > 86400000 ||
+                station_count >= 64) {
+                mark_truncated()
+                group_valid=0
+                next
+            }
+            station_count++
+            group_station[station_count]=$0
+            next
+        }
+        END {
+            finish_group()
+            selected_groups=0
+            selected_stations=0
+            stopped=0
+            for (group=group_count; group>=1; group--) {
+                if (stopped) continue
+                if (selected_groups >= 256 ||
+                    selected_stations + counts[group] > 256) {
+                    mark_truncated()
+                    stopped=1
+                    continue
+                }
+                keep[group]=1
+                selected_groups++
+                selected_stations+=counts[group]
+            }
+            for (group=1; group<=group_count; group++) {
+                if (!keep[group]) continue
+                print headers[group]
+                for (i=1; i<=counts[group]; i++)
+                    print stations[group SUBSEP i]
+            }
+        }
+    ' "$activity_wifi_rows" > "$activity_wifi_file.tmp" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_rows" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    chmod 600 "$activity_wifi_file.tmp" \
+        && mv "$activity_wifi_file.tmp" "$activity_wifi_file" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_file.tmp.append" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    if [ -s "$activity_wifi_cursor_tmp" ]; then
+        chmod 600 "$activity_wifi_cursor_tmp" \
+            && mv "$activity_wifi_cursor_tmp" "$activity_wifi_cursor_file" || {
+            : > "$SPOOL/activity-wifi.missing"
+            : > "$SPOOL/activity-wifi.gap"
+            activity_wifi_rollback="$activity_wifi_file.rollback.$$"
+            if cp "$activity_wifi_old" "$activity_wifi_rollback" 2>/dev/null \
+                && mv "$activity_wifi_rollback" "$activity_wifi_file" 2>/dev/null; then
+                :
+            else
+                rm -f "$activity_wifi_rollback"
+            fi
+            rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+                "$activity_wifi_file.tmp.new" "$activity_wifi_rows" \
+                "$activity_wifi_file.tmp"
+            return 0
+        }
+    else
+        rm -f "$activity_wifi_cursor_tmp"
+    fi
+    if [ "$(cat "$activity_wifi_gap_tmp" 2>/dev/null)" = "1" ]; then
+        : > "$SPOOL/activity-wifi.gap"
+    else
+        rm -f "$SPOOL/activity-wifi.gap"
+    fi
+    rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_file.tmp.new" \
+        "$activity_wifi_rows" "$activity_wifi_file.tmp" "$activity_wifi_gap_tmp"
+}
+
 activity_device_snapshot_take() {
     activity_device_file="$SPOOL/activity-devices.tsv"
     [ -d "$SPOOL" ] || return 0
@@ -2955,6 +3261,9 @@ event_start() {
     : > "$SPOOL/activity-devices.tsv"
     rm -f "$SPOOL/activity-leases.tsv" "$SPOOL/activity-leases.missing" \
         "$SPOOL/activity-leases.truncated"
+    rm -f "$SPOOL/activity-wifi.tsv" "$SPOOL/activity-wifi.missing" \
+        "$SPOOL/activity-wifi.truncated" "$SPOOL/activity-wifi.cursor" \
+        "$SPOOL/activity-wifi.cursor.tmp" "$SPOOL/activity-wifi.gap"
     rm -f "$SPOOL/probes.truncated" "$SPOOL/probes.closed" \
         "$SPOOL/activity.missing" "$SPOOL/activity.stale" "$SPOOL/activity.truncated" \
         "$SPOOL/activity-devices.missing" "$SPOOL/activity-devices.stale" \
@@ -3040,6 +3349,10 @@ event_final_bytes() {
     [ -f "$SPOOL/activity-leases.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.tsv")))
     [ -f "$SPOOL/activity-leases.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.missing")))
     [ -f "$SPOOL/activity-leases.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.truncated")))
+    [ -f "$SPOOL/activity-wifi.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.tsv")))
+    [ -f "$SPOOL/activity-wifi.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.missing")))
+    [ -f "$SPOOL/activity-wifi.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.truncated")))
+    [ -f "$SPOOL/activity-wifi.gap" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.gap")))
     [ -f "$SPOOL/probes.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/probes.truncated")))
     [ -f "$SPOOL/activity.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.tsv")))
     [ -f "$SPOOL/activity.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.missing")))

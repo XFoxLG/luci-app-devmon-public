@@ -205,6 +205,17 @@ function eventActivityDetails() {
       { phase: 'recovering', offset_ms: 2250, action: 'old', kind: 'lease-association',
         ip: '192.0.2.26', mac: '02:00:00:00:00:25', hostname: 'new-client',
         previous_ip: '192.0.2.25', previous_mac: '02:00:00:00:00:25' }
+    ],
+    wifi_station_events: [
+      { phase: 'pre', offset_ms: -5000, interface: 'wlan0',
+        mac: '02:00:00:00:00:42', inactive_ms: 25, kind: 'observed' },
+      { phase: 'during', offset_ms: 1000, interface: 'wlan0',
+        mac: '02:00:00:00:00:43', inactive_ms: 5, kind: 'join' },
+      { phase: 'recovering', offset_ms: 2000, interface: 'wlan1',
+        mac: '02:00:00:00:00:42', inactive_ms: 30, kind: 'changed',
+        previous_interface: 'wlan0' },
+      { phase: 'recovering', offset_ms: 2000, interface: 'wlan0',
+        mac: '02:00:00:00:00:44', inactive_ms: 10, kind: 'leave' }
     ]
   } });
   const text = content(1).textContent;
@@ -212,7 +223,10 @@ function eventActivityDetails() {
     '02:00:00:00:00:42', 'DHCP 租约', '可达', '有 · 7', '新观察到', '状态变化',
     '未观察到', '只表示该设备未出现在某次采集样本中', '不能证明设备物理断开',
     'DHCP 租约变化', '租约新增', '关联变化', '事件后 2 秒',
-    '此前关联', 'IP 192.0.2.25', 'MAC 02:00:00:00:00:25']) {
+    '此前关联', 'IP 192.0.2.25', 'MAC 02:00:00:00:00:25',
+    'Wi‑Fi 关联记录', 'wlan0', '不活跃时间', '采样时已关联',
+    '新关联', '接口变化', '后续样本未观察到', '接口从 wlan0 变为 wlan1',
+    '无法据此确认物理离开']) {
     assert.ok(text.includes(expected), 'event activity omitted ' + expected);
   }
   const leaseTable = content(1).children.find(node =>
@@ -223,6 +237,10 @@ function eventActivityDetails() {
     'new DHCP lease was not highlighted');
   assert.equal(leaseRows[1].children[2].className, 'devmon-state-ok',
     'lease association change was not highlighted');
+  const wifiTable = content(1).children.find(node =>
+    node.tag === 'table' && node.children[0].textContent === '事件前后 Wi‑Fi 关联记录');
+  assert.ok(wifiTable, 'Wi-Fi association table missing');
+  assert.equal(wifiTable.children.find(node => node.tag === 'tbody').children.length, 4);
   function descendants(node) {
     return [node, ...node.children.flatMap(descendants)];
   }
@@ -232,10 +250,13 @@ function eventActivityDetails() {
   click(2);
   respond(eventRequests().at(-1), { meta: { truncated: true }, activity_devices: {
     state: 'unavailable', missing: true, stale: true, samples: [],
-    lease_events: [], lease_events_missing: true, lease_events_truncated: true
+    lease_events: [], lease_events_missing: true, lease_events_truncated: true,
+    wifi_station_events: [], wifi_station_events_missing: true,
+    wifi_station_events_truncated: false
   } });
   for (const expected of ['记录不可用', '未取得可读', '过期', '截断',
-    'DHCP 租约事件未能采集', '租约事件列表已截断']) {
+    'DHCP 租约事件未能采集', 'DHCP 租约事件列表已截断',
+    'Wi‑Fi 关联记录', 'Wi‑Fi 关联数据未能完整采集']) {
     assert.ok(content(2).textContent.includes(expected), 'loss state omitted ' + expected);
   }
   click(3);

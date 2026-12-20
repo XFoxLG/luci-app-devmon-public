@@ -7,7 +7,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
 sed -n \
-    '/^activity_snapshot_take()/,/^}/p; /^activity_device_snapshot_take()/,/^}/p; /^activity_lease_snapshot_take()/,/^}/p' \
+    '/^activity_snapshot_take()/,/^}/p; /^activity_device_snapshot_take()/,/^}/p; /^activity_lease_snapshot_take()/,/^}/p; /^activity_wifi_snapshot_take()/,/^}/p; /^event_start()/,/^}/p; /^event_close()/,/^}/p' \
     "$WATCH" > "$WORK/activity-functions.sh"
 [ -s "$WORK/activity-functions.sh" ] || {
     echo "FAIL: could not extract watcher activity snapshot functions" >&2
@@ -20,12 +20,14 @@ ACTIVITY_SOURCE="$WORK/activity.tsv"
 ACTIVITY_DEVICE_SOURCE="$WORK/activity-devices.tsv"
 ACTIVITY_DEVICE_PREVIOUS="$WORK/activity-devices.previous.tsv"
 ACTIVITY_LEASE_SOURCE="$WORK/activity-leases.tsv"
+ACTIVITY_WIFI_SOURCE="$WORK/activity-wifi.tsv"
 ACTIVITY_TEST_BOOT=01234567-89ab-cdef
 ACTIVITY_TEST_NOW=1040
 event_started_mono=1015
 state_since_mono=0
 state=outage
 now_mono() { printf '%s' "$ACTIVITY_TEST_NOW"; }
+now_mono_int() { awk -v mono="$ACTIVITY_TEST_NOW" 'BEGIN { printf "%d", mono }'; }
 mkdir -p "$SPOOL"
 
 write_device_sample() {
@@ -239,6 +241,173 @@ reset_spool
 activity_snapshot_take
 [ ! -f "$SPOOL/activity-leases.missing" ] || {
     echo "FAIL: old events without a DHCP queue were marked missing" >&2; exit 1
+}
+
+reset_spool
+cat > "$ACTIVITY_WIFI_SOURCE" <<'EOF'
+sample	1	1010.000	1700000030	1	2	0
+station	1	1010.000	1700000030	wlan0	02:11:22:33:44:55	25
+station	1	1010.000	1700000030	wlan0	02:11:22:33:44:56	80
+EOF
+activity_snapshot_take
+activity_snapshot_take
+wifi_rows=$(grep -c '^station' "$SPOOL/activity-wifi.tsv")
+[ "$wifi_rows" -eq 2 ] || {
+    echo "FAIL: Wi-Fi station rows were duplicated or omitted" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+wifi_samples=$(grep -c '^sample' "$SPOOL/activity-wifi.tsv")
+[ "$wifi_samples" -eq 1 ] || {
+    echo "FAIL: Wi-Fi source sample marker was omitted or duplicated" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+grep -qF "$(printf 'sample\t1\t-5000\t1700000030\tpre\t2\t0')" \
+    "$SPOOL/activity-wifi.tsv" || {
+    echo "FAIL: Wi-Fi sample marker lost count, phase, timing or gap state" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+grep -qF "$(printf 'station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25')" \
+    "$SPOOL/activity-wifi.tsv" || {
+    echo "FAIL: Wi-Fi station phase or timing was lost" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+[ "$(cat "$SPOOL/activity-wifi.cursor")" = "1010.000" ] || {
+    echo "FAIL: Wi-Fi cursor did not advance atomically to the newest sample" >&2
+    cat "$SPOOL/activity-wifi.cursor" >&2
+    exit 1
+}
+
+reset_spool
+printf 'sample\t1\t1010.000\t1700000030\t1\t0\t0\n' > "$ACTIVITY_WIFI_SOURCE"
+activity_snapshot_take
+grep -qF "$(printf 'sample\t1\t-5000\t1700000030\tpre\t0\t0')" \
+    "$SPOOL/activity-wifi.tsv" || {
+    echo "FAIL: successful empty Wi-Fi source sample was not preserved" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+[ "$(wc -l < "$SPOOL/activity-wifi.tsv")" -eq 1 ] || {
+    echo "FAIL: successful empty Wi-Fi sample gained station rows" >&2
+    exit 1
+}
+
+reset_spool
+ACTIVITY_TEST_NOW=1400
+awk 'BEGIN {
+    for (i = 1000; i < 1258; i++) {
+        printf "sample\t1\t%d.000\t%d\t1\t1\t0\n", i, 1700000000+i
+        printf "station\t1\t%d.000\t%d\twlan0\t02:11:22:33:44:55\t%d\n",
+            i, 1700000000+i, i % 100
+    }
+}' > "$ACTIVITY_WIFI_SOURCE"
+activity_snapshot_take
+wifi_lines=$(wc -l < "$SPOOL/activity-wifi.tsv")
+wifi_first=$(awk -F '\t' '$1=="sample" { print $3; exit }' "$SPOOL/activity-wifi.tsv")
+wifi_last=$(awk -F '\t' 'END { print $3 }' "$SPOOL/activity-wifi.tsv")
+[ "$wifi_lines:$wifi_first:$wifi_last" = "512:-13000:242000" ] || {
+    echo "FAIL: Wi-Fi trim did not retain complete newest sample groups" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+activity_snapshot_take
+[ "$(wc -l < "$SPOOL/activity-wifi.tsv")" -eq 512 ] || {
+    echo "FAIL: repeated Wi-Fi snapshots reimported trimmed samples" >&2
+    exit 1
+}
+[ "$(cat "$SPOOL/activity-wifi.cursor")" = "1257.000" ] || {
+    echo "FAIL: Wi-Fi cursor did not retain the newest source sample" >&2
+    exit 1
+}
+wifi_export_before=$(cat "$SPOOL/activity-wifi.tsv")
+activity_snapshot_take
+[ "$(cat "$SPOOL/activity-wifi.tsv")" = "$wifi_export_before" ] || {
+    echo "FAIL: Wi-Fi export changed when source samples were re-read" >&2
+    exit 1
+}
+
+reset_spool
+state=recovering
+state_since_mono=1010.500
+ACTIVITY_TEST_NOW=1040
+cat > "$ACTIVITY_WIFI_SOURCE" <<'EOF'
+sample	1	1010.000	1700000030	1	1	0
+station	1	1010.000	1700000030	wlan0	02:11:22:33:44:55	25
+EOF
+activity_snapshot_take
+grep -qF "$(printf 'station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25')" \
+    "$SPOOL/activity-wifi.tsv" || {
+    echo "FAIL: sample before fractional recovery time was mislabeled recovering" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+
+reset_spool
+cat > "$ACTIVITY_WIFI_SOURCE" <<'EOF'
+sample	1	1010.000	1700000030	1	1	0
+station	1	1011.000	1700000030	wlan0	02:11:22:33:44:55	25
+EOF
+activity_snapshot_take
+[ ! -s "$SPOOL/activity-wifi.tsv" ] && [ -f "$SPOOL/activity-wifi.truncated" ] || {
+    echo "FAIL: station row unrelated to its sample was imported" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+[ -f "$SPOOL/activity-wifi.gap" ] || {
+    echo "FAIL: invalid Wi-Fi source group did not block later change inference" >&2
+    exit 1
+}
+
+reset_spool
+rm -f "$ACTIVITY_WIFI_SOURCE"
+activity_wifi_snapshot_take "$ACTIVITY_TEST_NOW"
+[ -f "$SPOOL/activity-wifi.missing" ] || {
+    echo "FAIL: unavailable Wi-Fi source history was not marked missing" >&2
+    exit 1
+}
+
+reset_spool
+cat > "$ACTIVITY_WIFI_SOURCE" <<'EOF'
+sample	1	1010.000	1700000030	1	1	0
+station	1	1010.000	1700000030	wlan0	02:11:22:33:44:55	25
+EOF
+ACTIVITY_WIFI_TEST_REAL_MV=$(command -v mv)
+ACTIVITY_WIFI_TEST_FAIL_DEST="$SPOOL/activity-wifi.cursor"
+export ACTIVITY_WIFI_TEST_REAL_MV ACTIVITY_WIFI_TEST_FAIL_DEST
+mkdir "$WORK/fail-mv"
+cat > "$WORK/fail-mv/mv" <<'EOF'
+#!/bin/sh
+if [ "${2:-}" = "$ACTIVITY_WIFI_TEST_FAIL_DEST" ]; then
+    exit 1
+fi
+exec "$ACTIVITY_WIFI_TEST_REAL_MV" "$@"
+EOF
+chmod +x "$WORK/fail-mv/mv"
+PATH="$WORK/fail-mv:$PATH"
+export PATH
+activity_wifi_snapshot_take "$ACTIVITY_TEST_NOW"
+PATH=${PATH#"$WORK/fail-mv:"}
+export PATH
+[ -f "$SPOOL/activity-wifi.missing" ] \
+    && [ ! -s "$SPOOL/activity-wifi.tsv" ] \
+    && [ ! -e "$SPOOL/activity-wifi.cursor" ] || {
+    echo "FAIL: cursor commit failure left partial Wi-Fi evidence or no missing marker" >&2
+    cat "$SPOOL/activity-wifi.tsv" "$SPOOL/activity-wifi.cursor" 2>/dev/null >&2 || :
+    exit 1
+}
+
+sed -n '/^event_start()/,/^}/p' "$WATCH" > "$WORK/event-start.sh"
+grep -q 'activity-wifi.cursor' "$WORK/event-start.sh" || {
+    echo "FAIL: new event did not clear its Wi-Fi cursor" >&2
+    exit 1
+}
+sed -n '/^event_close()/,/^}/p' "$WATCH" > "$WORK/event-close.sh"
+[ "$(grep -c 'activity_snapshot_take' "$WORK/event-close.sh")" -eq 1 ] || {
+    echo "FAIL: close-time Wi-Fi import snapshot is missing or duplicated" >&2
+    exit 1
 }
 
 echo "activity snapshot tests PASSED"
