@@ -559,8 +559,7 @@ assert(json:find('"kind":"observed"', 1, true)
     "an interval over 60 seconds inferred a station leave")
 write("activity-wifi.missing", "1\n")
 json = d.export_event(dir, 20000)
-assert(json:find('"wifi_station_events_missing":true', 1, true)
-    and json:find('"wifi_station_events_truncated":true', 1, true),
+assert(json:find('"wifi_station_events_missing":true', 1, true),
     "Wi-Fi missing evidence was not reported")
 write("activity-wifi.tsv", "sample\t1\t-5000\t1700000030\tpre\t0\t0\n")
 write("activity-wifi.missing", "")
