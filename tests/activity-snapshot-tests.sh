@@ -376,11 +376,14 @@ station	1	1010.000	1700000030	wlan0	02:11:22:33:44:55	25
 EOF
 ACTIVITY_WIFI_TEST_REAL_MV=$(command -v mv)
 ACTIVITY_WIFI_TEST_FAIL_DEST="$SPOOL/activity-wifi.cursor"
+ACTIVITY_WIFI_TEST_FAIL_SOURCE="$SPOOL/activity-wifi.cursor.tmp.$$"
 export ACTIVITY_WIFI_TEST_REAL_MV ACTIVITY_WIFI_TEST_FAIL_DEST
+export ACTIVITY_WIFI_TEST_FAIL_SOURCE
 mkdir "$WORK/fail-mv"
 cat > "$WORK/fail-mv/mv" <<'EOF'
 #!/bin/sh
-if [ "${2:-}" = "$ACTIVITY_WIFI_TEST_FAIL_DEST" ]; then
+if [ "${1:-}" = "$ACTIVITY_WIFI_TEST_FAIL_SOURCE" ] \
+    && [ "${2:-}" = "$ACTIVITY_WIFI_TEST_FAIL_DEST" ]; then
     exit 1
 fi
 exec "$ACTIVITY_WIFI_TEST_REAL_MV" "$@"
