@@ -473,8 +473,8 @@ write("activity-leases.tsv",
     "lease\t1\t2250\t1700000032\told\t192.0.2.26\t02:11:22:33:44:60\tarriving-device\t192.0.2.25\t02:11:22:33:44:60\t01234567-89ab-cdef\t2\trecovering\n" ..
     "lease\t1\t3000\t1700000033\tadd\t192.0.2.256\t02:11:22:33:44:60\tinvalid-arrival\t-\t-\t01234567-89ab-cdef\t3\tduring\n")
 write("activity-wifi.tsv",
-    "sample\t1\t-5000\t1700000030\tpre\t1\t0\n" ..
-    "station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t-5000\t1700000025\tpre\t1\t0\n" ..
+    "station\t1\t-5000\t1700000025\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
     "sample\t1\t1125\t1700000031\tduring\t2\t0\n" ..
     "station\t1\t1125\t1700000031\tduring\twlan0\t02:11:22:33:44:55\t35\n" ..
     "station\t1\t1125\t1700000031\tduring\twlan0\t02:11:22:33:44:56\t5\n" ..
