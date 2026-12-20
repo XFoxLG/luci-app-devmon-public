@@ -481,27 +481,37 @@ write("activity-wifi.tsv",
     "sample\t1\t2000\t1700000032\tduring\t2\t0\n" ..
     "station\t1\t2000\t1700000032\tduring\twlan1\t02:11:22:33:44:55\t40\n" ..
     "station\t1\t2000\t1700000032\tduring\twlan0\t02:11:22:33:44:57\t5\n")
+write("activity-wifi.truncated", "1\n")
 json = d.export_event(dir, 20000)
-assert(json:find('"offset_ms":1125', 1, true)
-    and json:find('"source":"dhcp","action":"add","kind":"dhcp-add"', 1, true)
-    and json:find('"kind":"lease-association"', 1, true)
-    and json:find('"previous_ip":"192.0.2.25"', 1, true)
-    and json:find('"lease_events_truncated":true', 1, true)
-    and json:find('"wifi_station_events_missing":false', 1, true)
-    and json:find('"wifi_station_events_truncated":true', 1, true)
-    and json:find('"wifi_station_events"', 1, true)
-    and json:find('"interface":"wlan0"', 1, true)
-    and json:find('"phase":"pre","interface":"wlan0"', 1, true)
-    and json:find('"phase":"during","interface":"wlan1"', 1, true)
-    and json:find('"kind":"observed"', 1, true)
-    and json:find('"kind":"join"', 1, true)
-    and json:find('"kind":"changed"', 1, true)
-    and json:find('"kind":"leave"', 1, true)
-    and json:find('"previous_interface":"wlan0"', 1, true)
-    and not json:find("invalid%-arrival"), "DHCP timing, association or privacy validation was lost")
+local missing_evidence = {}
+local function require_evidence(condition, label)
+    if not condition then missing_evidence[#missing_evidence + 1] = label end
+end
+require_evidence(json:find('"offset_ms":1125', 1, true), "DHCP event timing")
+require_evidence(json:find('"source":"dhcp","action":"add","kind":"dhcp-add"', 1, true),
+    "DHCP arrival")
+require_evidence(json:find('"kind":"lease-association"', 1, true), "lease reassociation")
+require_evidence(json:find('"previous_ip":"192.0.2.25"', 1, true), "previous lease address")
+require_evidence(json:find('"lease_events_truncated":true', 1, true), "lease truncation")
+require_evidence(json:find('"wifi_station_events_missing":false', 1, true), "Wi-Fi availability")
+require_evidence(json:find('"wifi_station_events_truncated":true', 1, true), "Wi-Fi truncation")
+require_evidence(json:find('"wifi_station_events"', 1, true), "Wi-Fi events field")
+require_evidence(json:find('"interface":"wlan0"', 1, true), "Wi-Fi station interface")
+require_evidence(json:find('"phase":"pre","interface":"wlan0"', 1, true), "pre-event Wi-Fi sample")
+require_evidence(json:find('"phase":"during","interface":"wlan1"', 1, true),
+    "during-event Wi-Fi interface")
+require_evidence(json:find('"kind":"observed"', 1, true), "initial Wi-Fi observation")
+require_evidence(json:find('"kind":"join"', 1, true), "Wi-Fi join")
+require_evidence(json:find('"kind":"changed"', 1, true), "Wi-Fi interface change")
+require_evidence(json:find('"kind":"leave"', 1, true), "Wi-Fi unobserved station")
+require_evidence(json:find('"previous_interface":"wlan0"', 1, true), "previous Wi-Fi interface")
+require_evidence(not json:find("invalid%-arrival"), "invalid DHCP identity leaked")
+assert(#missing_evidence == 0,
+    "DHCP/Wi-Fi evidence missing: " .. table.concat(missing_evidence, ", "))
 local lease_export = json
 json = d.export_event(dir, 20000)
 assert(json == lease_export, "event-owned lease sidecar was consumed on re-export")
+write("activity-wifi.truncated", "")
 write("activity-wifi.tsv",
     "sample\t1\t-5000\t1700000030\tpre\t1\t0\n" ..
     "station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
@@ -554,6 +564,7 @@ assert(json:find('"wifi_station_events_missing":true', 1, true)
     "Wi-Fi missing evidence was not reported")
 write("activity-wifi.tsv", "sample\t1\t-5000\t1700000030\tpre\t0\t0\n")
 write("activity-wifi.missing", "")
+write("activity-wifi.truncated", "")
 json = d.export_event(dir, 20000)
 assert(json:find('"wifi_station_events_available":true', 1, true)
     and json:find('"wifi_station_events_missing":false', 1, true)
