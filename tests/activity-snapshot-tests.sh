@@ -214,9 +214,9 @@ ACTIVITY_LEASE_SOURCE="$WORK/late-activity-leases.tsv"
         "$ACTIVITY_TEST_BOOT"
 } > "$ACTIVITY_LEASE_SOURCE"
 activity_snapshot_take
-awk -F '\t' 'NR==2 { first=$12; cursor_boot=$11 }
-    NR==3 { second=$12 }
-    END { exit !(NR==3 && first==1 && second==2 && cursor_boot=="01234567-89ab-cdef") }' \
+awk -F '\t' 'NR==1 { first=$12; cursor_boot=$11 }
+    NR==2 { second=$12 }
+    END { exit !(NR==2 && first==1 && second==2 && cursor_boot=="01234567-89ab-cdef") }' \
     "$SPOOL/activity-leases.tsv" || {
     echo "FAIL: final DHCP notifications were omitted from the close-time snapshot" >&2
     exit 1
