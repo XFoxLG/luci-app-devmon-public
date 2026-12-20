@@ -469,22 +469,32 @@ parse_counters() {
 }
 
 build_devices() {
-    awk '{
+    activity_sources_valid=1
+    if ! checked_call "leases-read-failed" awk '{
         mac=$2; ip=$3; host=$4;
         for (i=5; i<NF; i++) host=host"_"$i;
         gsub(/"/, "", host); gsub(/\\/, "", host); gsub(/ /, "_", host);
         if (host == "" || host == "*") host = "(unnamed)";
         print mac"\t"ip"\t"host;
-    }' "$LEASES_FILE" 2>/dev/null > "$LEASES_TSV"
+    }' "$LEASES_FILE" > "$LEASES_TSV"; then
+        activity_sources_valid=0
+        : > "$LEASES_TSV"
+    fi
 
     # Preserve neighbor state so event evidence can distinguish a stale cache
     # entry from a recently reachable address.
-    "$IP_CMD" -4 neigh show 2>/dev/null | awk '{
+    if checked_call "neighbors-read-failed" "$IP_CMD" -4 neigh show > "$STATUS_DIR/neigh.raw" \
+        && checked_call "neighbors-read-failed" awk '{
         ip=$1; st=$NF; mac="";
         if ($(NF-1) ~ /^[0-9a-fA-F][0-9a-fA-F:]*$/) mac=$(NF-1);
         if (st=="REACHABLE" || st=="STALE" || st=="DELAY" || st=="PROBE" || st=="PERMANENT")
             print ip"\t"mac"\t"tolower(st);
-    }' > "$NEIGH_ONLINE"
+    }' "$STATUS_DIR/neigh.raw" > "$NEIGH_ONLINE"; then
+        :
+    else
+        activity_sources_valid=0
+        : > "$NEIGH_ONLINE"
+    fi
 
     # One address dump serves both purposes. The old path invoked `ip addr`
     # once for every LAN member plus a separate all-interface call, every round.
@@ -1294,7 +1304,9 @@ publish_activity_device_sample() {
 
     activity_tmp="$ACTIVITY_DEVICE_SOURCE.tmp.$$"
     activity_previous_tmp="$ACTIVITY_DEVICE_PREVIOUS.tmp.$$"
-    awk -F '\t' -v mono="$activity_mono" -v ts="$activity_epoch" -v seq="$activity_seq" '
+    awk -F '\t' -v mono="$activity_mono" -v ts="$activity_epoch" -v seq="$activity_seq" \
+        -v sources_valid="${activity_sources_valid:-0}" '
+        BEGIN { if (sources_valid != "1") dropped=1 }
         function valid_ipv4(value, parts, count, i) {
             count = split(value, parts, ".")
             if (count != 4) return 0

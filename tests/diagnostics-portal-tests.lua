@@ -465,6 +465,31 @@ assert(json:find('"seq":206', 1, true) and json:find('"seq":500', 1, true),
 assert(json:find("station%-join\\trai0\\t02:11:22:33:44:55"),
     "Wi-Fi station MAC or access change was not retained")
 
+write("activity-leases.tsv",
+    "queue\t1\t01234567-89ab-cdef\t3\n" ..
+    "lease\t1\t1125\t1700000031\tadd\t192.0.2.25\t02:11:22:33:44:60\tarriving-device\t-\t-\t01234567-89ab-cdef\t1\tduring\n" ..
+    "lease\t1\t2250\t1700000032\told\t192.0.2.26\t02:11:22:33:44:60\tarriving-device\t192.0.2.25\t02:11:22:33:44:60\t01234567-89ab-cdef\t2\trecovering\n" ..
+    "lease\t1\t3000\t1700000033\tadd\t192.0.2.256\t02:11:22:33:44:60\tinvalid-arrival\t-\t-\t01234567-89ab-cdef\t3\tduring\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"offset_ms":1125', 1, true)
+    and json:find('"source":"dhcp","action":"add","kind":"dhcp-add"', 1, true)
+    and json:find('"kind":"lease-association"', 1, true)
+    and json:find('"previous_ip":"192.0.2.25"', 1, true)
+    and json:find('"lease_events_truncated":true', 1, true)
+    and not json:find("invalid%-arrival"), "DHCP timing, association or privacy validation was lost")
+local lease_export = json
+json = d.export_event(dir, 20000)
+assert(json == lease_export, "event-owned lease sidecar was consumed on re-export")
+write("activity-leases.missing", "1\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"lease_events_missing":true', 1, true), "DHCP capture loss was hidden")
+os.remove(dir .. "/activity-leases.tsv")
+os.remove(dir .. "/activity-leases.missing")
+json = d.export_event(dir, 20000)
+assert(json:find('"lease_events":[]', 1, true)
+    and json:find('"lease_events_missing":false', 1, true)
+    and json:find('"seq":206', 1, true), "old device activity exports were broken by lease evidence")
+
 write("activity-devices.tsv",
     "sample\t1\t0\t1700000000\t20\tpre\t1\t1\t1\t0\n" ..
     "device\t1\t20\t192.0.2.256\t02:11:22:33:44:55\tinvalid-ip\t1\treachable\t1\t1\n")

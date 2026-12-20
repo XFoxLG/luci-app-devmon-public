@@ -7,7 +7,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
 sed -n \
-    '/^activity_snapshot_take()/,/^}/p; /^activity_device_snapshot_take()/,/^}/p' \
+    '/^activity_snapshot_take()/,/^}/p; /^activity_device_snapshot_take()/,/^}/p; /^activity_lease_snapshot_take()/,/^}/p' \
     "$WATCH" > "$WORK/activity-functions.sh"
 [ -s "$WORK/activity-functions.sh" ] || {
     echo "FAIL: could not extract watcher activity snapshot functions" >&2
@@ -19,6 +19,8 @@ SPOOL="$WORK/spool"
 ACTIVITY_SOURCE="$WORK/activity.tsv"
 ACTIVITY_DEVICE_SOURCE="$WORK/activity-devices.tsv"
 ACTIVITY_DEVICE_PREVIOUS="$WORK/activity-devices.previous.tsv"
+ACTIVITY_LEASE_SOURCE="$WORK/activity-leases.tsv"
+ACTIVITY_TEST_BOOT=01234567-89ab-cdef
 ACTIVITY_TEST_NOW=1040
 event_started_mono=1015
 state_since_mono=0
@@ -137,5 +139,106 @@ cp "$WORK/.activity-device-sample" "$ACTIVITY_DEVICE_SOURCE"
 activity_snapshot_take
 assert_device_samples 2
 assert_marker activity-devices.missing
+
+reset_spool
+{
+    printf 'queue\t1\t%s\t1\n' "$ACTIVITY_TEST_BOOT"
+    printf 'lease\t1\t1016.125\t1700000040\tadd\t192.0.2.12\t02:11:22:33:44:57\tarriving-device\t-\t-\t%s\t1\n' \
+        "$ACTIVITY_TEST_BOOT"
+} > "$ACTIVITY_LEASE_SOURCE"
+activity_snapshot_take
+activity_snapshot_take
+awk -F '\t' 'NF==13 && $1=="lease" && $2==1 && $3==1125 && $5=="add" &&
+    $6=="192.0.2.12" && $8=="arriving-device" && $11=="01234567-89ab-cdef" &&
+    $12==1 && $13=="during" { found++ }
+    END { exit !(found==1 && NR==1) }' "$SPOOL/activity-leases.tsv" || {
+    echo "FAIL: DHCP arrival timing or identity was lost or duplicated" >&2; exit 1
+}
+printf '1016\n' > "$ACTIVITY_LEASE_SOURCE.missing"
+printf '1016\n' > "$ACTIVITY_LEASE_SOURCE.truncated"
+activity_snapshot_take
+assert_marker activity-leases.missing
+assert_marker activity-leases.truncated
+state=recovering
+state_since_mono=1020
+printf 'lease\t1\t1021.250\t1700000045\told\t192.0.2.13\t02:11:22:33:44:57\tarriving-device\t192.0.2.12\t02:11:22:33:44:57\t%s\t2\n' \
+    "$ACTIVITY_TEST_BOOT" \
+    >> "$ACTIVITY_LEASE_SOURCE"
+activity_snapshot_take
+awk -F '\t' '$3==6250 && $5=="old" && $9=="192.0.2.12" &&
+    $11=="01234567-89ab-cdef" && $12==2 && $13=="recovering" { found=1 }
+    END { exit !found }' "$SPOOL/activity-leases.tsv" || {
+    echo "FAIL: recovery lease association timing was lost" >&2; exit 1
+}
+rm "$ACTIVITY_LEASE_SOURCE" "$ACTIVITY_LEASE_SOURCE.missing" "$ACTIVITY_LEASE_SOURCE.truncated"
+activity_snapshot_take
+grep -q arriving-device "$SPOOL/activity-leases.tsv" || {
+    echo "FAIL: source rotation erased event-owned DHCP evidence" >&2; exit 1
+}
+reset_spool
+{
+    for lease_seq in $(seq 1 129); do
+        printf 'lease\t1\t%d.250\t1700000100\tadd\t192.0.2.%d\t02:11:22:33:44:57\tarriving-device\t-\t-\t%s\t%d\n' \
+            "$((1010 + lease_seq))" "$((lease_seq % 250 + 1))" "$ACTIVITY_TEST_BOOT" "$lease_seq"
+    done
+} > "$ACTIVITY_LEASE_SOURCE.rows"
+{
+    printf 'queue\t1\t%s\t129\n' "$ACTIVITY_TEST_BOOT"
+    cat "$ACTIVITY_LEASE_SOURCE.rows"
+} > "$ACTIVITY_LEASE_SOURCE"
+ACTIVITY_TEST_NOW=1200
+activity_snapshot_take
+activity_first=$(awk -F '\t' 'NR==2 { print $12 }' "$SPOOL/activity-leases.tsv")
+activity_last=$(awk -F '\t' 'END { print $12 }' "$SPOOL/activity-leases.tsv")
+activity_lines=$(wc -l < "$SPOOL/activity-leases.tsv")
+[ "$activity_first:$activity_last:$activity_lines" = "2:129:129" ] || {
+    echo "FAIL: initial DHCP queue trim did not retain the first and newest events" >&2
+    exit 1
+}
+ACTIVITY_TEST_NOW=1200
+activity_lease_snapshot_take "$ACTIVITY_TEST_NOW"
+activity_first=$(awk -F '\t' 'NR==2 { print $12 }' "$SPOOL/activity-leases.tsv")
+activity_last=$(awk -F '\t' 'END { print $12 }' "$SPOOL/activity-leases.tsv")
+activity_lines=$(wc -l < "$SPOOL/activity-leases.tsv")
+[ "$activity_first:$activity_last:$activity_lines" = "2:129:129" ] || {
+    echo "FAIL: repeated queue reads reintroduced previously trimmed DHCP events" >&2
+    exit 1
+}
+reset_spool
+ACTIVITY_LEASE_SOURCE="$WORK/late-activity-leases.tsv"
+{
+    printf 'queue\t1\t%s\t2\n' "$ACTIVITY_TEST_BOOT"
+    printf 'lease\t1\t1016.125\t1700000040\tadd\t192.0.2.12\t02:11:22:33:44:57\tarriving-device\t-\t-\t%s\t1\n' \
+        "$ACTIVITY_TEST_BOOT"
+    printf 'lease\t1\t1039.750\t1700000045\tadd\t192.0.2.13\t02:11:22:33:44:58\tlate-device\t-\t-\t%s\t2\n' \
+        "$ACTIVITY_TEST_BOOT"
+} > "$ACTIVITY_LEASE_SOURCE"
+activity_snapshot_take
+awk -F '\t' 'NR==2 { first=$12; cursor_boot=$11 }
+    NR==3 { second=$12 }
+    END { exit !(NR==3 && first==1 && second==2 && cursor_boot=="01234567-89ab-cdef") }' \
+    "$SPOOL/activity-leases.tsv" || {
+    echo "FAIL: final DHCP notifications were omitted from the close-time snapshot" >&2
+    exit 1
+}
+ACTIVITY_LEASE_SOURCE="$WORK/activity-leases.tsv"
+reset_spool
+state=recovering
+state_since_mono=1040.750
+ACTIVITY_TEST_NOW=1041
+printf 'queue\t1\t%s\t3\nlease\t1\t1040.250\t1700000045\tadd\t192.0.2.13\t02:11:22:33:44:57\tarriving-device\t-\t-\t%s\t3\n' \
+    "$ACTIVITY_TEST_BOOT" "$ACTIVITY_TEST_BOOT" \
+    > "$ACTIVITY_LEASE_SOURCE"
+activity_snapshot_take
+awk -F '\t' '$12==3 && $13=="during" { found=1 } END { exit !found }' \
+    "$SPOOL/activity-leases.tsv" || {
+    echo "FAIL: pre-recovery DHCP event was mislabeled inside the same second" >&2
+    exit 1
+}
+reset_spool
+activity_snapshot_take
+[ ! -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: old events without a DHCP queue were marked missing" >&2; exit 1
+}
 
 echo "activity snapshot tests PASSED"

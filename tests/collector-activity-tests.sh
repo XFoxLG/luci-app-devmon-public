@@ -21,6 +21,7 @@ ACTIVITY_DEVICE_PREVIOUS="$WORK/activity-devices.previous.tsv"
 ACTIVITY_DEVICE_LAST="$WORK/activity-devices.sampled"
 ACTIVITY_DEVICE_TRUNCATED="$WORK/activity-devices.truncated"
 DEV_LIST="$WORK/devices.tsv"
+activity_sources_valid=1
 seq=1
 ts=1700000000
 TEST_MONO=10000
@@ -128,5 +129,49 @@ last_seq=$(awk -F '\t' 'END { print $2 }' "$ACTIVITY_HISTORY")
     echo "FAIL: bounded activity history did not keep the recent window" >&2
     exit 1
 }
+
+activity_sources_valid=0
+publish_activity_device_sample 10080 1700000080 607
+awk -F '\t' 'NR==1 { exit !(NF==8 && $8==1) }' "$ACTIVITY_DEVICE_HISTORY" || {
+    echo "FAIL: failed evidence sources still claimed a complete device sample" >&2
+    exit 1
+}
+
+# Execute the real read path directly so errors cannot be lost in a command
+# substitution or in the left side of a pipeline.
+sed -n '/^build_devices()/,/^}/p' "$COLLECTOR" > "$WORK/build-devices.sh"
+. "$WORK/build-devices.sh"
+STATUS_DIR="$WORK"
+LEASES_FILE="$WORK/leases"
+LEASES_TSV="$WORK/leases.tsv"
+NEIGH_ONLINE="$WORK/neigh.tsv"
+ROUTER_ADDRS="$WORK/router.tsv"
+CIDRS_TSV="$WORK/cidrs.tsv"
+CONNS_NOW="$WORK/conns"
+CT_GLOBAL="$WORK/global"
+CT_STATES="$WORK/states"
+CT_FILE=/dev/null
+lan_devices=br-lan
+IP_CMD=activity_test_ip
+activity_test_ip() {
+    case "$*" in
+        '-4 neigh show') [ "$neighbor_failure" = 0 ] ;;
+        '-4 -o addr show') printf '1: br-lan inet 192.0.2.1/24\n' ;;
+    esac
+}
+checked_call() { shift; "$@"; }
+error_note() { :; }
+empty_state_file() { : > "$1"; }
+neighbor_failure=0
+: > "$LEASES_FILE"
+build_devices
+[ "$activity_sources_valid" = 1 ] || { echo "FAIL: successful empty sources were invalid" >&2; exit 1; }
+rm "$LEASES_FILE"
+build_devices
+[ "$activity_sources_valid" = 0 ] || { echo "FAIL: lease read failure disappeared in parent scope" >&2; exit 1; }
+: > "$LEASES_FILE"
+neighbor_failure=1
+build_devices
+[ "$activity_sources_valid" = 0 ] || { echo "FAIL: neighbor command failure disappeared in parent scope" >&2; exit 1; }
 
 echo "collector activity tests PASSED"

@@ -42,6 +42,7 @@ WSTATUS_TMP="$WDIR/status.json.tmp"
 ACTIVITY_SOURCE="${DEVMON_ACTIVITY_HISTORY_PATH:-/tmp/devmon/activity.tsv}"
 ACTIVITY_DEVICE_SOURCE="${DEVMON_ACTIVITY_DEVICE_HISTORY_PATH:-/tmp/devmon/activity-devices.tsv}"
 ACTIVITY_DEVICE_PREVIOUS="${DEVMON_ACTIVITY_DEVICE_PREVIOUS_PATH:-/tmp/devmon/activity-devices.previous.tsv}"
+ACTIVITY_LEASE_SOURCE="${DEVMON_ACTIVITY_LEASE_PATH:-/tmp/devmon/activity-leases.tsv}"
 MARKS="$WDIR/marks"
 SPOOL="$WDIR/spool"
 OVERFLOW="$WDIR/overflow"
@@ -2535,6 +2536,7 @@ activity_snapshot_take() {
     activity_now_mono=$(now_mono)
     activity_now=$(awk -v value="$activity_now_mono" 'BEGIN { printf "%.0f", value }')
     activity_device_snapshot_take "$activity_now_mono" "$activity_now"
+    activity_lease_snapshot_take "$activity_now_mono"
     activity_source_available=1
     if [ ! -r "$ACTIVITY_SOURCE" ]; then
         : > "$SPOOL/activity.missing"
@@ -2649,6 +2651,116 @@ EOF
             }
     fi
     return 0
+}
+
+activity_lease_snapshot_take() {
+    activity_lease_now="$1"
+    activity_lease_file="$SPOOL/activity-leases.tsv"
+    [ -d "$SPOOL" ] || return 0
+    for activity_lease_flag in missing truncated; do
+        if [ -r "$ACTIVITY_LEASE_SOURCE.$activity_lease_flag" ]; then
+            activity_lease_loss=$(cat "$ACTIVITY_LEASE_SOURCE.$activity_lease_flag")
+            if awk -v loss="$activity_lease_loss" -v now="$activity_lease_now" \
+                -v started="$event_started_mono" 'BEGIN {
+                    exit !(loss ~ /^[0-9]+([.][0-9]+)?$/ && loss >= started-600 && loss <= now)
+                }'; then
+                printf '1\n' > "$SPOOL/activity-leases.$activity_lease_flag"
+            fi
+        fi
+    done
+    # Absence is normal for old installs or a boot with no DHCP notifications.
+    [ -r "$ACTIVITY_LEASE_SOURCE" ] || return 0
+    activity_lease_input="$activity_lease_file.input"
+    head -n 129 "$ACTIVITY_LEASE_SOURCE" > "$activity_lease_input" || {
+        printf '1\n' > "$SPOOL/activity-leases.missing"
+        rm -f "$activity_lease_input"
+        return 1
+    }
+    if [ ! -f "$activity_lease_file" ]; then
+        (umask 077; : > "$activity_lease_file") || {
+            printf '1\n' > "$SPOOL/activity-leases.missing"
+            rm -f "$activity_lease_input"
+            return 1
+        }
+    fi
+    awk -F '\t' -v now="$activity_lease_now" -v started="$event_started_mono" \
+        -v recovery="${state_since_mono:-0}" -v state="$state" \
+        -v marker="$SPOOL/activity-leases.truncated" '
+        function ipv4(value, parts, i) {
+            if (split(value, parts, ".") != 4) return 0
+            for (i=1; i<=4; i++)
+                if (parts[i] !~ /^[0-9]+$/ || length(parts[i])>3 || parts[i]+0>255) return 0
+            return 1
+        }
+        function valid_mac(value, parts, i) {
+            if (length(value)!=17 || split(value, parts, ":")!=6) return 0
+            for (i=1; i<=6; i++)
+                if (parts[i] !~ /^[[:xdigit:]][[:xdigit:]]$/) return 0
+            return 1
+        }
+        FILENAME == ARGV[1] {
+            if (NF != 13 || $1 != "lease" || $2 != "1" ||
+                $11 !~ /^[0-9a-fA-F-]+$/ || $12 !~ /^[0-9]+$/ ||
+                $13 !~ /^(pre|during|recovering)$/) {
+                print "1" > marker
+                next
+            }
+            old_boots[$11]=1
+            if ($12+0 > old_max[$11]) old_max[$11]=$12+0
+            old_rows[++old_count]=$0
+            next
+        }
+        FILENAME == ARGV[2] && FNR == 1 {
+            if (NF != 4 || $1 != "queue" || $2 != "1" ||
+                $3 !~ /^[0-9a-fA-F-]+$/ || $4 !~ /^[0-9]+$/) {
+                print "1" > marker
+                invalid_queue=1
+                next
+            }
+            boot=$3
+            cursor=old_max[boot]+0
+            next
+        }
+        FILENAME == ARGV[2] && $1 == "queue" {
+            print "1" > marker
+            invalid_queue=1
+            next
+        }
+        {
+            if (invalid_queue) next
+            if (NF!=12 || $1!="lease" || $2!="1" || $11 != boot ||
+                $12 !~ /^[0-9]+$/ ||
+                $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
+                $5 !~ /^(add|old|del)$/ || !ipv4($6) || !valid_mac(tolower($7)) ||
+                length($8)>64 || $8 !~ /^[[:print:]]+$/ || index($8, "\"") || index($8, "\\") ||
+                ($9!="-" && !ipv4($9)) || ($10!="-" && !valid_mac(tolower($10)))) {
+                print "1" > marker; next
+            }
+            if ($3+0 < started-600 || $3+0 > now) next
+            if ($12+0 <= cursor) next
+            offset=sprintf("%.0f", ($3-started)*1000)
+            phase=$3+0 < started ? "pre" : "during"
+            if (state=="recovering" && $3+0 >= recovery && $3+0 >= started) phase="recovering"
+            new_rows[++new_count]="lease" FS "1" FS offset FS $4 FS $5 FS $6 FS \
+                tolower($7) FS $8 FS $9 FS tolower($10) FS boot FS $12 FS phase
+            cursor=$12+0
+        }
+        END {
+            for (i=1; i<=old_count; i++) rows[++count]=old_rows[i]
+            for (i=1; i<=new_count; i++) rows[++count]=new_rows[i]
+            if (count>128) print "1" > marker
+            first=count>128 ? count-127 : 1
+            for (i=first; i<=count; i++) print rows[i]
+        }
+    ' "$activity_lease_file" "$activity_lease_input" > "$activity_lease_file.tmp" \
+        && chmod 600 "$activity_lease_file.tmp" \
+        && mv "$activity_lease_file.tmp" "$activity_lease_file" \
+        || {
+            printf '1\n' > "$SPOOL/activity-leases.missing"
+            rm -f "$activity_lease_input" "$activity_lease_file.tmp"
+            return 1
+        }
+    rm -f "$activity_lease_input"
 }
 
 activity_device_snapshot_take() {
@@ -2841,6 +2953,8 @@ event_start() {
     : > "$SPOOL/probe-http.tsv"
     : > "$SPOOL/activity.tsv"
     : > "$SPOOL/activity-devices.tsv"
+    rm -f "$SPOOL/activity-leases.tsv" "$SPOOL/activity-leases.missing" \
+        "$SPOOL/activity-leases.truncated"
     rm -f "$SPOOL/probes.truncated" "$SPOOL/probes.closed" \
         "$SPOOL/activity.missing" "$SPOOL/activity.stale" "$SPOOL/activity.truncated" \
         "$SPOOL/activity-devices.missing" "$SPOOL/activity-devices.stale" \
@@ -2923,6 +3037,9 @@ event_final_bytes() {
     [ -f "$SPOOL/activity-devices.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-devices.missing")))
     [ -f "$SPOOL/activity-devices.stale" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-devices.stale")))
     [ -f "$SPOOL/activity-devices.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-devices.truncated")))
+    [ -f "$SPOOL/activity-leases.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.tsv")))
+    [ -f "$SPOOL/activity-leases.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.missing")))
+    [ -f "$SPOOL/activity-leases.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.truncated")))
     [ -f "$SPOOL/probes.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/probes.truncated")))
     [ -f "$SPOOL/activity.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.tsv")))
     [ -f "$SPOOL/activity.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.missing")))
@@ -2943,6 +3060,7 @@ event_close() {
         wait_child_exit "$wan_capture_pid" || :
         wan_capture_pid=""
     fi
+    activity_snapshot_take
     # A window that only ever saw partial probe failures is a partial degrade,
     # not a full false alarm; the UI explains both labels explicitly.
     close_state="$1"
@@ -3457,7 +3575,7 @@ while [ "$watch_stopping" = 0 ]; do
         outage)
             if [ "$path_oks" -ge "$recover_ok_n" ] && [ "$wan_oks" -ge "$recover_ok_n" ]; then
                 state="recovering"
-                state_since_mono=$(now_mono_int)
+                state_since_mono=$(now_mono)
             fi
             ;;
         recovering)

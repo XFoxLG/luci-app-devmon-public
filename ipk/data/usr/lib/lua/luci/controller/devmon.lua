@@ -1379,7 +1379,8 @@ function action_event_download()
         return
     end
     local path = "/etc/devmon/evidence/" .. event_id .. ".json"
-    local content = read_file_limited(path, 262144)
+    -- Match devmon-watch.sh's maximum event_max_bytes (1 MiB).
+    local content = read_file_limited(path, 1048576)
     if not content or content == "" then
         write_json('{"error":"event-not-found"}')
         return

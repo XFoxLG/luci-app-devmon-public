@@ -1117,6 +1117,8 @@ env PATH="$DEVMON_HOST_PATH" sh "$ROOT/package-lifecycle-tests.sh" \
     || fail "package-lifecycle-tests.sh failed"
 sh "$ROOT/ip-http-probe-tests.sh" || fail "ip-http-probe-tests.sh failed"
 sh "$ROOT/collector-activity-tests.sh" || fail "collector-activity-tests.sh failed"
+env PATH="$DEVMON_HOST_PATH" sh "$ROOT/identity-activity-tests.sh" \
+    || fail "identity-activity-tests.sh failed"
 sh "$ROOT/activity-snapshot-tests.sh" || fail "activity-snapshot-tests.sh failed"
 env PATH="$DEVMON_HOST_PATH" sh "$ROOT/http-user-agent-tests.sh" \
     || fail "http-user-agent-tests.sh failed"

@@ -1026,6 +1026,46 @@ local function activity_devices_json(samples)
     return out
 end
 
+local function read_activity_leases(dir)
+    local lines = M.read_lines(dir .. "/activity-leases.tsv", 129)
+    local rows = {}
+    local truncated = #lines > 128
+        or #M.read_lines(dir .. "/activity-leases.truncated", 1) > 0
+    for index, line in ipairs(lines) do
+        local fields = M.split_tsv(line)
+        local offset = probe_integer(fields[3], -600000, 86400000)
+        local epoch = probe_integer(fields[4], 0, 4102444800)
+        local action = fields[5]
+        local ip, mac, hostname = fields[6] or "", string.lower(fields[7] or ""), fields[8]
+        local previous_ip, previous_mac = fields[9] or "", string.lower(fields[10] or "")
+        local boot_id = fields[11]
+        local sequence = probe_integer(fields[12], 1, 2147483647)
+        local phase = fields[13]
+        if index <= 128 and #fields == 13 and fields[1] == "lease" and fields[2] == "1"
+            and boot_id and boot_id:match("^[%x%-]+$") and sequence
+            and offset and epoch and ({add = true, old = true, del = true})[action]
+            and valid_activity_ip(ip) and mac ~= "-" and valid_activity_mac(mac)
+            and valid_activity_hostname(hostname)
+            and not hostname:find('"', 1, true) and not hostname:find("\\", 1, true)
+            and (previous_ip == "-" or valid_activity_ip(previous_ip))
+            and valid_activity_mac(previous_mac)
+            and (phase == "pre" or phase == "during" or phase == "recovering") then
+            local kind = "dhcp-" .. action
+            if action ~= "del" and previous_ip ~= "-"
+                and (previous_ip ~= ip or previous_mac ~= mac) then
+                kind = "lease-association"
+            end
+            rows[#rows + 1] = string.format(
+                '{"offset_ms":%d,"epoch":%d,"phase":"%s","source":"dhcp","action":"%s","kind":"%s","ip":"%s","mac":"%s","hostname":"%s","previous_ip":"%s","previous_mac":"%s"}',
+                offset, epoch, phase, action, kind, M.json_escape(ip), M.json_escape(mac),
+                M.json_escape(hostname), M.json_escape(previous_ip), M.json_escape(previous_mac))
+        else
+            truncated = true
+        end
+    end
+    return rows, truncated, #M.read_lines(dir .. "/activity-leases.missing", 1) > 0
+end
+
 -- Build the final evidence JSON for one spool directory, capped at max_bytes.
 -- Truncation drops middle "during" samples first; flags are reported in meta.
 function M.export_event(dir, max_bytes)
@@ -1082,6 +1122,7 @@ function M.export_event(dir, max_bytes)
         activity_stale, activity_missing = read_activity(dir)
     local activity_devices, activity_devices_available, activity_devices_truncated,
         activity_devices_stale, activity_devices_missing = read_activity_devices(dir)
+    local activity_leases, activity_leases_truncated, activity_leases_missing = read_activity_leases(dir)
     local portal_stage, portal_state, portal_kind, portal_code, portal_location = "", "", "", 0, ""
     if portal_summary then
         local f = portal_summary
@@ -1152,7 +1193,10 @@ function M.export_event(dir, max_bytes)
             '","missing":' .. (activity_devices_missing and "true" or "false") ..
             ',"stale":' .. (activity_devices_stale and "true" or "false") ..
             ',"truncated":' .. (activity_devices_truncated and "true" or "false") ..
-            ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]}"
+            ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]" ..
+            ',"lease_events_missing":' .. (activity_leases_missing and "true" or "false") ..
+            ',"lease_events_truncated":' .. (activity_leases_truncated and "true" or "false") ..
+            ',"lease_events":[' .. table.concat(activity_leases, ",") .. "]}"
         parts[#parts + 1] = ',"snapshots":[' .. table.concat(
             (function()
                 local ss = {}
@@ -1237,6 +1281,15 @@ function M.export_event(dir, max_bytes)
             local remove_index = math.floor(#activity / 2) + 1
             table.remove(activity, remove_index)
             activity_truncated = true
+            truncated = true
+            json = assemble()
+        end
+    end
+    if #json > max_bytes then
+        while #activity_leases > 0 and #json > max_bytes do
+            local remove_index = #activity_leases > 2 and math.floor(#activity_leases / 2) + 1 or 1
+            table.remove(activity_leases, remove_index)
+            activity_leases_truncated = true
             truncated = true
             json = assemble()
         end
