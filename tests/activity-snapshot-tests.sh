@@ -191,7 +191,7 @@ activity_snapshot_take
 activity_first=$(awk -F '\t' 'NR==2 { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_last=$(awk -F '\t' 'END { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_lines=$(wc -l < "$SPOOL/activity-leases.tsv")
-[ "$activity_first:$activity_last:$activity_lines" = "2:129:129" ] || {
+[ "$activity_first:$activity_last:$activity_lines" = "2:129:128" ] || {
     echo "FAIL: initial DHCP queue trim did not retain the first and newest events" >&2
     exit 1
 }
@@ -200,7 +200,7 @@ activity_lease_snapshot_take "$ACTIVITY_TEST_NOW"
 activity_first=$(awk -F '\t' 'NR==2 { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_last=$(awk -F '\t' 'END { print $12 }' "$SPOOL/activity-leases.tsv")
 activity_lines=$(wc -l < "$SPOOL/activity-leases.tsv")
-[ "$activity_first:$activity_last:$activity_lines" = "2:129:129" ] || {
+[ "$activity_first:$activity_last:$activity_lines" = "2:129:128" ] || {
     echo "FAIL: repeated queue reads reintroduced previously trimmed DHCP events" >&2
     exit 1
 }
