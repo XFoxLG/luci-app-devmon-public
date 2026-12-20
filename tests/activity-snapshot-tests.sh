@@ -176,12 +176,12 @@ grep -q arriving-device "$SPOOL/activity-leases.tsv" || {
     echo "FAIL: source rotation erased event-owned DHCP evidence" >&2; exit 1
 }
 reset_spool
-{
-    for lease_seq in $(seq 1 129); do
-        printf 'lease\t1\t%d.250\t1700000100\tadd\t192.0.2.%d\t02:11:22:33:44:57\tarriving-device\t-\t-\t%s\t%d\n' \
-            "$((1010 + lease_seq))" "$((lease_seq % 250 + 1))" "$ACTIVITY_TEST_BOOT" "$lease_seq"
-    done
-} > "$ACTIVITY_LEASE_SOURCE.rows"
+printf 'lease\t1\t0\t1700000099\tadd\t192.0.2.2\t02:11:22:33:44:56\tprior-device\t-\t-\t%s\t1\tpre\n' \
+    "$ACTIVITY_TEST_BOOT" > "$SPOOL/activity-leases.tsv"
+for lease_seq in $(seq 2 129); do
+    printf 'lease\t1\t%d.250\t1700000100\tadd\t192.0.2.%d\t02:11:22:33:44:57\tarriving-device\t-\t-\t%s\t%d\n' \
+        "$((1010 + lease_seq))" "$((lease_seq % 250 + 1))" "$ACTIVITY_TEST_BOOT" "$lease_seq"
+done > "$ACTIVITY_LEASE_SOURCE.rows"
 {
     printf 'queue\t1\t%s\t129\n' "$ACTIVITY_TEST_BOOT"
     cat "$ACTIVITY_LEASE_SOURCE.rows"
