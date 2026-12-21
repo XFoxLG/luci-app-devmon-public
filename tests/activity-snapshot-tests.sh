@@ -396,9 +396,11 @@ EOF
 chmod +x "$WORK/fail-mv/mv"
 PATH="$WORK/fail-mv:$PATH"
 export PATH
+hash -r
 activity_wifi_snapshot_take "$ACTIVITY_TEST_NOW"
 PATH=${PATH#"$WORK/fail-mv:"}
 export PATH
+hash -r
 [ -f "$SPOOL/activity-wifi.missing" ] \
     && [ -f "$ACTIVITY_WIFI_TEST_FAIL_MARKER" ] \
     && [ ! -s "$SPOOL/activity-wifi.tsv" ] \
