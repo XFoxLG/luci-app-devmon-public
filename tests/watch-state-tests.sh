@@ -485,9 +485,9 @@ assert_event_rows_ordered_once() {
         NR > 1 && (($1 + 0) <= (previous_mono + 0) || ($2 + 0) < (previous_epoch + 0)) {
             invalid = 1
         }
-        previous_mono = $1
-        previous_epoch = $2
-        count++
+        { previous_mono = $1
+          previous_epoch = $2
+          count++ }
         END {
             if (invalid || count == 0) exit 1
             print count
