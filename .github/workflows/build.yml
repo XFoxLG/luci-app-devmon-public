@@ -169,7 +169,13 @@ jobs:
             tail -n 240 "$trace"
             {
               printf '::error title=Ubuntu behavior test failure::'
-              tail -n 80 "$trace" \
+              summary=$(grep -E '(^  FAIL:|^  section failed:|assertion\(s\) failed|TESTS (PASSED|FAILED)|failed$|FAIL:)' \
+                "$trace" | tail -n 20 || true)
+              if [ -n "$summary" ]; then
+                printf '%s\n' "$summary"
+              else
+                tail -n 40 "$trace"
+              fi \
                 | tr '\n' ' ' \
                 | sed 's/%/%25/g; s/\r/%0D/g'
               printf '\n'
