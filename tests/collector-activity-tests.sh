@@ -162,9 +162,17 @@ grep -q $'^sample\t1\t10040.000\t1700000040\t1\t1\t0$' "$ACTIVITY_WIFI_HISTORY" 
     exit 1
 }
 grep -q $'^station\t1\t10000.000\t1700000000\twlan0\t02:00:00:10:00:11\t80$' \
-    "$ACTIVITY_WIFI_HISTORY"
+    "$ACTIVITY_WIFI_HISTORY" || {
+    echo "FAIL: original Wi-Fi station record changed during a later sample" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
 grep -q $'^station\t1\t10040.000\t1700000040\twlan0\t02:00:00:10:00:10\t35$' \
-    "$ACTIVITY_WIFI_HISTORY"
+    "$ACTIVITY_WIFI_HISTORY" || {
+    echo "FAIL: later Wi-Fi station record was missing or malformed" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
 wifi_gap=$(awk -F '\t' '$1=="sample" && $3==10040 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
 [ "$wifi_gap" = 0 ] || {
     echo "FAIL: uninterrupted 30-second cadence was marked as a gap" >&2
