@@ -207,7 +207,7 @@ Station 02:00:00:10:00:11 (on wlan0)
 EOF
 expect_success "second regular 60-second Wi-Fi sample" \
     publish_activity_wifi_sample 20060 1700001060
-wifi_gap=$(awk -F '\t' '$1=="sample" && $3==60000 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==20060 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
 [ "$wifi_gap" = 0 ] || {
     echo "FAIL: uninterrupted 60-second cadence was marked as a gap" >&2
     cat "$ACTIVITY_WIFI_HISTORY" >&2
@@ -232,7 +232,7 @@ Station 02:00:00:10:00:11 (on wlan0)
 EOF
 expect_success "Wi-Fi sample after missing interval" \
     publish_activity_wifi_sample 30060 1700002060
-wifi_gap=$(awk -F '\t' '$1=="sample" && $3==60000 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==30060 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
 [ "$wifi_gap" = 1 ] || {
     echo "FAIL: a missed expected Wi-Fi sample did not mark the next sample as a gap" >&2
     cat "$ACTIVITY_WIFI_HISTORY" >&2
