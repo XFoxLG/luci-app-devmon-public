@@ -169,7 +169,7 @@ jobs:
             tail -n 240 "$trace"
             {
               printf '::error title=Ubuntu behavior test failure::'
-              summary=$(grep -E '(^  FAIL:|^  section failed:|assertion\(s\) failed|TESTS (PASSED|FAILED)|failed$|FAIL:)' \
+              summary=$(grep -E '(^  FAIL:|^  section failed:|assertion\(s\) failed|TESTS (PASSED|FAILED)|failed$|FAIL:|diagnostics-portal-tests\.lua|lua:|stack traceback|regular 60-second|gap)' \
                 "$trace" | tail -n 20 || true)
               if [ -n "$summary" ]; then
                 printf '%s\n' "$summary"
