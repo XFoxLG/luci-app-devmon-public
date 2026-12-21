@@ -1744,7 +1744,8 @@
     var completeEmpty = samples.some(function (sample) {
       return sample.complete === true && sample.station_count === 0;
     });
-    note.textContent = (missing ? 'Wi‑Fi 关联数据缺失，相关期间不能推断离开。' : '') +
+    note.textContent = (missing || truncated ? 'Wi‑Fi 关联数据未能完整采集。' : '') +
+      (missing ? '相关期间不能推断离开。' : '') +
       (completeEmpty ? '已记录成功空样本。' :
         (!rows.length && available ? '已有成功采样，但没有可显示的站点记录。' : '')) +
       (truncated ? ' Wi‑Fi 关联记录已截断。' : '') +
