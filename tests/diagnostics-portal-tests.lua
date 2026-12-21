@@ -359,30 +359,39 @@ assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
 assert(json:find('"truncated":true', 1, true),
     "snapshot trimming was not reported")
 
-write("event.meta", "id=single-compact-snapshot-budget\nend_state=recovered\n")
-write("pre.tsv", "")
-write("during.tsv", "")
-write("recover.tsv", "")
-write("portal.tsv", "")
-write("upstream.tsv", "")
-write("probe-dns.tsv", "")
-write("probe-http.tsv", "")
-write("activity.tsv", "")
-write("activity-devices.tsv", "")
-write("activity-leases.tsv", "")
-write("activity-wifi.tsv", "")
-write("snapshots/00-wan-capture.txt", "")
-write("snapshots/fingerprint_001.txt", "")
-os.remove(dir .. "/snapshots/snap_001.txt")
-os.remove(dir .. "/snapshots/l2_002.txt")
+local compact_dir = dir .. "/compact-budget"
+os.execute('mkdir "' .. compact_dir .. '" 2>nul')
+os.execute('mkdir "' .. compact_dir .. '/snapshots" 2>nul')
+local function compact_write(name, body)
+    local target = compact_dir .. "/" .. name
+    local parent = target:match("^(.*)/[^/]+$")
+    if parent then os.execute('mkdir "' .. parent .. '" 2>nul') end
+    local f = assert(io.open(target, "w"))
+    f:write(body)
+    f:close()
+end
+compact_write("event.meta", "id=single-compact-snapshot-budget\nend_state=recovered\n")
+compact_write("pre.tsv", "")
+compact_write("during.tsv", "")
+compact_write("recover.tsv", "")
+compact_write("portal.tsv", "")
+compact_write("upstream.tsv", "")
+compact_write("probe-dns.tsv", "")
+compact_write("probe-http.tsv", "")
+compact_write("activity.tsv", "")
+compact_write("activity-devices.tsv", "")
+compact_write("activity-leases.tsv", "")
+compact_write("activity-wifi.tsv", "")
+compact_write("snapshots/00-wan-capture.txt", "")
+compact_write("snapshots/fingerprint_001.txt", "")
 local oversized_compact_snapshot = {}
 for aggregate_index = 1, 180 do
     oversized_compact_snapshot[#oversized_compact_snapshot + 1] =
         string.format("wifi-set\tap\t%d\t%d", aggregate_index, aggregate_index + 1)
 end
-write("snapshots/l2_001.txt", table.concat(oversized_compact_snapshot, "\n") .. "\n")
+compact_write("snapshots/l2_001.txt", table.concat(oversized_compact_snapshot, "\n") .. "\n")
 local compact_snapshot_budget = 1800
-json = d.export_event(dir, compact_snapshot_budget)
+json = d.export_event(compact_dir, compact_snapshot_budget)
 assert(#json <= compact_snapshot_budget,
     "a single compact snapshot exceeded the event export byte budget")
 assert(json:find('"truncated":true', 1, true)
