@@ -1659,6 +1659,14 @@ function M.export_event(dir, max_bytes)
             json = assemble()
         end
     end
+    if #json > max_bytes and #snaps > 0 then
+        -- Compact snapshots can be a single item, so the per-snapshot loop
+        -- above cannot reduce them further. Drop that payload before returning
+        -- an export that violates its byte budget.
+        snaps = {}
+        truncated = true
+        json = assemble()
+    end
     if #json > max_bytes then
         truncated = true
         probe_truncated = true
