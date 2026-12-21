@@ -761,6 +761,34 @@ assert(json:find('"complete":false', 1, true)
     "pruned device samples still claim completeness or derived changes")
 
 local bounded_rows = {}
+local exact_limit_rows = {}
+for sequence = 1, 128 do
+    local phase = "during"
+    if sequence == 1 then phase = "pre" end
+    if sequence == 128 then phase = "recovering" end
+    exact_limit_rows[#exact_limit_rows + 1] = probe(sequence, sequence, 0,
+        "http", 1, 0, 204, "http-response", "-", "-", "-", "-", "-", "-",
+        sequence, phase)
+end
+write("probe-dns.tsv", "")
+write("probe-http.tsv", table.concat(exact_limit_rows))
+json = d.export_event(dir, 32768)
+assert(json:find('"seq":1,', 1, true) and json:find('"seq":2,', 1, true)
+    and json:find('"seq":128,', 1, true),
+    "an exact-limit probe file lost its first, second, or last row")
+assert(json:find('"probe_truncated":false', 1, true),
+    "an exact-limit probe file was incorrectly reported as truncated")
+
+exact_limit_rows[#exact_limit_rows + 1] = probe(129, 129, 0, "http", 1, 0,
+    204, "http-response", "-", "-", "-", "-", "-", "-", 129, "recovering")
+write("probe-http.tsv", table.concat(exact_limit_rows))
+json = d.export_event(dir, 32768)
+assert(not json:find('"seq":1,', 1, true) and json:find('"seq":2,', 1, true)
+    and json:find('"seq":129,', 1, true),
+    "a 129-row probe file did not discard only its oldest row")
+assert(json:find('"probe_truncated":true', 1, true),
+    "a 129-row probe file was not reported as truncated")
+
 for sequence = 1, 140 do
     local phase = "during"
     if sequence == 1 then phase = "pre" end

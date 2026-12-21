@@ -690,10 +690,13 @@ local function read_recent_lines(path, max_lines)
     if #content > 16384 then return rows, true end
 
     local count = 0
-    for line in (content .. "\n"):gmatch("(.-)\n") do
-        count = count + 1
-        if #rows == max_lines then table.remove(rows, 1) end
-        rows[#rows + 1] = line
+    if #content > 0 then
+        if content:sub(-1) == "\n" then content = content:sub(1, -2) end
+        for line in (content .. "\n"):gmatch("(.-)\n") do
+            count = count + 1
+            if #rows == max_lines then table.remove(rows, 1) end
+            rows[#rows + 1] = line
+        end
     end
     return rows, count > max_lines
 end
