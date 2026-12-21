@@ -374,17 +374,15 @@ cat > "$ACTIVITY_WIFI_SOURCE" <<'EOF'
 sample	1	1010.000	1700000030	1	1	0
 station	1	1010.000	1700000030	wlan0	02:11:22:33:44:55	25
 EOF
-ACTIVITY_WIFI_TEST_REAL_MV=$(command -v mv)
 ACTIVITY_WIFI_TEST_FAIL_DEST="$SPOOL/activity-wifi.cursor"
 ACTIVITY_WIFI_TEST_FAIL_MARKER="$WORK/wifi-cursor-move-failed"
-export ACTIVITY_WIFI_TEST_REAL_MV ACTIVITY_WIFI_TEST_FAIL_DEST \
-    ACTIVITY_WIFI_TEST_FAIL_MARKER
+export ACTIVITY_WIFI_TEST_FAIL_DEST ACTIVITY_WIFI_TEST_FAIL_MARKER
 mv() {
     if [ "${2:-}" = "$ACTIVITY_WIFI_TEST_FAIL_DEST" ]; then
         : > "$ACTIVITY_WIFI_TEST_FAIL_MARKER"
         return 1
     fi
-    "$ACTIVITY_WIFI_TEST_REAL_MV" "$@"
+    command mv "$@"
 }
 activity_wifi_snapshot_take "$ACTIVITY_TEST_NOW"
 unset -f mv
