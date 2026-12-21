@@ -267,7 +267,7 @@ EOF
 write_results() {
     dir="$1"; http_ok="$2"; dns_up="$3"; seq="$4"
     if [ "$http_ok" -gt 0 ]; then codes="204.0,204.0"; else codes="000.28,000.28"; fi
-    mono=$(cut -d' ' -f1 "$MONO_FILE" 2>/dev/null || echo 0)
+    mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"%s","seq":%s}\n' \
         "$(date +%s)" "$mono" "$http_ok" "$codes" "$seq" > "$dir/http.result"
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":%s,"seq":%s}\n' \
@@ -416,7 +416,7 @@ state_of() {
 # mono explicitly and does not call this helper.
 refresh_result_mono() {
     dir=$1
-    mono=$(cut -d' ' -f1 "$MONO_FILE" 2>/dev/null || echo 0)
+    mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
     for result_name in http.result dns.result ip.result; do
         result_file="$dir/$result_name"
         [ -f "$result_file" ] || continue
@@ -814,8 +814,26 @@ WD_S6="$WORK/watch.s6"
 CUR_DIR="$WD_S6"
 WATCH_ERR_FILE="$WORK/watch.s6.err"
 : > "$WATCH_ERR_FILE"
+WD_S6_UPTIME="$WORK/watch.s6.uptime"
+printf '1000.00 500.00\n' > "$WD_S6_UPTIME"
+cat > "$BIN/watch-s6-date" <<'STUB'
+#!/bin/sh
+case "$1" in
+    +%s)
+        mono=$(cut -d' ' -f1 "$WATCH_TEST_UPTIME_FILE" 2>/dev/null || echo 0)
+        awk -v mono="$mono" 'BEGIN { printf "%d\n", 1700000000 + mono }'
+        ;;
+    *) exec date "$@" ;;
+esac
+STUB
+chmod +x "$BIN/watch-s6-date"
+WATCH_UPTIME_FILE="$WD_S6_UPTIME"
+WATCH_CLOCK_DATE_CMD="$BIN/watch-s6-date"
+WATCH_TEST_UPTIME_FILE="$WD_S6_UPTIME"
+export WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
 start_watch "$WD_S6" ok 2 0
 wait_status "$WD_S6" 40 || { stop_watch; fail "no status.json within 40s"; }
+sleep 2
 waited=0
 while [ "$waited" -lt 30 ]; do
     [ -f "$WD_S6/upstream.baseline.tsv" ] && break
@@ -823,26 +841,56 @@ while [ "$waited" -lt 30 ]; do
     waited=$((waited + 1))
 done
 [ -f "$WD_S6/upstream.baseline.tsv" ] || { stop_watch; fail "normal state produced no upstream baseline"; }
-base_rows=$(wc -l < "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+base_rows=$(awk -F '\t' 'NR > 1 && NF == 7 { n++ } END { print n + 0 }' \
+    "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
 [ "$base_rows" -eq 3 ] || { stop_watch; fail "baseline expected 3 targets, got '$base_rows'"; }
 grep -q 'baseline' "$WD_S6/upstream.baseline.tsv" || { stop_watch; fail "baseline stage missing"; }
+baseline_metadata=$(sed -n '1p' "$WD_S6/upstream.baseline.tsv")
+printf '%s\n' "$baseline_metadata" | awk -F '\t' \
+    '$1 == "meta" && $2 == "" && $3 ~ /^[0-9]+$/ && $4 == 3 { ok=1 } END { exit !ok }' \
+    || { stop_watch; fail "baseline metadata does not identify its monotonic sample and three expected targets"; }
+baseline_target_rows=$(awk -F '\t' 'NR > 1 { print $3 }' \
+    "$WD_S6/upstream.baseline.tsv" | sort | tr '\n' ' ')
+[ "$baseline_target_rows" = "192.0.2.1 192.0.2.2 192.0.2.3 " ] || \
+    fail "baseline target set is incomplete or unexpected: '$baseline_target_rows'"
+status_waited=0
+while [ "$status_waited" -lt 10 ]; do
+    grep -q '"baseline":1}' "$WD_S6/status.json" 2>/dev/null && break
+    sleep 1
+    status_waited=$((status_waited + 1))
+done
+grep -q '"upstream":{"ok":0,"total":0,"state":"unknown","detail":"","elapsed_ms":0,"age":-1,"baseline":1}' \
+    "$WD_S6/status.json" 2>/dev/null || \
+    fail "baseline refresh leaked its probe result into watcher status"
 # The RTT column must survive BusyBox printf: ping reports "time=3.2 ms", and
 # handing that float to %d used to publish 0 in the target runtime while every local
 # (gawk) run stayed green.
 baseline_rtts=$(awk -F'\t' '$6 == "ok" && $7 + 0 > 0 { n++ } END { print n + 0 }' \
     "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
-[ "${baseline_rtts:-0}" -eq "$(grep -c 'ok' "$WD_S6/upstream.baseline.tsv" 2>/dev/null)" ] || \
+baseline_ok_rows=$(awk -F '\t' 'NR > 1 && $6 == "ok" { n++ } END { print n + 0 }' \
+    "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+[ "${baseline_rtts:-0}" -eq "$baseline_ok_rows" ] || \
     fail "baseline RTT collapsed to 0 (rounded=$baseline_rtts)"
 baseline_probes=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 [ "$baseline_probes" -ge 1 ] || fail "baseline did not probe the fixed upstream target"
+baseline_saved_mono=$(printf '%s\n' "$baseline_metadata" | awk -F '\t' '{ print $3 }')
+printf '1100.00 500.00\n' > "$WD_S6_UPTIME"
+refresh_result_mono "$WD_S6"
 sleep 3
 after_baseline=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 [ "$after_baseline" -eq "$baseline_probes" ] || \
     fail "normal steady state repeated the upstream baseline ($baseline_probes -> $after_baseline)"
 # A real break requires HTTP/DNS failing too; pub-only loss stays normal.
 # Replace the worker results and flip ping, since these workers are disabled.
-printf '0\n' > "$WD_S6/upstream.baseline.mono"
-write_results "$WD_S6" 0 1 2 0
+stale_event_mono=$((baseline_saved_mono + 301))
+printf '%s.00 500.00\n' "$stale_event_mono" > "$WD_S6_UPTIME"
+refresh_result_mono "$WD_S6"
+printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}\n' \
+    "$stale_event_mono" > "$WD_S6/http.result"
+printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":1,"seq":2}\n' \
+    "$stale_event_mono" > "$WD_S6/dns.result"
+printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}\n' \
+    "$stale_event_mono" > "$WD_S6/ip.result"
 printf 'fail\n' > "$WD_S6/ping.state"
 # Wait for the confirmed outage, not just suspect: a suspect window can close
 # as a false alarm before the recovering stage (and its probe) ever runs.
@@ -851,20 +899,27 @@ waited=0
 while [ "$waited" -lt 30 ]; do
     if [ -s "$WD_S6/spool/upstream.tsv" ]; then break; fi
     for ov in "$WD_S6"/overflow/*; do
-        if [ -s "$ov/upstream.tsv" ]; then break 2; fi
+        if [ -s "$ov/upstream.tsv" ]; then
+            UPSTREAM_TSV="$ov/upstream.tsv"
+            break 2
+        fi
     done
     sleep 1
     waited=$((waited + 1))
 done
-UPSTREAM_TSV="$WD_S6/spool/upstream.tsv"
+if [ -z "${UPSTREAM_TSV:-}" ] || [ ! -s "$UPSTREAM_TSV" ]; then
+    UPSTREAM_TSV="$WD_S6/spool/upstream.tsv"
+fi
 if [ ! -s "$UPSTREAM_TSV" ]; then
     UPSTREAM_TSV=$(ls -1 "$WD_S6"/overflow/*/upstream.tsv 2>/dev/null | head -n1)
 fi
 [ -n "$UPSTREAM_TSV" ] && [ -s "$UPSTREAM_TSV" ] || fail "event produced no upstream rows"
 baseline_event_rows=$(awk -F '\t' '$2 == "baseline" { n++ } END { print n + 0 }' \
-    "$WD_S6/spool/upstream.tsv" 2>/dev/null)
+    "$UPSTREAM_TSV" 2>/dev/null)
 [ "${baseline_event_rows:-0}" -eq 0 ] || \
     fail "stale healthy upstream baseline was copied into the event"
+[ "$(grep -c '^meta[[:space:]]' "$UPSTREAM_TSV" 2>/dev/null || echo 0)" -eq 0 ] || \
+    fail "stale healthy baseline metadata was copied into the event"
 grep -q 'start' "$UPSTREAM_TSV" 2>/dev/null || fail "event start stage missing"
 grep -q '192.0.2.1' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the live gateway"
 grep -q '192.0.2.2' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the fixed upstream target"
@@ -876,18 +931,37 @@ positive_rtts=$(awk -F'\t' '$6 == "ok" && $7 + 0 > 0 { n++ } END { print n + 0 }
 probes_before_refresh=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 printf 'ok\n' > "$WD_S6/ping.state"
 write_results "$WD_S6" 2 0 3 1
+recovery_mono=$((stale_event_mono + 10))
+printf '%s.00 500.00\n' "$recovery_mono" > "$WD_S6_UPTIME"
+printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":2,"total":2,"codes":"204.0,204.0","seq":3}\n' \
+    "$recovery_mono" > "$WD_S6/http.result"
+printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":0,"seq":3}\n' \
+    "$recovery_mono" > "$WD_S6/dns.result"
+printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":1,"total":2,"codes":"404.0,000.28","seq":3}\n' \
+    "$recovery_mono" > "$WD_S6/ip.result"
 wait_state "$WD_S6" normal 40 || fail "did not return to normal within 40s (got '$(state_of "$WD_S6")')"
 waited=0
 while [ "$waited" -lt 30 ]; do
-    [ "$(cat "$WD_S6/upstream.baseline.mono" 2>/dev/null)" != "0" ] && break
+    refreshed_mono=$(awk -F '\t' 'NR == 1 && $1 == "meta" { print $3; exit }' \
+        "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+    [ "${refreshed_mono:-0}" -gt "$stale_event_mono" ] && break
     sleep 1
     waited=$((waited + 1))
 done
-[ "$(cat "$WD_S6/upstream.baseline.mono" 2>/dev/null)" != "0" ] || \
+[ "${refreshed_mono:-0}" -gt "$stale_event_mono" ] || \
     fail "healthy state did not refresh the stale upstream baseline"
-refreshed_rows=$(wc -l < "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+refreshed_rows=$(awk -F '\t' 'NR > 1 && NF == 7 { n++ } END { print n + 0 }' \
+    "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
 [ "$refreshed_rows" -eq 3 ] || \
     fail "refreshed upstream baseline expected 3 targets, got '${refreshed_rows:-<empty>}'"
+refreshed_targets=$(awk -F '\t' 'NR > 1 { print $3 }' \
+    "$WD_S6/upstream.baseline.tsv" | sort | tr '\n' ' ')
+[ "$refreshed_targets" = "192.0.2.1 192.0.2.2 192.0.2.3 " ] || \
+    fail "refreshed baseline target set is incomplete: '$refreshed_targets'"
+refreshed_metadata=$(sed -n '1p' "$WD_S6/upstream.baseline.tsv")
+printf '%s\n' "$refreshed_metadata" | awk -F '\t' \
+    '$1 == "meta" && $2 == "" && $3 ~ /^[0-9]+$/ && $4 == 3 { ok=1 } END { exit !ok }' \
+    || fail "refreshed baseline metadata is not atomic with its complete target set"
 refreshed_probes=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 [ "$refreshed_probes" -gt "$probes_before_refresh" ] || \
     fail "healthy stale-baseline refresh did not probe the configured target"
@@ -899,6 +973,7 @@ if [ ! -s "$UPSTREAM_TSV" ]; then
 fi
 grep -q 'recovering' "$UPSTREAM_TSV" 2>/dev/null || \
     fail "recovery did not record an upstream round before closing"
+unset WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
 finish "upstream baseline freshness is bounded and event-scoped"
 
 begin "recovering must not bounce back to outage on an ICMP-only failure"

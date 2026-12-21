@@ -732,21 +732,52 @@ upstream_ping_one() {
     return 0
 }
 
+upstream_build_expected_set() {
+    upstream_expected_targets=""
+    upstream_expected_target_count=0
+    upstream_expected_probe_total=0
+    [ -n "$UPSTREAM_TARGETS" ] || return 0
+    if [ "$gw_ip" = "-" ]; then
+        upstream_expected_targets="-"
+        upstream_expected_target_count=1
+    else
+        upstream_expected_targets="$gw_ip"
+        upstream_expected_target_count=1
+        upstream_expected_probe_total=1
+    fi
+    upstream_expected_seen=""
+    for upstream_expected_target in $UPSTREAM_TARGETS; do
+        [ "$upstream_expected_target" = "$gw_ip" ] && continue
+        case ",$upstream_expected_seen," in
+            *",$upstream_expected_target,"*) continue ;;
+        esac
+        upstream_expected_seen="${upstream_expected_seen:+$upstream_expected_seen,}$upstream_expected_target"
+        [ "$upstream_expected_probe_total" -lt 4 ] || break
+        upstream_expected_targets="${upstream_expected_targets:+$upstream_expected_targets }$upstream_expected_target"
+        upstream_expected_target_count=$((upstream_expected_target_count + 1))
+        upstream_expected_probe_total=$((upstream_expected_probe_total + 1))
+    done
+}
+
 upstream_probe_once() {
     # Probe the live gateway plus at most four fixed upstream targets. These
-    # reads happen only at event boundaries and event rechecks, never in the
-    # normal heartbeat, and stay bounded by ping's own timeout.
+    # reads happen at event boundaries, event rechecks, and while refreshing a
+    # healthy baseline. They stay bounded by ping's own timeout.
     up_stage="$1"
     if [ -z "$UPSTREAM_TARGETS" ]; then
         upstream_ok=0; upstream_total=0; upstream_elapsed=0
         upstream_state="unconfigured"; upstream_detail=""
         last_upstream_probe_mono=0
+        upstream_expected_targets=""
+        upstream_expected_target_count=0
+        upstream_expected_probe_total=0
         return 0
     fi
+    upstream_build_expected_set
     up_start_mono=$(now_mono)
     # One round token for every target: a probe that crosses a second boundary
     # must still group as one round in the exported timeline.
-    UPSTREAM_ROUND_TS=$(date +%s)
+    UPSTREAM_ROUND_TS=$("$CLOCK_DATE_CMD" +%s)
     last_upstream_probe_mono="$up_start_mono"
     upstream_ok=0; upstream_total=0; upstream_detail=""
 
@@ -798,10 +829,74 @@ upstream_probe_once() {
     return 0
 }
 
+upstream_baseline_snapshot_valid() {
+    # The reserved metadata row has an empty second field, which the existing
+    # Lua event reader skips. Probe rows retain their existing seven columns.
+    # A supplied target list additionally verifies the complete requested set.
+    [ "$#" -ge 1 ] || return 1
+    [ -f "$1" ] || return 1
+    awk -F '\t' -v required_count="${2:-0}" -v required_targets="${3:-}" '
+        NR == 1 {
+            if (NF != 4 || $1 != "meta" || $2 != "" ||
+                $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $4 < 1) {
+                invalid = 1
+                next
+            }
+            saved_mono = $3 + 0
+            expected_count = $4 + 0
+            if (expected_count != required_count) invalid = 1
+            if (required_targets != "") {
+                required_target_count = split(required_targets, required_target, " ")
+                if (required_target_count != expected_count) invalid = 1
+                for (i = 1; i <= required_target_count; i++) wanted[required_target[i]] = 1
+            }
+            next
+        }
+        {
+            if (NF != 7 || $1 !~ /^[0-9]+$/ || $2 != "baseline" ||
+                $3 == "" || $4 !~ /^-?[0-9]+$/ || $5 !~ /^[0-9]+$/ ||
+                $6 !~ /^(ok|no-reply|unavailable|no-gateway)$/ ||
+                $7 !~ /^[0-9]+$/ || seen[$3]++) {
+                invalid = 1
+                next
+            }
+            rows++
+            if (required_targets != "" && !wanted[$3]) invalid = 1
+            present[$3] = 1
+        }
+        END {
+            if (NR < 2 || invalid || rows != expected_count) exit 1
+            if (required_targets != "") {
+                for (target in wanted) if (!present[target]) exit 1
+            }
+            exit 0
+        }
+    ' "$1" 2>/dev/null
+}
+
+upstream_probe_capture_complete() {
+    [ "$#" -ge 2 ] || return 1
+    upstream_probe_capture_rows=$(awk 'END { print NR + 0 }' "$1" 2>/dev/null)
+    [ "$upstream_probe_capture_rows" -eq "$2" ] || return 1
+    upstream_probe_capture_targets=$(awk -F '\t' '
+        NF == 7 && $2 == "baseline" { print $3 }
+    ' "$1" 2>/dev/null | sort | tr '\n' ' ')
+    upstream_probe_expected_targets=$(printf '%s\n' "$3" | awk '{
+        count = split($0, targets, /[[:space:]]+/)
+        for (i = 1; i <= count; i++) if (targets[i] != "") print targets[i]
+    }' | sort | tr '\n' ' ')
+    [ "$upstream_probe_capture_targets" = "$upstream_probe_expected_targets" ] || return 1
+    upstream_baseline_snapshot_valid "$4" "$2" "$3"
+}
+
 upstream_baseline_is_fresh() {
     [ -s "$WDIR/upstream.baseline.tsv" ] || return 1
-    [ -r "$WDIR/upstream.baseline.mono" ] || return 1
-    upstream_baseline_saved_mono=$(cat "$WDIR/upstream.baseline.mono" 2>/dev/null)
+    upstream_build_expected_set
+    upstream_baseline_snapshot_valid "$WDIR/upstream.baseline.tsv" \
+        "$upstream_expected_target_count" "$upstream_expected_targets" || return 1
+    upstream_baseline_saved_mono=$(awk -F '\t' \
+        'NR == 1 && NF == 4 && $1 == "meta" && $2 == "" { print $3; exit }' \
+        "$WDIR/upstream.baseline.tsv" 2>/dev/null)
     case "$upstream_baseline_saved_mono" in
         ''|*[!0-9]*) return 1 ;;
     esac
@@ -1634,6 +1729,8 @@ last_portal_probe_mono=0
 upstream_ok=0; upstream_total=0; upstream_elapsed=0
 upstream_state="unknown"; upstream_detail=""
 last_upstream_probe_mono=0
+upstream_expected_targets=""; upstream_expected_target_count=0
+upstream_expected_probe_total=0
 upstream_baseline_ready=0
 if [ -z "$PORTAL_PROBE_URL" ] || [ -z "$PORTAL_SUCCESS_URL" ]; then
     portal_state="unconfigured"; portal_kind="not-configured"
@@ -3337,9 +3434,12 @@ event_start() {
         "$SPOOL/activity-devices.truncated"
     # Keep only a recent healthy comparison before this event. A baseline from
     # an earlier normal period must not be presented as the pre-event path.
-    if [ "$upstream_baseline_ready" = "1" ] && upstream_baseline_is_fresh; then
-        cp "$WDIR/upstream.baseline.tsv" "$SPOOL/upstream.tsv" 2>/dev/null
+    if [ "$upstream_baseline_ready" = "1" ] && upstream_baseline_is_fresh \
+        && cp "$WDIR/upstream.baseline.tsv" "$SPOOL/upstream.tsv.tmp.$$" 2>/dev/null \
+        && mv "$SPOOL/upstream.tsv.tmp.$$" "$SPOOL/upstream.tsv" 2>/dev/null; then
+        :
     else
+        rm -f "$SPOOL/upstream.tsv.tmp.$$"
         upstream_baseline_ready=0
         : > "$SPOOL/upstream.tsv"
     fi
@@ -3977,9 +4077,9 @@ while [ "$watch_stopping" = 0 ]; do
             ;;
     esac
 
-    # Refresh one healthy comparison at startup and at most every five minutes.
-    # Normal steady state remains probe-free between refreshes, while each
-    # event either gets a recent baseline or clearly starts without one.
+    # Refresh a complete healthy comparison when none exists or its monotonic
+    # age exceeds five minutes. A single TSV rename keeps metadata and rows
+    # synchronized, and failed captures leave any prior snapshot untouched.
     if [ "$upstream_baseline_ready" = "1" ] && ! upstream_baseline_is_fresh; then
         upstream_baseline_ready=0
     fi
@@ -3989,22 +4089,34 @@ while [ "$watch_stopping" = 0 ]; do
         && [ "$upstream_configured" = "1" ] \
         && [ "$dns_configured" = "1" ] && [ "$dns_upstream" -eq 0 ] \
         && [ "$http_path_ok" = "1" ]; then
+        upstream_baseline_rows_tmp="$WDIR/upstream.baseline.rows.tmp.$$"
         upstream_baseline_tmp="$WDIR/upstream.baseline.tsv.tmp.$$"
-        upstream_baseline_mono_tmp="$WDIR/upstream.baseline.mono.tmp.$$"
-        rm -f "$upstream_baseline_tmp" "$upstream_baseline_mono_tmp"
-        UPSTREAM_RECORD_FILE="$upstream_baseline_tmp"
+        rm -f "$upstream_baseline_rows_tmp" "$upstream_baseline_tmp"
+        saved_upstream_ok=$upstream_ok
+        saved_upstream_total=$upstream_total
+        saved_upstream_elapsed=$upstream_elapsed
+        saved_upstream_state=$upstream_state
+        saved_upstream_detail=$upstream_detail
+        saved_last_upstream_probe_mono=$last_upstream_probe_mono
+        saved_upstream_expected_targets=$upstream_expected_targets
+        saved_upstream_expected_target_count=$upstream_expected_target_count
+        saved_upstream_expected_probe_total=$upstream_expected_probe_total
+        UPSTREAM_RECORD_FILE="$upstream_baseline_rows_tmp"
         upstream_probe_once "baseline"
         UPSTREAM_RECORD_FILE=""
-        upstream_baseline_rows=0
-        [ ! -f "$upstream_baseline_tmp" ] || \
-            upstream_baseline_rows=$(awk 'END { print NR + 0 }' "$upstream_baseline_tmp" 2>/dev/null)
-        if [ "$upstream_total" -gt 0 ] \
-            && [ "$upstream_baseline_rows" -eq "$upstream_total" ]; then
+        upstream_baseline_expected_count=$upstream_expected_target_count
+        if [ "$upstream_baseline_expected_count" -gt 0 ] \
+            && [ -s "$upstream_baseline_rows_tmp" ]; then
             upstream_baseline_completed_mono=$(now_mono_int)
-            if printf '%s\n' "$upstream_baseline_completed_mono" \
-                > "$upstream_baseline_mono_tmp" 2>/dev/null \
-                && mv "$upstream_baseline_tmp" "$WDIR/upstream.baseline.tsv" 2>/dev/null \
-                && mv "$upstream_baseline_mono_tmp" "$WDIR/upstream.baseline.mono" 2>/dev/null; then
+            if {
+                printf 'meta\t\t%s\t%s\n' "$upstream_baseline_completed_mono" \
+                    "$upstream_baseline_expected_count"
+                cat "$upstream_baseline_rows_tmp"
+            } > "$upstream_baseline_tmp" 2>/dev/null \
+                && upstream_probe_capture_complete "$upstream_baseline_rows_tmp" \
+                    "$upstream_baseline_expected_count" "$upstream_expected_targets" \
+                    "$upstream_baseline_tmp" \
+                && mv "$upstream_baseline_tmp" "$WDIR/upstream.baseline.tsv" 2>/dev/null; then
                 upstream_baseline_ready=1
             else
                 upstream_baseline_ready=0
@@ -4012,7 +4124,16 @@ while [ "$watch_stopping" = 0 ]; do
         else
             upstream_baseline_ready=0
         fi
-        rm -f "$upstream_baseline_tmp" "$upstream_baseline_mono_tmp"
+        upstream_ok=$saved_upstream_ok
+        upstream_total=$saved_upstream_total
+        upstream_elapsed=$saved_upstream_elapsed
+        upstream_state=$saved_upstream_state
+        upstream_detail=$saved_upstream_detail
+        last_upstream_probe_mono=$saved_last_upstream_probe_mono
+        upstream_expected_targets=$saved_upstream_expected_targets
+        upstream_expected_target_count=$saved_upstream_expected_target_count
+        upstream_expected_probe_total=$saved_upstream_expected_probe_total
+        rm -f "$upstream_baseline_rows_tmp" "$upstream_baseline_tmp"
     fi
 
     if [ -n "$active_event" ]; then
