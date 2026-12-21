@@ -320,7 +320,7 @@ grep -q '^sample' "$ACTIVITY_WIFI_HISTORY" || {
     echo "FAIL: a successful empty Wi-Fi scan was not recorded" >&2
     exit 1
 }
-awk -F '\t' '$1=="sample" && $3==130 { found=($7==1) } END { exit !found }' \
+awk -F '\t' '$1=="sample" && $3==10130 { found=($7==1) } END { exit !found }' \
     "$ACTIVITY_WIFI_HISTORY" || {
     echo "FAIL: the first successful sample after Wi-Fi loss did not carry its gap" >&2
     cat "$ACTIVITY_WIFI_HISTORY" >&2
