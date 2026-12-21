@@ -159,7 +159,8 @@ function eventActivityDetails() {
   }
   const listRequest = requests.find(request => request.url.startsWith('/events?'));
   assert.ok(listRequest, 'event list request missing');
-  const events = ['E-old', 'E-recorded', 'E-unavailable', 'E-retry'].map(id => ({ id }));
+  const events = ['E-old', 'E-recorded', 'E-unavailable', 'E-retry',
+    'E-no-hook', 'E-unknown-hook'].map(id => ({ id }));
   respond(listRequest, { events });
   function button(index) { return body.children[index * 2].children[7].children[0]; }
   function content(index) { return body.children[index * 2 + 1].children[0].children[0]; }
@@ -251,14 +252,31 @@ function eventActivityDetails() {
   respond(eventRequests().at(-1), { meta: { truncated: true }, activity_devices: {
     state: 'unavailable', missing: true, stale: true, samples: [],
     lease_events: [], lease_events_missing: true, lease_events_truncated: true,
+    lease_capture_state: 'conflict', lease_capture_state_missing: false,
     wifi_station_events: [], wifi_station_events_missing: true,
     wifi_station_events_truncated: false
   } });
   for (const expected of ['记录不可用', '未取得可读', '过期', '截断',
     'DHCP 租约事件未能采集', 'DHCP 租约事件列表已截断',
+    '其他 DHCP hook 正在使用',
     'Wi‑Fi 关联记录', 'Wi‑Fi 关联数据未能完整采集']) {
     assert.ok(content(2).textContent.includes(expected), 'loss state omitted ' + expected);
   }
+  click(4);
+  respond(eventRequests().at(-1), { meta: {}, activity_devices: {
+    samples: [], lease_events: [], lease_events_missing: true,
+    lease_events_truncated: false, lease_capture_state: 'unavailable',
+    lease_capture_state_missing: false
+  } });
+  assert.match(content(4).textContent, /devmon 的 DHCP hook 未配置/);
+  assert.doesNotMatch(content(4).textContent, /此事件没有记录到 DHCP 租约变化/);
+  click(5);
+  respond(eventRequests().at(-1), { meta: {}, activity_devices: {
+    samples: [], lease_events: [], lease_events_missing: true,
+    lease_events_truncated: false, lease_capture_state: 'unknown',
+    lease_capture_state_missing: true
+  } });
+  assert.match(content(5).textContent, /DHCP hook 配置状态无法确认/);
   click(3);
   const failedRequest = eventRequests().at(-1);
   respond(failedRequest, { error: 'event-not-found' });

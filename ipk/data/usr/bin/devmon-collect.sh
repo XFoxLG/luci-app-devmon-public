@@ -1402,6 +1402,7 @@ publish_activity_wifi_sample() {
     activity_mono="$1"
     activity_epoch="$2"
     activity_last=$(cat "$ACTIVITY_WIFI_LAST" 2>/dev/null)
+    activity_wifi_pending_gap=0
     case "$activity_last" in ''|*[!0-9.]*) activity_last=0 ;; esac
     activity_due=$(awk -v now="$activity_mono" -v last="$activity_last" \
         'BEGIN { if (now - last >= 30 || now < last) print 1; else print 0 }')
@@ -1529,9 +1530,17 @@ publish_activity_wifi_sample() {
                 "$activity_wifi_dump"
             return 1
         }
+        printf '%s\n' "$activity_mono" > "$ACTIVITY_WIFI_LAST.tmp.$$" \
+            && mv "$ACTIVITY_WIFI_LAST.tmp.$$" "$ACTIVITY_WIFI_LAST" || {
+                rm -f "$ACTIVITY_WIFI_LAST.tmp.$$" "$activity_wifi_tmp" "$activity_wifi_raw" \
+                    "$activity_wifi_interfaces" "$activity_wifi_dump"
+                return 1
+            }
         rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
         return 0
     fi
+    [ ! -e "$ACTIVITY_WIFI_MISSING" ] || activity_wifi_pending_gap=1
+    activity_wifi_gap_before=$activity_wifi_pending_gap
     activity_wifi_mono=$(printf '%.3f' "$activity_mono")
     activity_wifi_station_count=$(wc -l < "$activity_wifi_raw") || {
         rm -f "$activity_wifi_tmp" "$activity_wifi_raw" "$activity_wifi_interfaces" \
@@ -1631,8 +1640,8 @@ publish_activity_wifi_sample() {
                 return 1
             }
         fi
-        printf 'sample\t1\t%s\t%s\t1\t%s\t0\n' "$activity_wifi_mono" "$activity_epoch" \
-            "$activity_wifi_station_count" || {
+        printf 'sample\t1\t%s\t%s\t1\t%s\t%s\n' "$activity_wifi_mono" "$activity_epoch" \
+            "$activity_wifi_station_count" "$activity_wifi_gap_before" || {
                 rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_backup" \
                     "$activity_wifi_raw" "$activity_wifi_interfaces" "$activity_wifi_dump"
                 return 1

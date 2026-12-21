@@ -1645,22 +1645,33 @@
     var rows = Array.isArray(activity.lease_events) ? activity.lease_events : [];
     var missing = activity.lease_events_missing === true;
     var truncated = activity.lease_events_truncated === true;
-    if (!rows.length && !missing && !truncated) { return; }
+    var captureState = activity.lease_capture_state || '';
+    var captureStateMissing = activity.lease_capture_state_missing === true;
+    var captureUnavailable = captureState === 'unavailable' ||
+      captureState === 'conflict' || captureState === 'unknown' || captureStateMissing;
+    if (!rows.length && !missing && !truncated && !captureState) { return; }
 
     var heading = document.createElement('h4');
     heading.textContent = 'DHCP 租约变化';
     container.appendChild(heading);
-    if (missing || truncated) {
+    if (missing || truncated || captureUnavailable) {
       var marker = document.createElement('p');
       marker.className = 'devmon-sub';
       marker.setAttribute('role', 'status');
       marker.setAttribute('aria-live', 'polite');
-      marker.textContent = (missing ? '部分 DHCP 租约事件未能采集。' : '') +
+      marker.textContent = (missing || captureUnavailable
+        ? '部分 DHCP 租约事件未能采集。' : '') +
+        (captureState === 'unavailable'
+          ? ' devmon 的 DHCP hook 未配置，租约事件采集未启用。' : '') +
+        (captureState === 'conflict'
+          ? ' 其他 DHCP hook 正在使用，devmon 无法确认完整租约事件。' : '') +
+        (captureState === 'unknown' || captureStateMissing
+          ? ' DHCP hook 配置状态无法确认。' : '') +
         (truncated ? ' DHCP 租约事件列表已截断。' : '');
       container.appendChild(marker);
     }
     if (!rows.length) {
-      if (!missing && !truncated) {
+      if (!missing && !truncated && !captureUnavailable) {
         var empty = document.createElement('p');
         empty.className = 'devmon-sub';
         empty.textContent = '此事件没有记录到 DHCP 租约变化。';

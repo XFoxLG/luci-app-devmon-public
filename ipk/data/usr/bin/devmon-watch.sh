@@ -2537,6 +2537,7 @@ activity_snapshot_take() {
     activity_now_mono=$(now_mono)
     activity_now=$(awk -v value="$activity_now_mono" 'BEGIN { printf "%.0f", value }')
     activity_device_snapshot_take "$activity_now_mono" "$activity_now"
+    activity_lease_capture_snapshot || :
     activity_lease_snapshot_take "$activity_now_mono"
     activity_wifi_snapshot_take "$activity_now_mono"
     activity_source_available=1
@@ -2659,6 +2660,22 @@ activity_lease_snapshot_take() {
     activity_lease_now="$1"
     activity_lease_file="$SPOOL/activity-leases.tsv"
     [ -d "$SPOOL" ] || return 0
+    if [ -e "$SPOOL/activity-leases.capture.missing" ]; then
+        printf '1\n' > "$SPOOL/activity-leases.missing"
+    else
+        activity_lease_capture_state=$(cat "$SPOOL/activity-leases.capture" 2>/dev/null)
+        case "$activity_lease_capture_state" in
+            configured)
+                ;;
+            unavailable|conflict|unknown|'')
+                printf '1\n' > "$SPOOL/activity-leases.missing"
+                ;;
+            *)
+                printf '1\n' > "$SPOOL/activity-leases.missing"
+                printf '1\n' > "$SPOOL/activity-leases.truncated"
+                ;;
+        esac
+    fi
     for activity_lease_flag in missing truncated; do
         if [ -r "$ACTIVITY_LEASE_SOURCE.$activity_lease_flag" ]; then
             activity_lease_loss=$(cat "$ACTIVITY_LEASE_SOURCE.$activity_lease_flag")
@@ -2763,6 +2780,37 @@ activity_lease_snapshot_take() {
             return 1
         }
     rm -f "$activity_lease_input"
+}
+
+activity_lease_capture_snapshot() {
+    if ! activity_lease_config=$("$UCI_CMD" -q show dhcp 2>/dev/null); then
+        activity_lease_capture_state="unknown"
+    else
+        activity_lease_hook=$(printf '%s\n' "$activity_lease_config" |
+            awk -F= '$1 ~ /\.dhcpscript$/ {
+                value = substr($0, index($0, "=") + 1)
+                gsub(/^'\''|'\''$/, "", value)
+                print value
+                exit
+            }')
+        if [ "$activity_lease_hook" = "/usr/bin/devmon-identity.sh" ]; then
+            activity_lease_capture_state="configured"
+        elif [ -n "$activity_lease_hook" ]; then
+            activity_lease_capture_state="conflict"
+        else
+            activity_lease_capture_state="unavailable"
+        fi
+    fi
+    unset activity_lease_config activity_lease_hook
+    activity_lease_capture_tmp="$SPOOL/activity-leases.capture.tmp.$$"
+    if ! printf '%s\n' "$activity_lease_capture_state" \
+        > "$activity_lease_capture_tmp" \
+        || ! chmod 600 "$activity_lease_capture_tmp" \
+        || ! mv "$activity_lease_capture_tmp" "$SPOOL/activity-leases.capture"; then
+        rm -f "$activity_lease_capture_tmp"
+        : > "$SPOOL/activity-leases.capture.missing"
+        return 1
+    fi
 }
 
 activity_wifi_snapshot_take() {
@@ -3260,7 +3308,8 @@ event_start() {
     : > "$SPOOL/activity.tsv"
     : > "$SPOOL/activity-devices.tsv"
     rm -f "$SPOOL/activity-leases.tsv" "$SPOOL/activity-leases.missing" \
-        "$SPOOL/activity-leases.truncated"
+        "$SPOOL/activity-leases.truncated" "$SPOOL/activity-leases.capture" \
+        "$SPOOL/activity-leases.capture.missing"
     rm -f "$SPOOL/activity-wifi.tsv" "$SPOOL/activity-wifi.missing" \
         "$SPOOL/activity-wifi.truncated" "$SPOOL/activity-wifi.cursor" \
         "$SPOOL/activity-wifi.cursor.tmp" "$SPOOL/activity-wifi.gap"
@@ -3349,6 +3398,8 @@ event_final_bytes() {
     [ -f "$SPOOL/activity-leases.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.tsv")))
     [ -f "$SPOOL/activity-leases.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.missing")))
     [ -f "$SPOOL/activity-leases.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.truncated")))
+    [ -f "$SPOOL/activity-leases.capture" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.capture")))
+    [ -f "$SPOOL/activity-leases.capture.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.capture.missing")))
     [ -f "$SPOOL/activity-wifi.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.tsv")))
     [ -f "$SPOOL/activity-wifi.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.missing")))
     [ -f "$SPOOL/activity-wifi.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.truncated")))

@@ -557,6 +557,26 @@ json = d.export_event(dir, 20000)
 assert(json:find('"kind":"observed"', 1, true)
     and not json:find('"kind":"leave"', 1, true),
     "an interval over 60 seconds inferred a station leave")
+write("activity-wifi.tsv",
+    "sample\t1\t-60000\t1700000030\tpre\t1\t0\n" ..
+    "station\t1\t-60000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t0\t1700000090\tduring\t1\t0\n" ..
+    "station\t1\t0\t1700000090\tduring\twlan0\t02:11:22:33:44:56\t5\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"kind":"join"', 1, true)
+    and json:find('"kind":"leave"', 1, true),
+    "a regular 60-second Wi-Fi cadence was not compared")
+write("activity-wifi.tsv",
+    "sample\t1\t-60000\t1700000030\tpre\t1\t0\n" ..
+    "station\t1\t-60000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t0\t1700000090\tduring\t1\t1\n" ..
+    "station\t1\t0\t1700000090\tduring\twlan0\t02:11:22:33:44:56\t5\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"gap_before":true', 1, true)
+    and json:find('"kind":"observed"', 1, true)
+    and not json:find('"kind":"join"', 1, true)
+    and not json:find('"kind":"leave"', 1, true),
+    "a sample after a known Wi-Fi gap inferred join or leave")
 write("activity-wifi.missing", "1\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"wifi_station_events_missing":true', 1, true),
@@ -572,11 +592,30 @@ assert(json:find('"wifi_station_events_available":true', 1, true)
 write("activity-leases.missing", "1\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"lease_events_missing":true', 1, true), "DHCP capture loss was hidden")
+write("activity-leases.capture", "configured\n")
+write("activity-leases.capture.missing", "")
+json = d.export_event(dir, 20000)
+assert(json:find('"lease_capture_state":"configured"', 1, true)
+    and json:find('"lease_capture_state_missing":false', 1, true),
+    "configured DHCP capture state was not exported")
+write("activity-leases.capture", "conflict\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"lease_capture_state":"conflict"', 1, true),
+    "DHCP hook conflict state was not exported")
+write("activity-leases.capture", "unexpected-state\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"lease_capture_state":"unknown"', 1, true)
+    and json:find('"lease_capture_state_missing":true', 1, true),
+    "invalid DHCP capture state was presented as verified")
 os.remove(dir .. "/activity-leases.tsv")
 os.remove(dir .. "/activity-leases.missing")
+os.remove(dir .. "/activity-leases.capture")
+os.remove(dir .. "/activity-leases.capture.missing")
 json = d.export_event(dir, 20000)
 assert(json:find('"lease_events":[]', 1, true)
     and json:find('"lease_events_missing":false', 1, true)
+    and json:find('"lease_capture_state":""', 1, true)
+    and json:find('"lease_capture_state_missing":false', 1, true)
     and json:find('"seq":206', 1, true), "old device activity exports were broken by lease evidence")
 
 write("activity-devices.tsv",

@@ -1031,6 +1031,15 @@ local function read_activity_leases(dir)
     local rows = {}
     local truncated = #lines > 128
         or #M.read_lines(dir .. "/activity-leases.truncated", 1) > 0
+    local capture_state_lines = M.read_lines(dir .. "/activity-leases.capture", 1)
+    local capture_state = capture_state_lines[1]
+    local capture_missing = #M.read_lines(dir .. "/activity-leases.capture.missing", 1) > 0
+    if capture_state ~= nil and capture_state ~= "configured"
+        and capture_state ~= "unavailable" and capture_state ~= "conflict"
+        and capture_state ~= "unknown" then
+        capture_state = "unknown"
+        capture_missing = true
+    end
     for index, line in ipairs(lines) do
         local fields = M.split_tsv(line)
         local offset = probe_integer(fields[3], -600000, 86400000)
@@ -1063,7 +1072,8 @@ local function read_activity_leases(dir)
             truncated = true
         end
     end
-    return rows, truncated, #M.read_lines(dir .. "/activity-leases.missing", 1) > 0
+    return rows, truncated, #M.read_lines(dir .. "/activity-leases.missing", 1) > 0,
+        capture_state, capture_missing
 end
 
 local function read_activity_wifi(dir)
@@ -1335,7 +1345,8 @@ function M.export_event(dir, max_bytes)
         activity_stale, activity_missing = read_activity(dir)
     local activity_devices, activity_devices_available, activity_devices_truncated,
         activity_devices_stale, activity_devices_missing = read_activity_devices(dir)
-    local activity_leases, activity_leases_truncated, activity_leases_missing = read_activity_leases(dir)
+    local activity_leases, activity_leases_truncated, activity_leases_missing,
+        activity_lease_capture, activity_lease_capture_missing = read_activity_leases(dir)
     local activity_wifi, activity_wifi_available, activity_wifi_truncated,
         activity_wifi_missing, activity_wifi_samples = read_activity_wifi(dir)
     local portal_stage, portal_state, portal_kind, portal_code, portal_location = "", "", "", 0, ""
@@ -1411,6 +1422,9 @@ function M.export_event(dir, max_bytes)
             ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]" ..
             ',"lease_events_missing":' .. (activity_leases_missing and "true" or "false") ..
             ',"lease_events_truncated":' .. (activity_leases_truncated and "true" or "false") ..
+            ',"lease_capture_state":"' .. M.json_escape(activity_lease_capture or "") .. '"' ..
+            ',"lease_capture_state_missing":' ..
+                (activity_lease_capture_missing and "true" or "false") ..
             ',"lease_events":[' .. table.concat(activity_leases, ",") .. "]"
         if activity_wifi_available or activity_wifi_missing or activity_wifi_truncated
             or #activity_wifi > 0 or #activity_wifi_samples > 0 then

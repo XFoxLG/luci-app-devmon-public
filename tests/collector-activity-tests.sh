@@ -36,6 +36,8 @@ IW_CMD="$WORK/iw"
 IWCONFIG_CMD="$WORK/iwconfig"
 WIFI_TIMEOUT_CMD="$WORK/timeout"
 WIRELESS_ROOT="$WORK/sys/class/net"
+interval=30
+effective_interval=30
 mkdir -p "$WIRELESS_ROOT/wlan0/wireless" "$WIRELESS_ROOT/wlan0/phy80211"
 DEVMON_TEST_IW_CALLS="$WORK/iw.calls"
 : > "$DEVMON_TEST_IW_CALLS"
@@ -155,6 +157,59 @@ grep -q $'^station\t1\t10000.000\t1700000000\twlan0\t02:00:00:10:00:11\t80$' \
     "$ACTIVITY_WIFI_HISTORY"
 grep -q $'^station\t1\t10040.000\t1700000040\twlan0\t02:00:00:10:00:10\t35$' \
     "$ACTIVITY_WIFI_HISTORY"
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==10040 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+[ "$wifi_gap" = 0 ] || {
+    echo "FAIL: uninterrupted 30-second cadence was marked as a gap" >&2
+    exit 1
+}
+
+effective_interval=60
+interval=60
+ACTIVITY_WIFI_LAST="$WORK/wifi-60s.sampled"
+ACTIVITY_WIFI_HISTORY="$WORK/wifi-60s.tsv"
+ACTIVITY_WIFI_MISSING="$WORK/wifi-60s.missing"
+cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
+Station 02:00:00:10:00:10 (on wlan0)
+	inactive time:	25 ms
+EOF
+publish_activity_wifi_sample 20000 1700001000
+cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
+Station 02:00:00:10:00:11 (on wlan0)
+	inactive time:	5 ms
+EOF
+publish_activity_wifi_sample 20060 1700001060
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==60000 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+[ "$wifi_gap" = 0 ] || {
+    echo "FAIL: uninterrupted 60-second cadence was marked as a gap" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
+
+ACTIVITY_WIFI_LAST="$WORK/wifi-missed.sampled"
+ACTIVITY_WIFI_HISTORY="$WORK/wifi-missed.tsv"
+ACTIVITY_WIFI_MISSING="$WORK/wifi-missed.missing"
+effective_interval=30
+interval=30
+cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
+Station 02:00:00:10:00:10 (on wlan0)
+	inactive time:	25 ms
+EOF
+publish_activity_wifi_sample 30000 1700002000
+printf '1\n' > "$ACTIVITY_WIFI_MISSING"
+cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
+Station 02:00:00:10:00:11 (on wlan0)
+	inactive time:	5 ms
+EOF
+publish_activity_wifi_sample 30060 1700002060
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==60000 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+[ "$wifi_gap" = 1 ] || {
+    echo "FAIL: a missed expected Wi-Fi sample did not mark the next sample as a gap" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
+ACTIVITY_WIFI_LAST="$WORK/activity-wifi.sampled"
+ACTIVITY_WIFI_HISTORY="$WORK/activity-wifi.tsv"
+ACTIVITY_WIFI_MISSING="$WORK/activity-wifi.missing"
 
 cp "$ACTIVITY_WIFI_HISTORY" "$WORK/wifi-before-write-failure.tsv"
 cp "$ACTIVITY_WIFI_LAST" "$WORK/wifi-last-before-write-failure"
@@ -263,6 +318,12 @@ publish_activity_wifi_sample 10130 1700000130
 publish_activity_wifi_sample 10160 1700000160
 grep -q '^sample' "$ACTIVITY_WIFI_HISTORY" || {
     echo "FAIL: a successful empty Wi-Fi scan was not recorded" >&2
+    exit 1
+}
+awk -F '\t' '$1=="sample" && $3==130 { found=($7==1) } END { exit !found }' \
+    "$ACTIVITY_WIFI_HISTORY" || {
+    echo "FAIL: the first successful sample after Wi-Fi loss did not carry its gap" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
     exit 1
 }
 

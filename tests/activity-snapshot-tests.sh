@@ -7,7 +7,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
 sed -n \
-    '/^activity_snapshot_take()/,/^}/p; /^activity_device_snapshot_take()/,/^}/p; /^activity_lease_snapshot_take()/,/^}/p; /^activity_wifi_snapshot_take()/,/^}/p; /^event_start()/,/^}/p; /^event_close()/,/^}/p' \
+    '/^activity_snapshot_take()/,/^}/p; /^activity_device_snapshot_take()/,/^}/p; /^activity_lease_snapshot_take()/,/^}/p; /^activity_lease_capture_snapshot()/,/^}/p; /^activity_wifi_snapshot_take()/,/^}/p; /^event_start()/,/^}/p; /^event_close()/,/^}/p' \
     "$WATCH" > "$WORK/activity-functions.sh"
 [ -s "$WORK/activity-functions.sh" ] || {
     echo "FAIL: could not extract watcher activity snapshot functions" >&2
@@ -21,6 +21,8 @@ ACTIVITY_DEVICE_SOURCE="$WORK/activity-devices.tsv"
 ACTIVITY_DEVICE_PREVIOUS="$WORK/activity-devices.previous.tsv"
 ACTIVITY_LEASE_SOURCE="$WORK/activity-leases.tsv"
 ACTIVITY_WIFI_SOURCE="$WORK/activity-wifi.tsv"
+ACTIVITY_TEST_UCI_CONFIG="$WORK/uci-dhcp.conf"
+ACTIVITY_TEST_UCI_MODE=success
 ACTIVITY_TEST_BOOT=01234567-89ab-cdef
 ACTIVITY_TEST_NOW=1040
 event_started_mono=1015
@@ -28,6 +30,21 @@ state_since_mono=0
 state=outage
 now_mono() { printf '%s' "$ACTIVITY_TEST_NOW"; }
 now_mono_int() { awk -v mono="$ACTIVITY_TEST_NOW" 'BEGIN { printf "%d", mono }'; }
+UCI_CMD="$WORK/uci"
+cat > "$UCI_CMD" <<'EOF'
+#!/bin/sh
+if [ "${ACTIVITY_TEST_UCI_MODE:-success}" = "unreadable" ]; then
+    exit 1
+fi
+if [ "${2:-}" = "show" ]; then
+    cat "$ACTIVITY_TEST_UCI_CONFIG"
+    exit $?
+fi
+exit 2
+EOF
+chmod +x "$UCI_CMD"
+printf "dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'\n" \
+    > "$ACTIVITY_TEST_UCI_CONFIG"
 mkdir -p "$SPOOL"
 
 write_device_sample() {
@@ -241,6 +258,39 @@ reset_spool
 activity_snapshot_take
 [ ! -f "$SPOOL/activity-leases.missing" ] || {
     echo "FAIL: old events without a DHCP queue were marked missing" >&2; exit 1
+}
+
+reset_spool
+activity_snapshot_take
+[ "$(cat "$SPOOL/activity-leases.capture")" = configured ] \
+    && [ ! -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: configured DHCP hook was reported missing" >&2
+    exit 1
+}
+printf "dhcp.@dnsmasq[0].dhcpscript='/usr/bin/other-hook.sh'\n" \
+    > "$ACTIVITY_TEST_UCI_CONFIG"
+activity_snapshot_take
+[ "$(cat "$SPOOL/activity-leases.capture")" = conflict ] \
+    && [ -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: another DHCP hook was presented as complete capture" >&2
+    exit 1
+}
+reset_spool
+printf 'dhcp.@dnsmasq[0]=cfg0123\n' > "$ACTIVITY_TEST_UCI_CONFIG"
+activity_snapshot_take
+[ "$(cat "$SPOOL/activity-leases.capture")" = unavailable ] \
+    && [ -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: an absent DHCP hook was reported as available" >&2
+    exit 1
+}
+reset_spool
+ACTIVITY_TEST_UCI_MODE=unreadable
+activity_snapshot_take
+ACTIVITY_TEST_UCI_MODE=success
+[ "$(cat "$SPOOL/activity-leases.capture")" = unknown ] \
+    && [ -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: unreadable DHCP configuration was presented as verified" >&2
+    exit 1
 }
 
 reset_spool
