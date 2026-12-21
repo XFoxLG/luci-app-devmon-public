@@ -1401,9 +1401,36 @@ publish_activity_device_sample() {
 publish_activity_wifi_sample() {
     activity_mono="$1"
     activity_epoch="$2"
-    activity_last=$(cat "$ACTIVITY_WIFI_LAST" 2>/dev/null)
+    activity_last=0
+    activity_wifi_previous_period=0
     activity_wifi_pending_gap=0
+    if [ -f "$ACTIVITY_WIFI_LAST" ]; then
+        read -r activity_last activity_wifi_previous_period < "$ACTIVITY_WIFI_LAST" || return 1
+        [ -n "$activity_wifi_previous_period" ] || activity_wifi_pending_gap=1
+    fi
     case "$activity_last" in ''|*[!0-9.]*) activity_last=0 ;; esac
+    case "$activity_wifi_previous_period" in
+        '') activity_wifi_pending_gap=1; activity_wifi_previous_period=0 ;;
+        *[!0-9]*) return 1 ;;
+        *) [ "$activity_wifi_previous_period" -le 360 ] || return 1 ;;
+    esac
+    activity_wifi_period=${effective_interval:-${interval:-3}}
+    case "$activity_wifi_period" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$activity_wifi_period" -ge 1 ] && [ "$activity_wifi_period" -le 360 ] || return 1
+    if [ "$activity_wifi_period" -le 30 ]; then
+        activity_wifi_expected_period=$(((30 + activity_wifi_period - 1) / activity_wifi_period \
+            * activity_wifi_period))
+    else
+        activity_wifi_expected_period=$activity_wifi_period
+    fi
+    if [ "$activity_wifi_previous_period" -gt 0 ]; then
+        activity_wifi_gap_threshold=$((activity_wifi_previous_period \
+            + activity_wifi_expected_period))
+        activity_wifi_gap_due=$(awk -v now="$activity_mono" -v last="$activity_last" \
+            -v threshold="$activity_wifi_gap_threshold" \
+            'BEGIN { if (now < last || now - last >= threshold) print 1; else print 0 }')
+        [ "$activity_wifi_gap_due" = "1" ] && activity_wifi_pending_gap=1
+    fi
     activity_due=$(awk -v now="$activity_mono" -v last="$activity_last" \
         'BEGIN { if (now - last >= 30 || now < last) print 1; else print 0 }')
     [ "$activity_due" = "1" ] || return 0
@@ -1515,7 +1542,8 @@ publish_activity_wifi_sample() {
                     "$activity_wifi_dump"
                 return 1
             }
-            printf '%s\n' "$activity_mono" > "$ACTIVITY_WIFI_LAST.tmp.$$" \
+            printf '%s %s\n' "$activity_mono" "$activity_wifi_expected_period" \
+                > "$ACTIVITY_WIFI_LAST.tmp.$$" \
                 && mv "$ACTIVITY_WIFI_LAST.tmp.$$" "$ACTIVITY_WIFI_LAST" || {
                     rm -f "$ACTIVITY_WIFI_LAST.tmp.$$" "$activity_wifi_tmp" "$activity_wifi_raw" \
                         "$activity_wifi_interfaces" "$activity_wifi_dump"
@@ -1530,7 +1558,8 @@ publish_activity_wifi_sample() {
                 "$activity_wifi_dump"
             return 1
         }
-        printf '%s\n' "$activity_mono" > "$ACTIVITY_WIFI_LAST.tmp.$$" \
+        printf '%s %s\n' "$activity_mono" "$activity_wifi_expected_period" \
+            > "$ACTIVITY_WIFI_LAST.tmp.$$" \
             && mv "$ACTIVITY_WIFI_LAST.tmp.$$" "$ACTIVITY_WIFI_LAST" || {
                 rm -f "$ACTIVITY_WIFI_LAST.tmp.$$" "$activity_wifi_tmp" "$activity_wifi_raw" \
                     "$activity_wifi_interfaces" "$activity_wifi_dump"
@@ -1568,7 +1597,7 @@ publish_activity_wifi_sample() {
             return 1
         }
     fi
-    if ! printf '%s\n' "$activity_mono" > "$activity_wifi_last_tmp"; then
+    if ! printf '%s %s\n' "$activity_mono" "$activity_wifi_expected_period" > "$activity_wifi_last_tmp"; then
         rm -f "$activity_wifi_tmp" "$activity_wifi_last_tmp" "$activity_wifi_last_backup" \
             "$activity_wifi_raw" \
             "$activity_wifi_interfaces" "$activity_wifi_dump"

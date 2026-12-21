@@ -213,6 +213,61 @@ wifi_gap=$(awk -F '\t' '$1=="sample" && $3==20060 { print $7 }' "$ACTIVITY_WIFI_
     cat "$ACTIVITY_WIFI_HISTORY" >&2
     exit 1
 }
+grep -q '^20060 60$' "$ACTIVITY_WIFI_LAST" || {
+    echo "FAIL: the last Wi-Fi sample did not retain its effective cadence" >&2
+    cat "$ACTIVITY_WIFI_LAST" >&2
+    exit 1
+}
+
+ACTIVITY_WIFI_LAST="$WORK/wifi-skipped-round.sampled"
+ACTIVITY_WIFI_HISTORY="$WORK/wifi-skipped-round.tsv"
+ACTIVITY_WIFI_MISSING="$WORK/wifi-skipped-round.missing"
+effective_interval=30
+cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
+Station 02:00:00:10:00:10 (on wlan0)
+	inactive time:	25 ms
+EOF
+expect_success "initial Wi-Fi sample before skipped collector round" \
+    publish_activity_wifi_sample 30000 1700002000
+cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
+Station 02:00:00:10:00:11 (on wlan0)
+	inactive time:	5 ms
+EOF
+expect_success "Wi-Fi sample after skipped collector round" \
+    publish_activity_wifi_sample 30060 1700002060
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==30060 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+[ "$wifi_gap" = 1 ] || {
+    echo "FAIL: a skipped 30-second collector round did not mark the later sample as a gap" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
+
+ACTIVITY_WIFI_LAST="$WORK/wifi-adaptive.sampled"
+ACTIVITY_WIFI_HISTORY="$WORK/wifi-adaptive.tsv"
+ACTIVITY_WIFI_MISSING="$WORK/wifi-adaptive.missing"
+effective_interval=25
+expect_success "initial Wi-Fi sample before adaptive cadence" \
+    publish_activity_wifi_sample 40000 1700003000
+expect_success "regular Wi-Fi sample on adaptive cadence" \
+    publish_activity_wifi_sample 40050 1700003050
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==40050 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+[ "$wifi_gap" = 0 ] || {
+    echo "FAIL: a regular adaptive Wi-Fi cadence was marked as a gap" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
+cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
+Station 02:00:00:10:00:12 (on wlan0)
+	inactive time:	5 ms
+EOF
+expect_success "Wi-Fi sample after a skipped adaptive round" \
+    publish_activity_wifi_sample 40150 1700003150
+wifi_gap=$(awk -F '\t' '$1=="sample" && $3==40150 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
+[ "$wifi_gap" = 1 ] || {
+    echo "FAIL: a skipped adaptive Wi-Fi opportunity did not mark the next sample as a gap" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
 
 ACTIVITY_WIFI_LAST="$WORK/wifi-missed.sampled"
 ACTIVITY_WIFI_HISTORY="$WORK/wifi-missed.tsv"
