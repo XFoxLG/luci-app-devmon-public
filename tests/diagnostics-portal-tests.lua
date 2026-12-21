@@ -772,7 +772,9 @@ for sequence = 1, 128 do
 end
 write("probe-dns.tsv", "")
 write("probe-http.tsv", table.concat(exact_limit_rows))
-json = d.export_event(dir, 32768)
+-- Keep the event-export budget above the fixture size so this assertion
+-- isolates the probe reader's 128-row limit.
+json = d.export_event(dir, 100000)
 assert(json:find('"seq":1,', 1, true) and json:find('"seq":2,', 1, true)
     and json:find('"seq":128,', 1, true),
     "an exact-limit probe file lost its first, second, or last row")
@@ -782,7 +784,7 @@ assert(json:find('"probe_truncated":false', 1, true),
 exact_limit_rows[#exact_limit_rows + 1] = probe(129, 129, 0, "http", 1, 0,
     204, "http-response", "-", "-", "-", "-", "-", "-", 129, "recovering")
 write("probe-http.tsv", table.concat(exact_limit_rows))
-json = d.export_event(dir, 32768)
+json = d.export_event(dir, 100000)
 assert(not json:find('"seq":1,', 1, true) and json:find('"seq":2,', 1, true)
     and json:find('"seq":129,', 1, true),
     "a 129-row probe file did not discard only its oldest row")
