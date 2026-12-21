@@ -106,6 +106,10 @@ STUB
 # fake uci: fast state machine (confirm_fail=1, recover_ok=1, tail=0)
 cat > "$BIN/uci" <<'STUB'
 #!/bin/sh
+if [ "${2:-}" = show ] && [ "${3:-}" = dhcp ]; then
+    printf "dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'\n"
+    exit 0
+fi
 key="$3"
 fingerprint_file=""
 case "$key" in
