@@ -798,6 +798,23 @@ upstream_probe_once() {
     return 0
 }
 
+upstream_baseline_is_fresh() {
+    [ -s "$WDIR/upstream.baseline.tsv" ] || return 1
+    [ -r "$WDIR/upstream.baseline.mono" ] || return 1
+    upstream_baseline_saved_mono=$(cat "$WDIR/upstream.baseline.mono" 2>/dev/null)
+    case "$upstream_baseline_saved_mono" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    upstream_baseline_now_mono=$(now_mono_int)
+    case "$upstream_baseline_now_mono" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    awk -v now="$upstream_baseline_now_mono" \
+        -v saved="$upstream_baseline_saved_mono" \
+        -v max_age="$UPSTREAM_BASELINE_MAX_AGE" \
+        'BEGIN { age = now - saved; exit !(age >= 0 && age <= max_age) }'
+}
+
 # Network-portal evidence is deliberately a low-frequency, read-only probe.
 # It runs only when an outage event opens, periodically while the incident is
 # active, and once after recovery. It never sends credentials, follows a login
@@ -1441,6 +1458,7 @@ dns_timeout=$(clamp_int "$(cfg_get dns_timeout 5)" 1 15)
 portal_timeout=$(clamp_int "$(cfg_get portal_probe_timeout 2)" 1 8)
 portal_recheck_seconds=$(clamp_int "$(cfg_get portal_recheck_seconds 60)" 30 600)
 upstream_probe_timeout=$(clamp_int "$(cfg_get upstream_probe_timeout 1)" 1 3)
+UPSTREAM_BASELINE_MAX_AGE=300
 ram_bytes=$(clamp_int "$(cfg_get ram_history_bytes 524288)" 65536 2097152)
 ram_seconds=$(clamp_int "$(cfg_get ram_history_seconds 600)" 60 3600)
 event_max=$(clamp_int "$(cfg_get event_max_bytes 262144)" 32768 1048576)
@@ -3317,12 +3335,12 @@ event_start() {
         "$SPOOL/activity.missing" "$SPOOL/activity.stale" "$SPOOL/activity.truncated" \
         "$SPOOL/activity-devices.missing" "$SPOOL/activity-devices.stale" \
         "$SPOOL/activity-devices.truncated"
-    # Keep the one-time healthy baseline as the first rows, then append this
-    # event's start/during/recovering probes. If the router booted into an
-    # outage, there is no baseline and the event honestly says so.
-    if [ -s "$WDIR/upstream.baseline.tsv" ]; then
+    # Keep only a recent healthy comparison before this event. A baseline from
+    # an earlier normal period must not be presented as the pre-event path.
+    if [ "$upstream_baseline_ready" = "1" ] && upstream_baseline_is_fresh; then
         cp "$WDIR/upstream.baseline.tsv" "$SPOOL/upstream.tsv" 2>/dev/null
     else
+        upstream_baseline_ready=0
         : > "$SPOOL/upstream.tsv"
     fi
     {
@@ -3959,23 +3977,42 @@ while [ "$watch_stopping" = 0 ]; do
             ;;
     esac
 
-    # One startup baseline after every health layer agrees. This is the only
-    # upstream request in a normal steady state; the result is copied into the
-    # next evidence event so "node silent during outage" can be compared with
-    # "node was silent/alive at a recent healthy time".
+    # Refresh one healthy comparison at startup and at most every five minutes.
+    # Normal steady state remains probe-free between refreshes, while each
+    # event either gets a recent baseline or clearly starts without one.
+    if [ "$upstream_baseline_ready" = "1" ] && ! upstream_baseline_is_fresh; then
+        upstream_baseline_ready=0
+    fi
     if [ "$upstream_baseline_ready" = "0" ] && [ -z "$active_event" ] \
         && [ "$state" = "normal" ] && [ "$CAP_PING" = "1" ] \
         && [ "$pub_oks" -ge "$recover_ok_n" ] && [ "$wan_oks" -ge "$recover_ok_n" ] \
         && [ "$upstream_configured" = "1" ] \
         && [ "$dns_configured" = "1" ] && [ "$dns_upstream" -eq 0 ] \
         && [ "$http_path_ok" = "1" ]; then
-        # A service restart keeps /tmp across restarts; truncate first so a
-        # fixed/rounding-changed baseline cannot mix with the old one.
-        : > "$WDIR/upstream.baseline.tsv"
-        UPSTREAM_RECORD_FILE="$WDIR/upstream.baseline.tsv"
+        upstream_baseline_tmp="$WDIR/upstream.baseline.tsv.tmp.$$"
+        upstream_baseline_mono_tmp="$WDIR/upstream.baseline.mono.tmp.$$"
+        rm -f "$upstream_baseline_tmp" "$upstream_baseline_mono_tmp"
+        UPSTREAM_RECORD_FILE="$upstream_baseline_tmp"
         upstream_probe_once "baseline"
         UPSTREAM_RECORD_FILE=""
-        upstream_baseline_ready=1
+        upstream_baseline_rows=0
+        [ ! -f "$upstream_baseline_tmp" ] || \
+            upstream_baseline_rows=$(awk 'END { print NR + 0 }' "$upstream_baseline_tmp" 2>/dev/null)
+        if [ "$upstream_total" -gt 0 ] \
+            && [ "$upstream_baseline_rows" -eq "$upstream_total" ]; then
+            upstream_baseline_completed_mono=$(now_mono_int)
+            if printf '%s\n' "$upstream_baseline_completed_mono" \
+                > "$upstream_baseline_mono_tmp" 2>/dev/null \
+                && mv "$upstream_baseline_tmp" "$WDIR/upstream.baseline.tsv" 2>/dev/null \
+                && mv "$upstream_baseline_mono_tmp" "$WDIR/upstream.baseline.mono" 2>/dev/null; then
+                upstream_baseline_ready=1
+            else
+                upstream_baseline_ready=0
+            fi
+        else
+            upstream_baseline_ready=0
+        fi
+        rm -f "$upstream_baseline_tmp" "$upstream_baseline_mono_tmp"
     fi
 
     if [ -n "$active_event" ]; then

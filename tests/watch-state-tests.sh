@@ -15,8 +15,8 @@
 #   5. fractional ping RTTs: pub.rtt_max_ms stays an integer in status.json and
 #      the http worker stamps a growing seq (BusyBox printf "%d" used to abort
 #      with "invalid number" on a float / on a missing argument)
-#   6. upstream-node evidence: one baseline probe in normal state, the same
-#      targets at event start/recheck, and no new probe in pub-only loss
+#   6. upstream-node evidence: bounded healthy baseline refresh, stale baseline
+#      exclusion, event start/recheck, and no probe in pub-only loss
 #   7. an ICMP-only failure inside the recovery tail must not bounce the
 #      state back to outage (only business-layer consensus may re-open it)
 #   8. IP still reachable during DNS/domain failure; all-path loss; IP recovery
@@ -841,6 +841,7 @@ after_baseline=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
     fail "normal steady state repeated the upstream baseline ($baseline_probes -> $after_baseline)"
 # A real break requires HTTP/DNS failing too; pub-only loss stays normal.
 # Replace the worker results and flip ping, since these workers are disabled.
+printf '0\n' > "$WD_S6/upstream.baseline.mono"
 write_results "$WD_S6" 0 1 2 0
 printf 'fail\n' > "$WD_S6/ping.state"
 # Wait for the confirmed outage, not just suspect: a suspect window can close
@@ -860,6 +861,10 @@ if [ ! -s "$UPSTREAM_TSV" ]; then
     UPSTREAM_TSV=$(ls -1 "$WD_S6"/overflow/*/upstream.tsv 2>/dev/null | head -n1)
 fi
 [ -n "$UPSTREAM_TSV" ] && [ -s "$UPSTREAM_TSV" ] || fail "event produced no upstream rows"
+baseline_event_rows=$(awk -F '\t' '$2 == "baseline" { n++ } END { print n + 0 }' \
+    "$WD_S6/spool/upstream.tsv" 2>/dev/null)
+[ "${baseline_event_rows:-0}" -eq 0 ] || \
+    fail "stale healthy upstream baseline was copied into the event"
 grep -q 'start' "$UPSTREAM_TSV" 2>/dev/null || fail "event start stage missing"
 grep -q '192.0.2.1' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the live gateway"
 grep -q '192.0.2.2' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the fixed upstream target"
@@ -868,9 +873,24 @@ positive_rtts=$(awk -F'\t' '$6 == "ok" && $7 + 0 > 0 { n++ } END { print n + 0 }
     "$UPSTREAM_TSV" 2>/dev/null)
 [ "${positive_rtts:-0}" -eq "${ok_rows:-0}" ] || \
     fail "event RTT collapsed to 0 (rounded=$positive_rtts of $ok_rows)"
+probes_before_refresh=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 printf 'ok\n' > "$WD_S6/ping.state"
 write_results "$WD_S6" 2 0 3 1
 wait_state "$WD_S6" normal 40 || fail "did not return to normal within 40s (got '$(state_of "$WD_S6")')"
+waited=0
+while [ "$waited" -lt 30 ]; do
+    [ "$(cat "$WD_S6/upstream.baseline.mono" 2>/dev/null)" != "0" ] && break
+    sleep 1
+    waited=$((waited + 1))
+done
+[ "$(cat "$WD_S6/upstream.baseline.mono" 2>/dev/null)" != "0" ] || \
+    fail "healthy state did not refresh the stale upstream baseline"
+refreshed_rows=$(wc -l < "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+[ "$refreshed_rows" -eq 3 ] || \
+    fail "refreshed upstream baseline expected 3 targets, got '${refreshed_rows:-<empty>}'"
+refreshed_probes=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
+[ "$refreshed_probes" -gt "$probes_before_refresh" ] || \
+    fail "healthy stale-baseline refresh did not probe the configured target"
 stop_watch
 # event_close moves the whole spool into overflow when there is no Lua
 # exporter; resolve the path again instead of grepping the moved-away file.
@@ -879,7 +899,7 @@ if [ ! -s "$UPSTREAM_TSV" ]; then
 fi
 grep -q 'recovering' "$UPSTREAM_TSV" 2>/dev/null || \
     fail "recovery did not record an upstream round before closing"
-finish "upstream evidence is bounded and event-scoped"
+finish "upstream baseline freshness is bounded and event-scoped"
 
 begin "recovering must not bounce back to outage on an ICMP-only failure"
 # The old `recovering` branch bounced back on `pub_fails >= 1`, so an
