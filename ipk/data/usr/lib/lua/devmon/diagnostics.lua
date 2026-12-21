@@ -1461,6 +1461,78 @@ function M.export_event(dir, max_bytes)
         truncated = true
         json = assemble()
     end
+    if #json > max_bytes and #snaps > 0 then
+        local required_lines, counter_lines, station_lines = {}, {}, {}
+        local required_seen, counter_seen, station_seen = {}, {}, {}
+        local function add_snapshot_line(lines, seen, line)
+            if not seen[line] then
+                seen[line] = true
+                lines[#lines + 1] = line
+            end
+        end
+        for _, snapshot in ipairs(snaps) do
+            for line in tostring(snapshot):gmatch("[^\r\n]+") do
+                if line:match("^wan%-capture")
+                    or line:match("^scope\t")
+                    or line:match("^duration_s=")
+                    or line:match("^exit_code=")
+                    or line:match("^packets_[a-z_]+=")
+                    or line:match("^meta\tfingerprint%-summary\t")
+                    or line:match("^cache\t")
+                    or line:match("^ua2f\t")
+                    or line:match("^http\t")
+                    or line:match("^ttl\t")
+                    or line:match("^offload\t")
+                    or line:match("^conntrack%-sources\t")
+                    or line:match("^tcp%-state\t")
+                    or line:match("^wifi\taggregate\t")
+                    or line:match("^wifi%-set\taggregate\t")
+                    or line:match("^station%-changes\t") then
+                    add_snapshot_line(required_lines, required_seen, line)
+                elseif line:match("^wifi%-station\t")
+                    or line:match("^station%-join\t")
+                    or line:match("^station%-leave\t") then
+                    add_snapshot_line(station_lines, station_seen, line)
+                elseif line:match("^net%-counter\t")
+                    or line:match("^softnet\taggregate\t")
+                    or line:match("^arp\taggregate\t")
+                    or line:match("^fdb\taggregate\t")
+                    or line:match("^delta\taggregate\t") then
+                    add_snapshot_line(counter_lines, counter_seen, line)
+                end
+            end
+        end
+        local function rebuild_compact_snapshot(include_counters, station_start)
+            local compact_lines = {}
+            for _, line in ipairs(required_lines) do
+                compact_lines[#compact_lines + 1] = line
+            end
+            if include_counters then
+                for _, line in ipairs(counter_lines) do
+                    compact_lines[#compact_lines + 1] = line
+                end
+            end
+            for index = station_start, #station_lines do
+                compact_lines[#compact_lines + 1] = station_lines[index]
+            end
+            snaps = { table.concat(compact_lines, "\n") }
+            truncated = true
+            json = assemble()
+        end
+
+        if #required_lines + #counter_lines + #station_lines > 0 then
+            rebuild_compact_snapshot(true, 1)
+            if #json > max_bytes and #counter_lines > 0 then
+                rebuild_compact_snapshot(false, 1)
+            end
+            local station_start = 1
+            while #json > max_bytes and station_start <= #station_lines do
+                station_start = station_start + math.max(
+                    1, math.floor((#station_lines - station_start + 1) / 4))
+                rebuild_compact_snapshot(false, station_start)
+            end
+        end
+    end
     if #json > max_bytes then
         while #pre > 2 and #json > max_bytes do
             table.remove(pre, 1)
