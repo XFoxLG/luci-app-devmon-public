@@ -376,31 +376,18 @@ station	1	1010.000	1700000030	wlan0	02:11:22:33:44:55	25
 EOF
 ACTIVITY_WIFI_TEST_REAL_MV=$(command -v mv)
 ACTIVITY_WIFI_TEST_FAIL_DEST="$SPOOL/activity-wifi.cursor"
-ACTIVITY_WIFI_TEST_FAIL_SOURCE="$SPOOL/activity-wifi.cursor.tmp."
 ACTIVITY_WIFI_TEST_FAIL_MARKER="$WORK/wifi-cursor-move-failed"
-export ACTIVITY_WIFI_TEST_REAL_MV ACTIVITY_WIFI_TEST_FAIL_DEST ACTIVITY_WIFI_TEST_FAIL_MARKER
-export ACTIVITY_WIFI_TEST_FAIL_SOURCE
-mkdir "$WORK/fail-mv"
-cat > "$WORK/fail-mv/mv" <<'EOF'
-#!/bin/sh
-case "${1:-}" in
-    "$ACTIVITY_WIFI_TEST_FAIL_SOURCE"*)
-        if [ "${2:-}" = "$ACTIVITY_WIFI_TEST_FAIL_DEST" ]; then
-            : > "$ACTIVITY_WIFI_TEST_FAIL_MARKER"
-            exit 1
-        fi
-        ;;
-esac
-exec "$ACTIVITY_WIFI_TEST_REAL_MV" "$@"
-EOF
-chmod +x "$WORK/fail-mv/mv"
-PATH="$WORK/fail-mv:$PATH"
-export PATH
-hash -r
+export ACTIVITY_WIFI_TEST_REAL_MV ACTIVITY_WIFI_TEST_FAIL_DEST \
+    ACTIVITY_WIFI_TEST_FAIL_MARKER
+mv() {
+    if [ "${2:-}" = "$ACTIVITY_WIFI_TEST_FAIL_DEST" ]; then
+        : > "$ACTIVITY_WIFI_TEST_FAIL_MARKER"
+        return 1
+    fi
+    "$ACTIVITY_WIFI_TEST_REAL_MV" "$@"
+}
 activity_wifi_snapshot_take "$ACTIVITY_TEST_NOW"
-PATH=${PATH#"$WORK/fail-mv:"}
-export PATH
-hash -r
+unset -f mv
 [ -f "$SPOOL/activity-wifi.missing" ] \
     && [ -f "$ACTIVITY_WIFI_TEST_FAIL_MARKER" ] \
     && [ ! -s "$SPOOL/activity-wifi.tsv" ] \
