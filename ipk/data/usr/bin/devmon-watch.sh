@@ -4106,7 +4106,9 @@ while [ "$watch_stopping" = 0 ]; do
         UPSTREAM_RECORD_FILE=""
         upstream_baseline_expected_count=$upstream_expected_target_count
         if [ "$upstream_baseline_expected_count" -gt 0 ] \
-            && [ -s "$upstream_baseline_rows_tmp" ]; then
+            && [ -s "$upstream_baseline_rows_tmp" ] \
+            && [ "$upstream_ok" -eq "$upstream_total" ] \
+            && [ "$upstream_total" -eq "$upstream_baseline_expected_count" ]; then
             upstream_baseline_completed_mono=$(now_mono_int)
             if {
                 printf 'meta\t\t%s\t%s\n' "$upstream_baseline_completed_mono" \

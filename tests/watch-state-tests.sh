@@ -224,13 +224,14 @@ seed_results() {
     dir="$1"; http_ok="$2"; dns_up="$3"; seed_ip_ok="${4:-0}"
     mkdir -p "$dir" "$WORK/evidence"
     mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
+    epoch=$("${WATCH_CLOCK_DATE_CMD:-date}" +%s 2>/dev/null || date +%s)
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"204.0,204.0","seq":1}\n' \
-        "$(date +%s)" "$mono" "$http_ok" > "$dir/http.result"
+        "$epoch" "$mono" "$http_ok" > "$dir/http.result"
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":%s,"seq":1}\n' \
-        "$(date +%s)" "$mono" "$dns_up" > "$dir/dns.result"
+        "$epoch" "$mono" "$dns_up" > "$dir/dns.result"
     if [ "$seed_ip_ok" != "pending" ]; then
         printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"404.0,000.28","seq":1}\n' \
-            "$(date +%s)" "$mono" "$seed_ip_ok" > "$dir/ip.result"
+            "$epoch" "$mono" "$seed_ip_ok" > "$dir/ip.result"
     fi
 }
 
@@ -268,13 +269,14 @@ write_results() {
     dir="$1"; http_ok="$2"; dns_up="$3"; seq="$4"
     if [ "$http_ok" -gt 0 ]; then codes="204.0,204.0"; else codes="000.28,000.28"; fi
     mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
+    epoch=$("${WATCH_CLOCK_DATE_CMD:-date}" +%s 2>/dev/null || date +%s)
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"%s","seq":%s}\n' \
-        "$(date +%s)" "$mono" "$http_ok" "$codes" "$seq" > "$dir/http.result"
+        "$epoch" "$mono" "$http_ok" "$codes" "$seq" > "$dir/http.result"
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":%s,"seq":%s}\n' \
-        "$(date +%s)" "$mono" "$dns_up" "$seq" > "$dir/dns.result"
+        "$epoch" "$mono" "$dns_up" "$seq" > "$dir/dns.result"
     write_ip_ok="${5:-0}"
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"404.0,000.28","seq":%s}\n' \
-        "$(date +%s)" "$mono" "$write_ip_ok" "$seq" > "$dir/ip.result"
+        "$epoch" "$mono" "$write_ip_ok" "$seq" > "$dir/ip.result"
 }
 
 # start_watch <dir> <ping_mode> <http_ok> <dns_upstream_rc>
@@ -417,11 +419,13 @@ state_of() {
 refresh_result_mono() {
     dir=$1
     mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
+    epoch=$("${WATCH_CLOCK_DATE_CMD:-date}" +%s 2>/dev/null || date +%s)
     for result_name in http.result dns.result ip.result; do
         result_file="$dir/$result_name"
         [ -f "$result_file" ] || continue
         result_tmp="$result_file.tmp"
-        awk -v m="$mono" '{ sub(/"mono":[^,}]*/, "\"mono\":" m); print }' \
+        awk -v m="$mono" -v t="$epoch" \
+            '{ sub(/"mono":[^,}]*/, "\"mono\":" m); sub(/"ts":[^,}]*/, "\"ts\":" t); print }' \
             "$result_file" > "$result_tmp" 2>/dev/null || continue
         mv "$result_tmp" "$result_file" 2>/dev/null
     done
@@ -821,6 +825,7 @@ cat > "$BIN/watch-s6-date" <<'STUB'
 case "$1" in
     +%s)
         mono=$(cut -d' ' -f1 "$WATCH_TEST_UPTIME_FILE" 2>/dev/null || echo 0)
+        mono=${mono%%.*}
         awk -v mono="$mono" 'BEGIN { printf "%d\n", 1700000000 + mono }'
         ;;
     *) exec date "$@" ;;
@@ -862,6 +867,8 @@ done
 grep -q '"upstream":{"ok":0,"total":0,"state":"unknown","detail":"","elapsed_ms":0,"age":-1,"baseline":1}' \
     "$WD_S6/status.json" 2>/dev/null || \
     fail "baseline refresh leaked its probe result into watcher status"
+[ "$(state_of "$WD_S6")" = "normal" ] || \
+    fail "healthy baseline capture changed the watcher state"
 # The RTT column must survive BusyBox printf: ping reports "time=3.2 ms", and
 # handing that float to %d used to publish 0 in the target runtime while every local
 # (gawk) run stayed green.
@@ -874,6 +881,11 @@ baseline_ok_rows=$(awk -F '\t' 'NR > 1 && $6 == "ok" { n++ } END { print n + 0 }
 baseline_probes=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 [ "$baseline_probes" -ge 1 ] || fail "baseline did not probe the fixed upstream target"
 baseline_saved_mono=$(printf '%s\n' "$baseline_metadata" | awk -F '\t' '{ print $3 }')
+baseline_row_ts=$(awk -F '\t' 'NR == 2 { print $1; exit }' \
+    "$WD_S6/upstream.baseline.tsv")
+baseline_epoch_delta=$((baseline_row_ts - 1700000000 - baseline_saved_mono))
+[ "$baseline_epoch_delta" -ge -2 ] && [ "$baseline_epoch_delta" -le 0 ] || \
+    fail "baseline wall clock did not follow the fake uptime within probe completion: delta $baseline_epoch_delta"
 printf '1100.00 500.00\n' > "$WD_S6_UPTIME"
 refresh_result_mono "$WD_S6"
 sleep 3
@@ -885,12 +897,16 @@ after_baseline=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 stale_event_mono=$((baseline_saved_mono + 301))
 printf '%s.00 500.00\n' "$stale_event_mono" > "$WD_S6_UPTIME"
 refresh_result_mono "$WD_S6"
-printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}\n' \
-    "$stale_event_mono" > "$WD_S6/http.result"
-printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":1,"seq":2}\n' \
-    "$stale_event_mono" > "$WD_S6/dns.result"
-printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}\n' \
-    "$stale_event_mono" > "$WD_S6/ip.result"
+stale_epoch=$("$WATCH_CLOCK_DATE_CMD" +%s)
+cat > "$WD_S6/http.result" <<EOF
+{"ts":$stale_epoch,"mono":$stale_event_mono,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}
+EOF
+cat > "$WD_S6/dns.result" <<EOF
+{"ts":$stale_epoch,"mono":$stale_event_mono,"elapsed_ms":10,"local_rc":0,"upstream_rc":1,"seq":2}
+EOF
+cat > "$WD_S6/ip.result" <<EOF
+{"ts":$stale_epoch,"mono":$stale_event_mono,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}
+EOF
 printf 'fail\n' > "$WD_S6/ping.state"
 # Wait for the confirmed outage, not just suspect: a suspect window can close
 # as a false alarm before the recovering stage (and its probe) ever runs.
@@ -933,11 +949,15 @@ printf 'ok\n' > "$WD_S6/ping.state"
 write_results "$WD_S6" 2 0 3 1
 recovery_mono=$((stale_event_mono + 10))
 printf '%s.00 500.00\n' "$recovery_mono" > "$WD_S6_UPTIME"
-printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":2,"total":2,"codes":"204.0,204.0","seq":3}\n' \
+recovery_epoch=$("$WATCH_CLOCK_DATE_CMD" +%s)
+printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":2,"total":2,"codes":"204.0,204.0","seq":3}\n' \
+    "$recovery_epoch" \
     "$recovery_mono" > "$WD_S6/http.result"
-printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":0,"seq":3}\n' \
+printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":0,"seq":3}\n' \
+    "$recovery_epoch" \
     "$recovery_mono" > "$WD_S6/dns.result"
-printf '{"ts":1700000000,"mono":%s,"elapsed_ms":10,"ok":1,"total":2,"codes":"404.0,000.28","seq":3}\n' \
+printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":1,"total":2,"codes":"404.0,000.28","seq":3}\n' \
+    "$recovery_epoch" \
     "$recovery_mono" > "$WD_S6/ip.result"
 wait_state "$WD_S6" normal 40 || fail "did not return to normal within 40s (got '$(state_of "$WD_S6")')"
 waited=0
@@ -973,6 +993,9 @@ if [ ! -s "$UPSTREAM_TSV" ]; then
 fi
 grep -q 'recovering' "$UPSTREAM_TSV" 2>/dev/null || \
     fail "recovery did not record an upstream round before closing"
+UPSTREAM_EVENT_DIR=$(dirname "$UPSTREAM_TSV")
+grep -q '^end_state=recovered$' "$UPSTREAM_EVENT_DIR/event.meta" 2>/dev/null || \
+    fail "closed event was not found in overflow with its recovered end state"
 unset WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
 finish "upstream baseline freshness is bounded and event-scoped"
 
