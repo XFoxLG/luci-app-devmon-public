@@ -3543,7 +3543,7 @@ event_close() {
         wait_child_exit "$wan_capture_pid" || :
         wan_capture_pid=""
     fi
-    activity_snapshot_take
+    [ "${2:-}" = "tick-complete" ] || activity_snapshot_take
     # A window that only ever saw partial probe failures is a partial degrade,
     # not a full false alarm; the UI explains both labels explicitly.
     close_state="$1"
@@ -4024,6 +4024,9 @@ while [ "$watch_stopping" = 0 ]; do
     if [ "$http_policy_pending" = 1 ] || [ "$ip_policy_pending" = 1 ]; then auth_layer_name="policy"; fi
     [ "$auth_confirmed" = 1 ] && layers_now="${layers_now:+$layers_now+}$auth_layer_name"
 
+    event_close_pending=0
+    event_close_reason=""
+    event_close_phase=""
     case "$state" in
         unknown|normal)
             if [ -n "$layers_now" ]; then
@@ -4051,8 +4054,9 @@ while [ "$watch_stopping" = 0 ]; do
                 state_since_mono=$(now_mono_int)
                 event_layers="$layers_now"
             elif [ "$wan_oks" -ge "$recover_ok_n" ] && [ "$path_oks" -ge "$recover_ok_n" ]; then
-                event_close "false-alarm"
-                state="normal"
+                event_close_pending=1
+                event_close_reason="false-alarm"
+                event_close_phase="during"
             fi
             ;;
         outage)
@@ -4071,8 +4075,9 @@ while [ "$watch_stopping" = 0 ]; do
                 if [ "$elapsed" -ge "$tail_seconds" ] && [ "$path_oks" -ge "$recover_ok_n" ]; then
                     [ -n "$active_event" ] && portal_probe_once "recovering"
                     [ -n "$active_event" ] && upstream_probe_once "recovering"
-                    event_close "recovered"
-                    state="normal"
+                    event_close_pending=1
+                    event_close_reason="recovered"
+                    event_close_phase="recovering"
                 fi
             fi
             ;;
@@ -4142,7 +4147,8 @@ while [ "$watch_stopping" = 0 ]; do
     if [ -n "$active_event" ]; then
         portal_age_now=$(awk -v now="$(now_mono)" -v last="$last_portal_probe_mono" \
             'BEGIN{if (last > 0) printf "%d", now-last; else printf "%d", 999999}')
-        if [ "$portal_age_now" -ge "$portal_recheck_seconds" ]; then
+        if [ "$portal_age_now" -ge "$portal_recheck_seconds" ] \
+            && [ "$event_close_pending" != "1" ]; then
             if [ "$state" = "recovering" ]; then
                 portal_probe_once "recovering"
                 upstream_probe_once "recovering"
@@ -4159,9 +4165,9 @@ while [ "$watch_stopping" = 0 ]; do
             "$wan_route" "$gw_ip" "${gw_ping:--1}" "$http_codes")
         line=$(printf '%s\t%d\t%d' "$line" "$ip_ok" "$ip_total")
         line=$(sample_loss_fields "$line")
-        case "$state" in
-            suspect|outage) printf '%s\n' "$line" >> "$SPOOL/during.tsv" ;;
-            recovering)     printf '%s\n' "$line" >> "$SPOOL/recover.tsv" ;;
+        case "${event_close_phase:-$state}" in
+            suspect|outage|during) printf '%s\n' "$line" >> "$SPOOL/during.tsv" ;;
+            recovering)            printf '%s\n' "$line" >> "$SPOOL/recover.tsv" ;;
         esac
         activity_snapshot_take
         snap_round=$((snap_round + 1))
@@ -4170,6 +4176,10 @@ while [ "$watch_stopping" = 0 ]; do
             net_snap_wait_ticks=$((net_snap_wait_ticks - 1))
             [ "$net_snap_wait_ticks" -le 0 ] && network_snapshot_take "after-2-heartbeats"
         fi
+    fi
+    if [ "$event_close_pending" = "1" ]; then
+        event_close "$event_close_reason" "tick-complete"
+        [ -z "$active_event" ] && state="normal"
     fi
 
     ring_line=$(printf '%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\t%d\t%s' \

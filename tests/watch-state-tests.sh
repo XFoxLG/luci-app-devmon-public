@@ -63,9 +63,16 @@ cleanup_watch_tests() {
 }
 trap cleanup_watch_tests EXIT HUP INT TERM
 
-# fake ubus: WAN interface is up with an address
+# fake ubus: WAN interface is up with an address, unless a fixture requests one
+# initial down sample to open an event without making later path checks fail.
 cat > "$BIN/ubus" <<'STUB'
 #!/bin/sh
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "down-once" ]; then
+    printf 'up\n' > "$DEVMON_TEST_UBUS_STATE_FILE"
+    echo '{"up": false, "address": []}'
+    exit 0
+fi
 echo '{"up": true, "address": [{"address": "192.0.2.10"}]}'
 STUB
 
@@ -87,9 +94,13 @@ mode="$PING_MODE"
 if [ -n "${PING_STATE_FILE:-}" ] && [ -f "$PING_STATE_FILE" ]; then
     mode=$(cat "$PING_STATE_FILE" 2>/dev/null)
 fi
-[ "$mode" = "ok" ] || exit 1
 target=""
 for arg in "$@"; do target="$arg"; done
+case "$mode" in
+    ok) : ;;
+    partial) [ "$target" != "203.0.113.54" ] || exit 1 ;;
+    *) exit 1 ;;
+esac
 case "$target" in
     203.0.113.53)    rtt=41.382 ;;
     198.51.100.53) rtt=88.756 ;;
@@ -315,6 +326,7 @@ start_watch() {
     : > "$PING_LOG"
     : > "$WATCH_ERR_FILE"
     env DEVMON_WATCH_DIR="$dir" \
+        DEVMON_TEST_UBUS_STATE_FILE="${WATCH_TEST_UBUS_STATE_FILE:-}" \
         DEVMON_SERVICE_LOCK="$WORK/devmon-service.lock" \
         DEVMON_UPTIME="$uptime_file" DEVMON_BOOT_FILE="$BOOT_FILE" \
         DEVMON_ACTIVITY_HISTORY_PATH="$WATCH_ACTIVITY_FILE" \
@@ -456,6 +468,32 @@ event_traces() {
     { [ -f "$1/spool/event.meta" ] || \
       ls -1 "$1/overflow" 2>/dev/null | grep -q .; } && echo yes || echo no
 }
+closed_event_dir() {
+    for closed_dir in "$1"/overflow/*; do
+        [ -d "$closed_dir" ] || continue
+        printf '%s\n' "$closed_dir"
+        return 0
+    done
+    return 1
+}
+assert_event_rows_ordered_once() {
+    event_rows_file="$1"
+    awk -F '\t' '
+        NF < 2 || $1 !~ /^[0-9]+([.][0-9]+)?$/ || $2 !~ /^[0-9]+$/ {
+            invalid = 1
+        }
+        NR > 1 && (($1 + 0) <= (previous_mono + 0) || ($2 + 0) < (previous_epoch + 0)) {
+            invalid = 1
+        }
+        previous_mono = $1
+        previous_epoch = $2
+        count++
+        END {
+            if (invalid || count == 0) exit 1
+            print count
+        }
+    ' "$event_rows_file"
+}
 
 begin "pub-only loss stays normal and records degraded, no event"
 WD_S1="$WORK/watch.s1"
@@ -487,6 +525,37 @@ stop_watch
 [ ! -e "$WD_MAN/capture.calls" ] || fail "manual mark launched a blocking capture"
 grep -q 'state=manual-no-window' "$WD_MAN"/overflow/*/snapshots/00-wan-capture.txt 2>/dev/null || fail "manual capture omission is not explicit"
 finish "manual marks do not wait for passive traffic"
+
+begin "a false-alarm degraded closing tick is recorded once in during.tsv"
+WD_CLOSE_DEGRADED="$WORK/watch.close-degraded"
+CUR_DIR="$WD_CLOSE_DEGRADED"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/close-degraded-ubus.state"
+printf 'down-once\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+start_watch "$WD_CLOSE_DEGRADED" fail 0 1
+wait_status "$WD_CLOSE_DEGRADED" 40 || { stop_watch; fail "no status.json"; }
+wait_state "$WD_CLOSE_DEGRADED" suspect 30 || \
+    { stop_watch; fail "WAN-down sample did not enter suspect"; }
+CLOSE_DEGRADED_ROWS_BEFORE=$(wc -l < "$WD_CLOSE_DEGRADED/spool/during.tsv")
+printf 'partial\n' > "$WD_CLOSE_DEGRADED/ping.state"
+write_results "$WD_CLOSE_DEGRADED" 2 0 2 1
+wait_state "$WD_CLOSE_DEGRADED" normal 40 || \
+    { stop_watch; fail "false alarm did not close (state $(state_of "$WD_CLOSE_DEGRADED"))"; }
+stop_watch
+CLOSE_DEGRADED_EVENT=$(closed_event_dir "$WD_CLOSE_DEGRADED") || \
+    fail "false-alarm event was not preserved in overflow"
+CLOSE_DEGRADED_ROWS="$CLOSE_DEGRADED_EVENT/during.tsv"
+[ -s "$CLOSE_DEGRADED_ROWS" ] || fail "degraded false-alarm has no during rows"
+CLOSE_DEGRADED_COUNT=$(assert_event_rows_ordered_once "$CLOSE_DEGRADED_ROWS") || \
+    fail "during rows are unordered, duplicated, or invalid"
+[ "$CLOSE_DEGRADED_COUNT" -ge "$CLOSE_DEGRADED_ROWS_BEFORE" ] || \
+    fail "false-alarm close lost previously sampled during rows"
+awk -F '\t' '$5 == 2 && $6 == 3 && $9 == 2 { matching++ }
+    END { if (matching != 1) exit 1 }' "$CLOSE_DEGRADED_ROWS" || \
+    fail "false-alarm closing tick was missing or recorded more than once"
+grep -q '^end_state=degraded$' "$CLOSE_DEGRADED_EVENT/event.meta" || \
+    fail "degraded closing tick changed the event end state"
+WATCH_TEST_UBUS_STATE_FILE=
+finish "degraded false-alarm closing tick is preserved once"
 
 begin "healthy HTTP overrides a direct-DNS timeout"
 WD_S1B="$WORK/watch.s1b"
@@ -745,6 +814,20 @@ stop_watch
 st=$(state_of "$WD_S3")
 [ "$st" = "normal" ] || fail "expected normal after recovery, got '$st'"
 degraded_of "$WD_S3" | grep -q 'pub-only-loss' && fail "pub-only-loss must not appear for a real break"
+S3_EVENT_DIR=$(closed_event_dir "$WD_S3") || fail "recovered event was not preserved in overflow"
+S3_RECOVER="$S3_EVENT_DIR/recover.tsv"
+[ -s "$S3_RECOVER" ] || fail "recovered event is missing its closing recover tick"
+S3_RECOVER_COUNT=$(assert_event_rows_ordered_once "$S3_RECOVER") || \
+    fail "recovered event rows are unordered, duplicated, or invalid"
+[ "$S3_RECOVER_COUNT" -eq 2 ] || \
+    fail "expected recovery transition and closing rows once each, got $S3_RECOVER_COUNT"
+S3_RECOVER_FINAL=$(tail -n 1 "$S3_RECOVER" | cut -f1)
+S3_RECOVER_BEFORE=$(tail -n 2 "$S3_RECOVER" | head -n1 | cut -f1)
+awk -v before="$S3_RECOVER_BEFORE" -v final="$S3_RECOVER_FINAL" \
+    'BEGIN { exit !(final + 0 > before + 0) }' || \
+    fail "recovered closing tick monotonic time did not advance"
+grep -q '^end_state=recovered$' "$S3_EVENT_DIR/event.meta" || \
+    fail "event closing tick changed the recovered end state"
 finish "recovery path works"
 
 begin "memory-pressure label clears when memory recovers"
@@ -1076,6 +1159,15 @@ done
 stop_watch
 degraded_of "$WD_S7" | grep -q 'pub-only-loss' || \
     fail "ICMP-only tail failure should surface as pub-only-loss degraded"
+S7_EVENT_DIR=$(closed_event_dir "$WD_S7") || fail "recovered event was not preserved in overflow"
+S7_RECOVER="$S7_EVENT_DIR/recover.tsv"
+[ -s "$S7_RECOVER" ] || fail "ICMP-only recovery event is missing its closing recover tick"
+S7_RECOVER_COUNT=$(assert_event_rows_ordered_once "$S7_RECOVER") || \
+    fail "ICMP-only recovery event rows are unordered, duplicated, or invalid"
+[ "$S7_RECOVER_COUNT" -ge 2 ] || \
+    fail "ICMP-only recovery event lost its closing row"
+grep -q '^end_state=recovered$' "$S7_EVENT_DIR/event.meta" || \
+    fail "ICMP-only recovery changed the recovered end state"
 finish "recovering ignores ICMP-only failures"
 
 begin "DNS and domain HTTP failing with an IP response stay degraded; TCP recovery closes outage"
