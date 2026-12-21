@@ -280,7 +280,7 @@ activity_snapshot_take
 reset_spool
 printf 'dhcp.@dnsmasq[0]=cfg0123\n' > "$ACTIVITY_TEST_UCI_CONFIG"
 activity_snapshot_take
-[ "$(cat "$SPOOL/activity-leases.capture")" = unavailable ] \
+    [ "$(cat "$SPOOL/activity-leases.capture")" = absent ] \
     && [ -f "$SPOOL/activity-leases.missing" ] || {
     echo "FAIL: an absent DHCP hook was reported as available" >&2
     exit 1
@@ -292,6 +292,42 @@ ACTIVITY_TEST_UCI_MODE=success
 [ "$(cat "$SPOOL/activity-leases.capture")" = unknown ] \
     && [ -f "$SPOOL/activity-leases.missing" ] || {
     echo "FAIL: unreadable DHCP configuration was presented as verified" >&2
+    exit 1
+}
+
+reset_spool
+cat > "$ACTIVITY_TEST_UCI_CONFIG" <<'EOF'
+dhcp.@dnsmasq[1].dhcpscript='/usr/bin/devmon-identity.sh'
+dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'
+EOF
+activity_snapshot_take
+[ "$(cat "$SPOOL/activity-leases.capture")" = configured ] \
+    && [ ! -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: duplicate devmon DHCP hooks were not kept configured" >&2
+    exit 1
+}
+
+reset_spool
+cat > "$ACTIVITY_TEST_UCI_CONFIG" <<'EOF'
+dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'
+dhcp.@dnsmasq[1].dhcpscript='/usr/bin/other-hook.sh'
+EOF
+activity_snapshot_take
+[ "$(cat "$SPOOL/activity-leases.capture")" = conflict ] \
+    && [ -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: a later non-devmon DHCP hook was omitted from conflict detection or ordering" >&2
+    exit 1
+}
+
+reset_spool
+cat > "$ACTIVITY_TEST_UCI_CONFIG" <<'EOF'
+dhcp.@dnsmasq[1].dhcpscript=''
+dhcp.@dnsmasq[0].dhcpscript=''
+EOF
+activity_snapshot_take
+[ "$(cat "$SPOOL/activity-leases.capture")" = absent ] \
+    && [ -f "$SPOOL/activity-leases.missing" ] || {
+    echo "FAIL: empty DHCP hook values were not reported as absent" >&2
     exit 1
 }
 

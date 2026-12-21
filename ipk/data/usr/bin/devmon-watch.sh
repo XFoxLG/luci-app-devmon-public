@@ -2782,7 +2782,7 @@ activity_lease_snapshot_take() {
         case "$activity_lease_capture_state" in
             configured)
                 ;;
-            unavailable|conflict|unknown|'')
+            absent|unavailable|conflict|unknown|'')
                 printf '1\n' > "$SPOOL/activity-leases.missing"
                 ;;
             *)
@@ -2901,22 +2901,23 @@ activity_lease_capture_snapshot() {
     if ! activity_lease_config=$("$UCI_CMD" -q show dhcp 2>/dev/null); then
         activity_lease_capture_state="unknown"
     else
-        activity_lease_hook=$(printf '%s\n' "$activity_lease_config" |
-            awk -F= '$1 ~ /\.dhcpscript$/ {
-                value = substr($0, index($0, "=") + 1)
-                gsub(/^'\''|'\''$/, "", value)
-                print value
-                exit
-            }')
-        if [ "$activity_lease_hook" = "/usr/bin/devmon-identity.sh" ]; then
-            activity_lease_capture_state="configured"
-        elif [ -n "$activity_lease_hook" ]; then
-            activity_lease_capture_state="conflict"
-        else
-            activity_lease_capture_state="unavailable"
-        fi
+        activity_lease_capture_state=$(printf '%s\n' "$activity_lease_config" |
+            awk -F= -v identity="/usr/bin/devmon-identity.sh" '
+                $1 ~ /\.dhcpscript$/ {
+                    value = substr($0, index($0, "=") + 1)
+                    if (value ~ /^'\''.*'\''$/) value = substr(value, 2, length(value) - 2)
+                    if (value == "") next
+                    if (value == identity) devmon = 1
+                    else other = 1
+                }
+                END {
+                    if (other) print "conflict"
+                    else if (devmon) print "configured"
+                    else print "absent"
+                }
+            ')
     fi
-    unset activity_lease_config activity_lease_hook
+    unset activity_lease_config
     activity_lease_capture_tmp="$SPOOL/activity-leases.capture.tmp.$$"
     if ! printf '%s\n' "$activity_lease_capture_state" \
         > "$activity_lease_capture_tmp" \

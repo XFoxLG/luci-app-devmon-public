@@ -185,19 +185,45 @@ fi
 # Hook the DHCP lease events so a device that rotates its MAC and IP is tracked
 # within seconds instead of at the next reconcile.
 #
-# Only claim the hook when nobody else holds it. dnsmasq supports exactly one
-# dhcp-script, so overwriting an existing value would silently disable whatever
-# feature depended on it. Without the hook this package still works: the policy
-# engine re-reads the lease file every cycle, so tracking degrades from
-# immediate to one interval late.
-existing_dhcp_script=$(uci -q get dhcp.@dnsmasq[0].dhcpscript 2>/dev/null || true)
-if [ -z "$existing_dhcp_script" ]; then
-    uci -q set dhcp.@dnsmasq[0].dhcpscript="$IDENTITY_SCRIPT"
-    uci -q commit dhcp
-    /etc/init.d/dnsmasq reload
-elif [ "$existing_dhcp_script" != "$IDENTITY_SCRIPT" ]; then
-    # Leave it alone and say so, rather than fighting another package for it.
-    logger -t devmon "dhcp-script already set to $existing_dhcp_script; \
+# Only claim the hook when no other dnsmasq section holds one. dnsmasq supports
+# one dhcp-script per instance, so inspecting only section zero can overwrite a
+# hook owned by another instance. Without the hook this package still works:
+# the policy engine re-reads the lease file every cycle, so tracking degrades
+# from immediate to one interval late.
+if dhcp_config=$(uci -q show dhcp 2>/dev/null); then
+    dhcp_hook_state=$(printf '%s\n' "$dhcp_config" | awk -F= -v identity="$IDENTITY_SCRIPT" '
+        $1 ~ /\.dhcpscript$/ {
+            value = substr($0, index($0, "=") + 1)
+            if (value ~ /^'\''.*'\''$/) value = substr(value, 2, length(value) - 2)
+            if (value == "") next
+            if (value == identity) devmon = 1
+            else other = 1
+        }
+        END {
+            if (other) print "conflict"
+            else if (devmon) print "configured"
+            else print "absent"
+        }
+    ')
+    case "$dhcp_hook_state" in
+        absent)
+            uci -q set dhcp.@dnsmasq[0].dhcpscript="$IDENTITY_SCRIPT"
+            uci -q commit dhcp
+            /etc/init.d/dnsmasq reload
+            ;;
+        conflict)
+            logger -t devmon "another dhcp-script is already configured; \
+identity tracking will refresh on the policy interval instead"
+            ;;
+        configured)
+            ;;
+        *)
+            logger -t devmon "dhcp-script configuration state is unknown; \
+identity tracking will refresh on the policy interval instead"
+            ;;
+    esac
+else
+    logger -t devmon "dhcp-script configuration could not be read; \
 identity tracking will refresh on the policy interval instead"
 fi
 
