@@ -151,8 +151,16 @@ wifi_duplicate_rows=$(sort "$ACTIVITY_WIFI_HISTORY" | uniq -d | wc -l)
     cat "$ACTIVITY_WIFI_HISTORY" >&2
     exit 1
 }
-grep -q $'^sample\t1\t10000.000\t1700000000\t1\t2\t0$' "$ACTIVITY_WIFI_HISTORY"
-grep -q $'^sample\t1\t10040.000\t1700000040\t1\t1\t0$' "$ACTIVITY_WIFI_HISTORY"
+grep -q $'^sample\t1\t10000.000\t1700000000\t1\t2\t0$' "$ACTIVITY_WIFI_HISTORY" || {
+    echo "FAIL: original Wi-Fi sample changed while recording a later sample" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
+grep -q $'^sample\t1\t10040.000\t1700000040\t1\t1\t0$' "$ACTIVITY_WIFI_HISTORY" || {
+    echo "FAIL: later Wi-Fi sample was missing or malformed" >&2
+    cat "$ACTIVITY_WIFI_HISTORY" >&2
+    exit 1
+}
 grep -q $'^station\t1\t10000.000\t1700000000\twlan0\t02:00:00:10:00:11\t80$' \
     "$ACTIVITY_WIFI_HISTORY"
 grep -q $'^station\t1\t10040.000\t1700000040\twlan0\t02:00:00:10:00:10\t35$' \
