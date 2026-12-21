@@ -1786,18 +1786,19 @@
     });
     rows.slice(0, 256).forEach(function (event) {
       var row = document.createElement('tr');
+      var changeText = eventWifiChangeText(event.kind);
+      if (event.kind === 'changed' && event.previous_interface) {
+        changeText += '（接口从 ' + event.previous_interface + ' 变为 ' +
+          (event.interface || '未知') + '）';
+      }
       [eventPhaseText(event.phase), eventOffsetText(event.offset_ms),
-        '', eventWifiChangeText(event.kind), event.interface || '—', event.mac || '—',
+        '', changeText, event.interface || '—', event.mac || '—',
         typeof event.inactive_ms === 'number' ? String(event.inactive_ms) + ' ms' : '未知'
       ].forEach(function (value) {
         var cell = document.createElement('td');
         cell.textContent = String(value);
         row.appendChild(cell);
       });
-      if (event.kind === 'changed' && event.previous_interface) {
-        row.title = '接口从 ' + event.previous_interface + ' 变为 ' +
-          (event.interface || '未知');
-      }
       body.appendChild(row);
     });
     table.appendChild(body);
