@@ -934,7 +934,8 @@ baseline_event_rows=$(awk -F '\t' '$2 == "baseline" { n++ } END { print n + 0 }'
     "$UPSTREAM_TSV" 2>/dev/null)
 [ "${baseline_event_rows:-0}" -eq 0 ] || \
     fail "stale healthy upstream baseline was copied into the event"
-[ "$(grep -c '^meta[[:space:]]' "$UPSTREAM_TSV" 2>/dev/null || echo 0)" -eq 0 ] || \
+[ "$(awk -F '\t' '$1 == "meta" { n++ } END { print n + 0 }' \
+    "$UPSTREAM_TSV" 2>/dev/null)" -eq 0 ] || \
     fail "stale healthy baseline metadata was copied into the event"
 grep -q 'start' "$UPSTREAM_TSV" 2>/dev/null || fail "event start stage missing"
 grep -q '192.0.2.1' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the live gateway"
