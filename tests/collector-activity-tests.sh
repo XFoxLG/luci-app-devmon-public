@@ -294,14 +294,20 @@ printf '%s\n' "$2" >> "$DEVMON_TEST_IW_CALLS"
 exit 1
 EOF
 chmod +x "$IW_CMD"
-publish_activity_wifi_sample 10070 1700000070
+publish_activity_wifi_sample 10070 1700000070 || {
+    echo "FAIL: station read failure handler returned an error" >&2
+    exit 1
+}
 [ -f "$ACTIVITY_WIFI_MISSING" ] || {
     echo "FAIL: station read failure was not recorded as missing" >&2
     exit 1
 }
 cp "$ACTIVITY_WIFI_HISTORY" "$WORK/wifi-before-repeat-missing.tsv"
 activity_wifi_missing_mv_calls=0
-publish_activity_wifi_sample 10100 1700000100
+publish_activity_wifi_sample 10100 1700000100 || {
+    echo "FAIL: repeated station read failure handler returned an error" >&2
+    exit 1
+}
 [ "$activity_wifi_missing_mv_calls" -eq 0 ] || {
     echo "FAIL: an existing Wi-Fi missing marker was rewritten" >&2
     exit 1
@@ -330,8 +336,14 @@ cmp -s "$WORK/wifi-before-missing.tsv" "$ACTIVITY_WIFI_HISTORY" || {
 
 rm -rf "$WIRELESS_ROOT/wlan0/wireless" "$WIRELESS_ROOT/wlan0/phy80211"
 rm "$IWCONFIG_CMD"
-publish_activity_wifi_sample 10130 1700000130
-publish_activity_wifi_sample 10160 1700000160
+publish_activity_wifi_sample 10130 1700000130 || {
+    echo "FAIL: first empty Wi-Fi sample publication returned an error" >&2
+    exit 1
+}
+publish_activity_wifi_sample 10160 1700000160 || {
+    echo "FAIL: second empty Wi-Fi sample publication returned an error" >&2
+    exit 1
+}
 grep -q '^sample' "$ACTIVITY_WIFI_HISTORY" || {
     echo "FAIL: a successful empty Wi-Fi scan was not recorded" >&2
     exit 1
@@ -365,7 +377,10 @@ cat > "$DEV_LIST" <<'EOF'
 192.0.2.10	02:00:00:10:00:10	private-host-1	1	4	1	reachable	1
 192.0.2.13	02:00:00:10:00:13	private-host-3	1	0	1	reachable	0
 EOF
-publish_activity_sample
+publish_activity_sample || {
+    echo "FAIL: collector device sample after Wi-Fi evidence checks failed" >&2
+    exit 1
+}
 [ -f "$ACTIVITY_DEVICE_PREVIOUS" ] || {
     echo "FAIL: the previous device sample did not rotate" >&2
     exit 1
