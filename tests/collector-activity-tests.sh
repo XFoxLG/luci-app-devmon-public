@@ -14,6 +14,17 @@ sed -n '/^publish_activity_sample()/,/^}/p; /^publish_activity_device_sample()/,
 }
 . "$WORK/activity-function.sh"
 error_note() { return 1; }
+expect_success() {
+    description="$1"
+    shift
+    if "$@"; then
+        return 0
+    else
+        command_status=$?
+    fi
+    echo "FAIL: $description returned $command_status" >&2
+    return "$command_status"
+}
 
 ACTIVITY_HISTORY="$WORK/activity.tsv"
 ACTIVITY_DEVICE_HISTORY="$WORK/activity-devices.tsv"
@@ -76,7 +87,7 @@ Station 02:00:00:10:00:11 (on wlan0)
 	inactive time:	80 ms
 	signal:	-55 dBm
 EOF
-publish_activity_sample
+expect_success "initial collector activity sample" publish_activity_sample
 grep -q $'^sample\t1\t10000.000\t1700000000\t1\t2\t0$' "$ACTIVITY_WIFI_HISTORY" || {
     echo "FAIL: Wi-Fi sample did not record its station and interface counts" >&2
     exit 1
@@ -123,7 +134,7 @@ ts=1700000010
 cat > "$DEV_LIST" <<'EOF'
 192.0.2.10	02:00:00:10:00:10	private-host-1	1	1	1	reachable	1
 EOF
-publish_activity_sample
+expect_success "second collector activity sample" publish_activity_sample
 cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
 Station 02:00:00:10:00:10 (on wlan0)
 	inactive time:	35 ms
@@ -188,12 +199,14 @@ cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
 Station 02:00:00:10:00:10 (on wlan0)
 	inactive time:	25 ms
 EOF
-publish_activity_wifi_sample 20000 1700001000
+expect_success "initial regular 60-second Wi-Fi sample" \
+    publish_activity_wifi_sample 20000 1700001000
 cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
 Station 02:00:00:10:00:11 (on wlan0)
 	inactive time:	5 ms
 EOF
-publish_activity_wifi_sample 20060 1700001060
+expect_success "second regular 60-second Wi-Fi sample" \
+    publish_activity_wifi_sample 20060 1700001060
 wifi_gap=$(awk -F '\t' '$1=="sample" && $3==60000 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
 [ "$wifi_gap" = 0 ] || {
     echo "FAIL: uninterrupted 60-second cadence was marked as a gap" >&2
@@ -210,13 +223,15 @@ cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
 Station 02:00:00:10:00:10 (on wlan0)
 	inactive time:	25 ms
 EOF
-publish_activity_wifi_sample 30000 1700002000
+expect_success "initial Wi-Fi sample before missing interval" \
+    publish_activity_wifi_sample 30000 1700002000
 printf '1\n' > "$ACTIVITY_WIFI_MISSING"
 cat > "$DEVMON_TEST_IW_OUTPUT" <<'EOF'
 Station 02:00:00:10:00:11 (on wlan0)
 	inactive time:	5 ms
 EOF
-publish_activity_wifi_sample 30060 1700002060
+expect_success "Wi-Fi sample after missing interval" \
+    publish_activity_wifi_sample 30060 1700002060
 wifi_gap=$(awk -F '\t' '$1=="sample" && $3==60000 { print $7 }' "$ACTIVITY_WIFI_HISTORY")
 [ "$wifi_gap" = 1 ] || {
     echo "FAIL: a missed expected Wi-Fi sample did not mark the next sample as a gap" >&2
@@ -294,20 +309,16 @@ printf '%s\n' "$2" >> "$DEVMON_TEST_IW_CALLS"
 exit 1
 EOF
 chmod +x "$IW_CMD"
-publish_activity_wifi_sample 10070 1700000070 || {
-    echo "FAIL: station read failure handler returned an error" >&2
-    exit 1
-}
+expect_success "station read failure handler" \
+    publish_activity_wifi_sample 10070 1700000070
 [ -f "$ACTIVITY_WIFI_MISSING" ] || {
     echo "FAIL: station read failure was not recorded as missing" >&2
     exit 1
 }
 cp "$ACTIVITY_WIFI_HISTORY" "$WORK/wifi-before-repeat-missing.tsv"
 activity_wifi_missing_mv_calls=0
-publish_activity_wifi_sample 10100 1700000100 || {
-    echo "FAIL: repeated station read failure handler returned an error" >&2
-    exit 1
-}
+expect_success "repeated station read failure handler" \
+    publish_activity_wifi_sample 10100 1700000100
 [ "$activity_wifi_missing_mv_calls" -eq 0 ] || {
     echo "FAIL: an existing Wi-Fi missing marker was rewritten" >&2
     exit 1
@@ -336,14 +347,10 @@ cmp -s "$WORK/wifi-before-missing.tsv" "$ACTIVITY_WIFI_HISTORY" || {
 
 rm -rf "$WIRELESS_ROOT/wlan0/wireless" "$WIRELESS_ROOT/wlan0/phy80211"
 rm "$IWCONFIG_CMD"
-publish_activity_wifi_sample 10130 1700000130 || {
-    echo "FAIL: first empty Wi-Fi sample publication returned an error" >&2
-    exit 1
-}
-publish_activity_wifi_sample 10160 1700000160 || {
-    echo "FAIL: second empty Wi-Fi sample publication returned an error" >&2
-    exit 1
-}
+expect_success "first empty Wi-Fi sample publication" \
+    publish_activity_wifi_sample 10130 1700000130
+expect_success "second empty Wi-Fi sample publication" \
+    publish_activity_wifi_sample 10160 1700000160
 grep -q '^sample' "$ACTIVITY_WIFI_HISTORY" || {
     echo "FAIL: a successful empty Wi-Fi scan was not recorded" >&2
     exit 1
@@ -377,10 +384,8 @@ cat > "$DEV_LIST" <<'EOF'
 192.0.2.10	02:00:00:10:00:10	private-host-1	1	4	1	reachable	1
 192.0.2.13	02:00:00:10:00:13	private-host-3	1	0	1	reachable	0
 EOF
-publish_activity_sample || {
-    echo "FAIL: collector device sample after Wi-Fi evidence checks failed" >&2
-    exit 1
-}
+expect_success "collector device sample after Wi-Fi evidence checks" \
+    publish_activity_sample
 [ -f "$ACTIVITY_DEVICE_PREVIOUS" ] || {
     echo "FAIL: the previous device sample did not rotate" >&2
     exit 1
@@ -405,7 +410,7 @@ awk -v start=9500 '
 TEST_MONO=10010
 seq=606
 export TEST_MONO
-publish_activity_sample
+expect_success "collector activity sample before history trim" publish_activity_sample
 
 awk 'END { exit NR == 600 ? 0 : 1 }' "$ACTIVITY_HISTORY" || {
     echo "FAIL: activity history exceeded its 600-row limit" >&2
@@ -419,7 +424,8 @@ last_seq=$(awk -F '\t' 'END { print $2 }' "$ACTIVITY_HISTORY")
 }
 
 activity_sources_valid=0
-publish_activity_device_sample 10080 1700000080 607
+expect_success "truncated collector device sample" \
+    publish_activity_device_sample 10080 1700000080 607
 awk -F '\t' 'NR==1 { exit !(NF==8 && $8==1) }' "$ACTIVITY_DEVICE_HISTORY" || {
     echo "FAIL: failed evidence sources still claimed a complete device sample" >&2
     exit 1
@@ -452,14 +458,14 @@ error_note() { :; }
 empty_state_file() { : > "$1"; }
 neighbor_failure=0
 : > "$LEASES_FILE"
-build_devices
+expect_success "readable lease and neighbor sources" build_devices
 [ "$activity_sources_valid" = 1 ] || { echo "FAIL: successful empty sources were invalid" >&2; exit 1; }
 rm "$LEASES_FILE"
-build_devices
+expect_success "unreadable lease source with best-effort device data" build_devices
 [ "$activity_sources_valid" = 0 ] || { echo "FAIL: lease read failure disappeared in parent scope" >&2; exit 1; }
 : > "$LEASES_FILE"
 neighbor_failure=1
-build_devices
+expect_success "unreadable neighbor source with best-effort device data" build_devices
 [ "$activity_sources_valid" = 0 ] || { echo "FAIL: neighbor command failure disappeared in parent scope" >&2; exit 1; }
 
 echo "collector activity tests PASSED"
