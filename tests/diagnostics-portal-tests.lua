@@ -71,6 +71,22 @@ assert(json:find('"event_class":"portal-logout"', 1, true),
     "explicit portal login evidence was not classified")
 assert(json:find('"stage":"baseline"', 1, true), "baseline rows were not retained")
 assert(json:find('"stage":"recovering"', 1, true), "upstream recovery row was lost")
+
+local low_budget_json, low_budget_error = d.export_event(dir, 1)
+assert(low_budget_json == nil and type(low_budget_error) == "string"
+    and low_budget_error:find("minimum export size", 1, true),
+    "an unencodable low budget did not fail explicitly")
+write("event.meta", "id=" .. string.rep("m", 40000) .. "\nend_state=recovered\n")
+local oversized_meta_json, oversized_meta_error = d.export_event(dir, 32768)
+assert(oversized_meta_json == nil and type(oversized_meta_error) == "string"
+    and oversized_meta_error:find("minimum export size", 1, true),
+    "oversized event metadata bypassed the export budget")
+write("event.meta", "id=portal-fixture\nstarted_utc=2026-10-21T00:00:00Z\nend_state=recovered\nboot=synthetic-boot-id\n")
+local normal_budget_json = d.export_event(dir, 32768)
+assert(normal_budget_json and #normal_budget_json <= 32768
+    and normal_budget_json:find('"format":"devmon-evidence"', 1, true),
+    "a normal 32768-byte budget unexpectedly failed")
+
 write("portal-fixture.json", json)
 local event = assert(d.parse_event_header_file(dir .. "/portal-fixture.json"))
 assert(event.portal_state == "login", "large boot/marks hid portal fields beyond the header")

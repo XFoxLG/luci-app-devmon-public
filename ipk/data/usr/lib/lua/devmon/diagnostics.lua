@@ -1293,6 +1293,10 @@ end
 -- Truncation drops middle "during" samples first; flags are reported in meta.
 function M.export_event(dir, max_bytes)
     max_bytes = tonumber(max_bytes) or 262144
+    if max_bytes ~= max_bytes or max_bytes < 1 then
+        return nil, "max_bytes must be a positive number"
+    end
+    max_bytes = math.floor(max_bytes)
     local meta = M.parse_meta(dir .. "/event.meta")
     local pre = read_samples(dir .. "/pre.tsv", 1200)
     local during_lines = M.read_lines(dir .. "/during.tsv", 2400)
@@ -1446,6 +1450,73 @@ function M.export_event(dir, max_bytes)
             end)(), ",") .. "]"
         parts[#parts + 1] = "}"
         return table.concat(parts)
+    end
+
+    local function minimum_export_size()
+        local saved_pre, saved_during, saved_recover = pre, during, recover
+        local saved_portal, saved_upstream = portal, upstream
+        local saved_dns_probes, saved_http_probes = dns_probes, http_probes
+        local saved_activity, saved_activity_available = activity, activity_available
+        local saved_activity_truncated, saved_activity_stale = activity_truncated, activity_stale
+        local saved_activity_missing = activity_missing
+        local saved_activity_devices = activity_devices
+        local saved_activity_devices_available = activity_devices_available
+        local saved_activity_devices_truncated = activity_devices_truncated
+        local saved_activity_devices_stale = activity_devices_stale
+        local saved_activity_devices_missing = activity_devices_missing
+        local saved_activity_leases, saved_activity_leases_truncated = activity_leases,
+            activity_leases_truncated
+        local saved_activity_leases_missing = activity_leases_missing
+        local saved_activity_wifi, saved_activity_wifi_available = activity_wifi,
+            activity_wifi_available
+        local saved_activity_wifi_truncated, saved_activity_wifi_missing =
+            activity_wifi_truncated, activity_wifi_missing
+        local saved_activity_wifi_samples, saved_snaps = activity_wifi_samples, snaps
+        local saved_truncated = truncated
+
+        pre, during, recover, portal, upstream = {}, {}, {}, {}, {}
+        dns_probes, http_probes = {}, {}
+        activity, activity_available, activity_truncated = {}, false, false
+        activity_stale, activity_missing = false, false
+        activity_devices, activity_devices_available = {}, false
+        activity_devices_truncated, activity_devices_stale = false, false
+        activity_devices_missing = false
+        activity_leases, activity_leases_truncated = {}, false
+        activity_leases_missing = false
+        activity_wifi, activity_wifi_available = {}, false
+        activity_wifi_truncated, activity_wifi_missing = false, false
+        activity_wifi_samples, snaps = {}, {}
+        truncated = false
+        local minimum = #assemble()
+
+        pre, during, recover = saved_pre, saved_during, saved_recover
+        portal, upstream = saved_portal, saved_upstream
+        dns_probes, http_probes = saved_dns_probes, saved_http_probes
+        activity, activity_available, activity_truncated = saved_activity,
+            saved_activity_available, saved_activity_truncated
+        activity_stale, activity_missing = saved_activity_stale, saved_activity_missing
+        activity_devices, activity_devices_available = saved_activity_devices,
+            saved_activity_devices_available
+        activity_devices_truncated, activity_devices_stale = saved_activity_devices_truncated,
+            saved_activity_devices_stale
+        activity_devices_missing = saved_activity_devices_missing
+        activity_leases, activity_leases_truncated = saved_activity_leases,
+            saved_activity_leases_truncated
+        activity_leases_missing = saved_activity_leases_missing
+        activity_wifi, activity_wifi_available = saved_activity_wifi,
+            saved_activity_wifi_available
+        activity_wifi_truncated, activity_wifi_missing = saved_activity_wifi_truncated,
+            saved_activity_wifi_missing
+        activity_wifi_samples, snaps = saved_activity_wifi_samples, saved_snaps
+        truncated = saved_truncated
+        return minimum
+    end
+
+    local minimum_size = minimum_export_size()
+    if max_bytes < minimum_size then
+        return nil, string.format(
+            "max_bytes %d is below the minimum export size %d",
+            max_bytes, minimum_size)
     end
 
     local json = assemble()
@@ -1668,9 +1739,8 @@ function M.export_event(dir, max_bytes)
         json = assemble()
     end
     if #json > max_bytes then
-        truncated = true
-        probe_truncated = true
-        json = assemble()
+        return nil, string.format(
+            "max_bytes %d cannot contain the exported event", max_bytes)
     end
     return json
 end
@@ -1892,7 +1962,12 @@ end
 -- CLI entry: export-event <dir> <max_bytes>
 if arg and arg[1] then
     if arg[1] == "export-event" then
-        io.write(M.export_event(arg[2], tonumber(arg[3])))
+        local output, err = M.export_event(arg[2], tonumber(arg[3]))
+        if not output then
+            io.stderr:write("diagnostics export failed: " .. tostring(err) .. "\n")
+            os.exit(1)
+        end
+        io.write(output)
         os.exit(0)
     end
 end
