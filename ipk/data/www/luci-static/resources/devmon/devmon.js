@@ -1021,7 +1021,13 @@
       (auth.ip_policy_restrictions ? ' · 策略限制页 ' + auth.ip_policy_restrictions : '') +
       (auth.ip_proxy_bans ? '（其中代理行为封禁 ' + auth.ip_proxy_bans + '）' : ''));
     var wan = w.wan || {};
-    setText(el('devmon-watch-wan'), wan.up ? '已连接 ' + (wan.ip || '') : '未连接');
+    if (wan.up === 0 || wan.route === 0) {
+      setText(el('devmon-watch-wan'), '未连接');
+    } else if (wan.up !== 1 || wan.route !== 1) {
+      setText(el('devmon-watch-wan'), '状态未知');
+    } else {
+      setText(el('devmon-watch-wan'), '已连接 ' + (wan.ip || ''));
+    }
     setText(el('devmon-watch-degraded'),
       (w.degraded && w.degraded.length) ? w.degraded.join('、') : '无');
     var sys = w.sys || {};

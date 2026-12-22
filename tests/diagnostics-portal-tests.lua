@@ -117,6 +117,13 @@ assert(d.classify_event({}, {
 }, {}, nil) == "unknown", "a later gateway reply does not fill an unknown outage sample")
 assert(d.classify_event({}, {observation({wan_up=0})}, {}, nil) == "wan-dhcp")
 assert(d.classify_event({}, {observation({route=0})}, {}, nil) == "wan-dhcp")
+local unknown_wan = observation({wan_up=-1, route=-1})
+assert(d.classify_event({}, {unknown_wan}, {}, nil) == "unknown",
+    "an unavailable WAN and route observation was classified as a confirmed outage")
+assert(d.classify_event({}, {
+    observation({wan_up=0, route=-1})
+}, {}, nil) == "wan-dhcp",
+    "an explicit WAN-down observation was lost when the route query was unknown")
 assert(d.classify_event({}, {observation()}, {}, { "", "start", "302", "0", "10", "login" })
     == "portal-logout")
 assert(d.classify_event({}, {observation()}, {},

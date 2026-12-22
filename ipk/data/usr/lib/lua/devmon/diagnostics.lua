@@ -1816,7 +1816,7 @@ end
 function M.classify_event(meta, during_lines, snapshots, portal_summary,
         policy_restriction_seen, recovery_lines, portal_login_seen)
     local stats = {
-        samples = 0, wan_down = 0, route_known = 0, route_down = 0,
+        samples = 0, wan_known = 0, wan_down = 0, route_known = 0, route_down = 0,
         gateway_known = 0, gateway_down = 0,
         pub_fail = 0, dns_fail = 0, http_fail = 0, ip_fail = 0,
         http_ok = 0, ip_ok = 0, dns_with_ip_ok = 0, memory_pressure = 0,
@@ -1832,11 +1832,18 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
             if sample_has_policy_restriction(f) then
                 policy_restriction_seen = true
             end
-            if num_or_zero(f[3]) == 0 then stats.wan_down = stats.wan_down + 1 end
-            if #f >= 25 and num_or_zero(f[22]) == 0 then
+            local wan_up = tonumber(f[3])
+            if wan_up == 0 then
+                stats.wan_down = stats.wan_down + 1
+                stats.wan_known = stats.wan_known + 1
+            elseif wan_up == 1 then
+                stats.wan_known = stats.wan_known + 1
+            end
+            local route = #f >= 25 and tonumber(f[22]) or nil
+            if route == 0 then
                 stats.route_known = stats.route_known + 1
                 stats.route_down = stats.route_down + 1
-            elseif #f >= 25 and tonumber(f[22]) == 1 then
+            elseif route == 1 then
                 stats.route_known = stats.route_known + 1
             end
             if #f >= 25 and num_or_zero(f[24]) == 0 then
@@ -1932,7 +1939,8 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
     local portal_login = portal_login_seen == true or portal_state:match("^login") ~= nil
     policy_restriction_seen = policy_restriction_seen
         or portal_state == "policy-restriction"
-    local wan_known_up = stats.samples > 0 and stats.wan_down == 0
+    local wan_known_up = stats.samples > 0
+        and (stats.wan_known or 0) == stats.samples and stats.wan_down == 0
     local route_known_up = stats.samples > 0 and stats.route_known == stats.samples
         and stats.route_down == 0
     local gateway_known_up = stats.samples > 0 and stats.gateway_known == stats.samples

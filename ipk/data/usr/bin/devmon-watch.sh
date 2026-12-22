@@ -1693,7 +1693,7 @@ ip_configured=0; list_configured "$IP_TARGETS" && ip_configured=1
     upstream_configured=0; list_configured "$UPSTREAM_TARGETS" && upstream_configured=1
 state="unknown"
 state_since_mono=0
-wan_up=0; wan_ip="-"; wan_route=0
+wan_up=-1; wan_ip="-"; wan_route=-1
 pub_ok=0; pub_total=0; pub_detail=""
 dns_local=3; dns_upstream=3
 http_ok=0; http_total=0; http_codes="pending"
@@ -1775,36 +1775,59 @@ ring_append() {
 }
 
 wan_probe() {
-    wan_up=0; wan_ip="-"; wan_route=0
+    wan_up=-1; wan_ip="-"; wan_route=-1
     old_gw_ip=$gw_ip
-    j=$("$UBUS_CMD" call network.interface.wan status 2>/dev/null | tr -d '\n\r\t')
+    wan_status=$("$UBUS_CMD" call network.interface.wan status 2>/dev/null)
+    wan_status_rc=$?
+    j=$(printf '%s\n' "$wan_status" | tr -d '\n\r\t')
     wan_fields=$(printf '%s\n' "$j" | awk '
         {
-            if ($0 ~ /"up"[[:space:]]*:[[:space:]]*true/) up=1
-            if (ip == "" && match($0, /"address"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
+            valid_object = $0 ~ /^[[:space:]]*\{.*\}[[:space:]]*$/
+            if (valid_object && $0 ~ /"up"[[:space:]]*:[[:space:]]*true([,}[:space:]]|$)/) {
+                up=1
+                up_known=1
+            } else if (valid_object && $0 ~ /"up"[[:space:]]*:[[:space:]]*false([,}[:space:]]|$)/) {
+                up=0
+                up_known=1
+            }
+            if (valid_object && ip == "" && match($0, /"address"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
                 value=substr($0, RSTART, RLENGTH)
                 sub(/^.*:[[:space:]]*"/, "", value)
                 sub(/"$/, "", value)
                 ip=value
             }
         }
-        END { printf "%d %s", up+0, (ip == "" ? "-" : ip) }
+        END { printf "%d %s", up_known ? up : -1, (ip == "" ? "-" : ip) }
     ')
     read -r wan_up wan_ip <<EOF
 $wan_fields
 EOF
-    case "$wan_up" in 0|1) : ;; *) wan_up=0 ;; esac
+    [ "$wan_status_rc" -eq 0 ] || {
+        wan_up=-1
+        wan_ip="-"
+    }
+    case "$wan_up" in -1|0|1) : ;; *) wan_up=-1 ;; esac
     [ -n "$wan_ip" ] || wan_ip="-"
-    default_route=$("$IP_CMD" -4 route show default 2>/dev/null | head -n1)
+    route_output=$("$IP_CMD" -4 route show default 2>/dev/null)
+    route_rc=$?
+    route_has_output=$(printf '%s\n' "$route_output" | awk 'NF { print 1; exit }')
+    default_route=$(printf '%s\n' "$route_output" | head -n1)
+    if [ "$route_rc" -ne 0 ]; then
+        wan_route=-1
+    elif [ -z "$route_has_output" ]; then
+        wan_route=0
+    elif [ "${default_route%% *}" = default ]; then
+        wan_route=1
+    else
+        wan_route=-1
+    fi
+    [ "$wan_route" = "1" ] || default_route=""
     wan_capture_dev=""
     set -- $default_route
     while [ "$#" -gt 1 ]; do
         if [ "$1" = dev ]; then wan_capture_dev=$2; break; fi
         shift
     done
-    if [ -n "$default_route" ]; then
-        wan_route=1
-    fi
     # Gateway reachability is a layer-separation signal, never part of the
     # pub vote: when the break is beyond the ISP gateway the gateway still
     # answers, and counting it in pub_ok would hide exactly those outages.
@@ -4036,7 +4059,13 @@ while [ "$watch_stopping" = 0 ]; do
     fingerprint_refresh
     clock_guard
 
-    [ "$wan_up" = "1" ] && [ "$wan_route" = "1" ] && wan_ok=1 || wan_ok=0
+    if [ "$wan_up" = "1" ] && [ "$wan_route" = "1" ]; then
+        wan_ok=1
+    elif [ "$wan_up" = "0" ] || [ "$wan_route" = "0" ]; then
+        wan_ok=0
+    else
+        wan_ok=-1
+    fi
 
     if [ "$pub_configured" != "1" ]; then
         pub_fails=0; pub_oks=0
@@ -4118,10 +4147,12 @@ while [ "$watch_stopping" = 0 ]; do
     else
         endpoint_fail_streak=0
     fi
-    if [ "$wan_ok" = "0" ]; then
+    if [ "$wan_ok" = "1" ]; then
+        wan_oks=$((wan_oks + 1)); wan_fails=0
+    elif [ "$wan_ok" = "0" ]; then
         wan_fails=$((wan_fails + 1)); wan_oks=0
     else
-        wan_oks=$((wan_oks + 1)); wan_fails=0
+        wan_fails=0; wan_oks=0
     fi
 
     # Manual "mark now" requests from the UI are handled inside the state
@@ -4169,7 +4200,7 @@ while [ "$watch_stopping" = 0 ]; do
                 state="suspect"
                 state_since_mono=$(now_mono_int)
                 event_start "$auth_layer_name"
-            elif [ "$wan_fails" -ge 1 ]; then
+            elif [ "$wan_ok" = "0" ] && [ "$wan_fails" -ge 1 ]; then
                 state="suspect"
                 state_since_mono=$(now_mono_int)
                 event_start "wan"

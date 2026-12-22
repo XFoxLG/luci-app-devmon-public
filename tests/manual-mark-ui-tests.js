@@ -696,11 +696,11 @@ console.log('stats-restore-ui: partial and uncertain failure results remain hone
 
 // Render the actual combined-status callback: an HTTP responder can still
 // require upstream network login, and old watcher payloads have no auth field.
-function renderLoginRequirement(auth, state) {
+function renderLoginRequirement(auth, state, wan) {
   const requests = [];
   const elements = {};
-  for (const id of ['devmon-watch-http', 'devmon-watch-ip', 'devmon-watch-banner',
-    'devmon-watch-state', 'devmon-collect-banner']) {
+  for (const id of ['devmon-watch-http', 'devmon-watch-ip', 'devmon-watch-wan',
+    'devmon-watch-banner', 'devmon-watch-state', 'devmon-collect-banner']) {
     elements[id] = { textContent: '', className: '' };
   }
   elements['devmon-root'] = { getAttribute: key => key === 'data-url-status' ? '/status' : '' };
@@ -725,6 +725,7 @@ function renderLoginRequirement(auth, state) {
     ts: 1794795000, state, degraded: [], event: null,
     http: { ok: 0, total: 2, codes: '302.0,302.0', age: 1 },
     ip: { ok: 2, total: 2, codes: '302.0,302.0', age: 1, state: 'ready' },
+    wan: wan || { up: 1, ip: '192.0.2.10', route: 1 },
     auth
   } });
   request.onload();
@@ -737,9 +738,20 @@ assert.match(loginElements['devmon-watch-banner'].textContent, /网络要求重�
 assert.match(loginElements['devmon-watch-state'].textContent, /^需要网络认证/);
 assert.match(loginElements['devmon-watch-http'].textContent, /登录页跳转 2/);
 assert.match(loginElements['devmon-watch-ip'].textContent, /有 HTTP 响应.*登录页跳转 2/);
+assert.equal(loginElements['devmon-watch-wan'].textContent, '已连接 192.0.2.10');
 loginElements = renderLoginRequirement({ state: 'suspect', http_login_redirects: 1 }, 'suspect');
 assert.match(loginElements['devmon-watch-banner'].textContent, /等待新的探测结果确认/);
 assert.match(loginElements['devmon-watch-state'].textContent, /^疑似需要网络认证/);
+loginElements = renderLoginRequirement({}, 'normal', { up: -1, ip: '-', route: 1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '状态未知');
+loginElements = renderLoginRequirement({}, 'normal', { up: 1, ip: '192.0.2.10', route: -1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '状态未知');
+loginElements = renderLoginRequirement({}, 'normal', { up: 0, ip: '-', route: 1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '未连接');
+loginElements = renderLoginRequirement({}, 'normal', { up: 0, ip: '-', route: -1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '未连接');
+loginElements = renderLoginRequirement({}, 'normal', { up: 1, ip: '-', route: 0 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '未连接');
 loginElements = renderLoginRequirement({ state: 'policy-restriction',
   http_policy_restrictions: 2, ip_policy_restrictions: 1 }, 'outage');
 assert.match(loginElements['devmon-watch-banner'].textContent, /网络策略限制页/);

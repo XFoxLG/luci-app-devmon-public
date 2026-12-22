@@ -73,12 +73,40 @@ if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
     echo '{"up": false, "address": []}'
     exit 0
 fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "command-failed" ]; then
+    echo 'temporary ubus failure'
+    exit 1
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "invalid-response" ]; then
+    echo '{"up": maybe}'
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "down" ]; then
+    echo '{"up": false, "address": []}'
+    exit 0
+fi
 echo '{"up": true, "address": [{"address": "192.0.2.10"}]}'
 STUB
 
 # fake ip: a default route exists, gateway 192.0.2.1
 cat > "$BIN/ip" <<'STUB'
 #!/bin/sh
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "command-failed" ]; then
+    exit 1
+fi
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "no-route" ]; then
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "invalid-response" ]; then
+    echo 'not a route response'
+    exit 0
+fi
 echo "default via 192.0.2.1 dev eth1"
 STUB
 
@@ -332,6 +360,7 @@ start_watch() {
     : > "$WATCH_ERR_FILE"
     env DEVMON_WATCH_DIR="$dir" \
         DEVMON_TEST_UBUS_STATE_FILE="${WATCH_TEST_UBUS_STATE_FILE:-}" \
+        DEVMON_TEST_IP_STATE_FILE="${WATCH_TEST_IP_STATE_FILE:-}" \
         WATCH_TEST_TAIL_SECONDS="${WATCH_TAIL_SECONDS:-0}" \
         DEVMON_SERVICE_LOCK="$WORK/devmon-service.lock" \
         DEVMON_UPTIME="$uptime_file" DEVMON_BOOT_FILE="$BOOT_FILE" \
@@ -1555,6 +1584,88 @@ WATCH_SKIP_SEEDED_RESULTS=
 unset WATCH_TEST_UBUS_STATE_FILE
 unset WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
 finish "pending and stale probe evidence stays unobserved"
+
+begin "WAN command failures remain unknown and do not open outage events"
+WD_WAN_UNKNOWN="$WORK/watch.wan-unknown"
+CUR_DIR="$WD_WAN_UNKNOWN"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.wan-unknown"
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.wan-unknown"
+printf 'command-failed\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+printf 'command-failed\n' > "$WATCH_TEST_IP_STATE_FILE"
+start_watch "$WD_WAN_UNKNOWN" fail 2 0
+wait_status "$WD_WAN_UNKNOWN" 40 || {
+    WATCH_TEST_UBUS_STATE_FILE= WATCH_TEST_IP_STATE_FILE=
+    stop_watch
+    fail "no status.json for unavailable WAN command fixture"
+}
+sleep 3
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":-1,' "$WD_WAN_UNKNOWN/status.json" \
+    || fail "failed ubus/ip commands were presented as confirmed WAN state"
+[ "$(state_of "$WD_WAN_UNKNOWN")" = "normal" ] \
+    || fail "unavailable WAN commands opened an outage"
+[ "$(event_traces "$WD_WAN_UNKNOWN")" = "no" ] \
+    || fail "unavailable WAN commands created false event evidence"
+WATCH_TEST_UBUS_STATE_FILE= WATCH_TEST_IP_STATE_FILE=
+finish "WAN command failures stay unknown"
+
+begin "invalid WAN responses and explicit route loss are distinguished"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.invalid-response"
+WATCH_TEST_IP_STATE_FILE=
+printf 'invalid-response\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WD_WAN_INVALID="$WORK/watch.wan-invalid"
+CUR_DIR="$WD_WAN_INVALID"
+start_watch "$WD_WAN_INVALID" ok 0 0
+wait_status "$WD_WAN_INVALID" 40 || { stop_watch; fail "no status.json for invalid ubus fixture"; }
+sleep 2
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":1,' "$WD_WAN_INVALID/status.json" \
+    || fail "invalid ubus response was treated as WAN down"
+[ "$(event_traces "$WD_WAN_INVALID")" = "no" ] \
+    || fail "invalid ubus response created false event evidence"
+
+WATCH_TEST_UBUS_STATE_FILE=
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.invalid-response"
+printf 'invalid-response\n' > "$WATCH_TEST_IP_STATE_FILE"
+WD_WAN_ROUTE_INVALID="$WORK/watch.route-invalid"
+CUR_DIR="$WD_WAN_ROUTE_INVALID"
+start_watch "$WD_WAN_ROUTE_INVALID" ok 0 0
+wait_status "$WD_WAN_ROUTE_INVALID" 40 || { stop_watch; fail "no status.json for invalid route fixture"; }
+sleep 2
+stop_watch
+grep -q '"wan":{"up":1,"ip":"192.0.2.10","route":-1,' "$WD_WAN_ROUTE_INVALID/status.json" \
+    || fail "invalid route response was treated as route loss"
+
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.down-route-unknown"
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.route-failed"
+printf 'down\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+printf 'command-failed\n' > "$WATCH_TEST_IP_STATE_FILE"
+WD_WAN_DOWN_ROUTE_UNKNOWN="$WORK/watch.down-route-unknown"
+CUR_DIR="$WD_WAN_DOWN_ROUTE_UNKNOWN"
+start_watch "$WD_WAN_DOWN_ROUTE_UNKNOWN" fail 2 0
+wait_state "$WD_WAN_DOWN_ROUTE_UNKNOWN" outage 40 || {
+    stop_watch
+    fail "explicit WAN-down state was erased by an unknown route query"
+}
+awk -F '\t' '$3 == 0 && $22 == -1 { found=1 } END { exit !found }' \
+    "$WD_WAN_DOWN_ROUTE_UNKNOWN/spool/during.tsv" \
+    || fail "explicit WAN-down and unknown route were not preserved together"
+stop_watch
+
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.no-route"
+printf 'no-route\n' > "$WATCH_TEST_IP_STATE_FILE"
+WD_WAN_NO_ROUTE="$WORK/watch.no-route"
+CUR_DIR="$WD_WAN_NO_ROUTE"
+start_watch "$WD_WAN_NO_ROUTE" fail 2 0
+wait_state "$WD_WAN_NO_ROUTE" outage 40 || {
+    stop_watch
+    fail "a successful empty route query did not confirm route loss"
+}
+awk -F '\t' '$22 == 0 { found=1 } END { exit !found }' "$WD_WAN_NO_ROUTE/spool/during.tsv" \
+    || fail "confirmed no-route observation was not kept in event evidence"
+stop_watch
+WATCH_TEST_UBUS_STATE_FILE= WATCH_TEST_IP_STATE_FILE=
+finish "invalid WAN responses and explicit route loss are distinguished"
 
 begin "without curl, ICMP plus DNS failures retain reduced-evidence fallback"
 WD_S10="$WORK/watch.s10"
