@@ -440,6 +440,14 @@ assert(long_policy_json:find('"event_class":"policy-restriction"', 1, true),
     "the unique middle policy sample was lost when the event source was bounded")
 assert(long_policy_json:find('"truncated":true', 1, true),
     "the long event did not report that its source was bounded")
+write("event.meta", "id=snapshot-budget\nend_state=recovered\n")
+write("pre.tsv", "")
+write("during.tsv", "")
+write("recover.tsv", "")
+write("portal.tsv", "")
+write("upstream.tsv", "")
+write("probe-dns.tsv", "")
+write("probe-http.tsv", "")
 os.execute('mkdir "' .. dir .. '/snapshots" 2>nul')
 write("snapshots/00-wan-capture.txt", "wan-capture\tstate=ok\n")
 write("snapshots/fingerprint_001.txt",
