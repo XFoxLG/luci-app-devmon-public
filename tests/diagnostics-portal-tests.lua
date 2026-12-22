@@ -288,6 +288,35 @@ assert(json:find('"probe_truncated":false', 1, true),
 assert(not json:find('"wifi_station_events_', 1, true),
     "legacy events without Wi-Fi sidecars gained empty Wi-Fi fields")
 
+-- A bounded event source must retain both its first observation and its
+-- newest observation while reporting that the source was cut.
+local long_during_rows = {}
+for sequence = 1, 2401 do
+    local rtt = 0
+    if sequence == 1 then rtt = 101 end
+    if sequence == 2401 then rtt = 909 end
+    long_during_rows[#long_during_rows + 1] = observation({rtt=rtt})
+end
+local long_recover_rows = {}
+for sequence = 1, 601 do
+    local rtt = 0
+    if sequence == 1 then rtt = 1901 end
+    if sequence == 601 then rtt = 9601 end
+    long_recover_rows[#long_recover_rows + 1] = observation({rtt=rtt})
+end
+write("event.meta", "id=bounded-tail\nend_state=recovered\n")
+write("during.tsv", table.concat(long_during_rows, "\n") .. "\n")
+write("recover.tsv", table.concat(long_recover_rows, "\n") .. "\n")
+json = d.export_event(dir, 5000000)
+assert(json:find('"pub_rtt_ms":101', 1, true)
+    and json:find('"pub_rtt_ms":909', 1, true),
+    "a long during source lost its first or newest observation")
+assert(json:find('"pub_rtt_ms":1901', 1, true)
+    and json:find('"pub_rtt_ms":9601', 1, true),
+    "a long recovery source lost its first or newest observation")
+assert(json:find('"truncated":true', 1, true),
+    "bounded during/recovery sources did not report truncation")
+
 -- A later successful portal sample must not erase an earlier explicit policy
 -- page from the event classification. The response body is never exported.
 write("event.meta", "id=policy-warning\nend_state=recovered\n")
@@ -566,7 +595,7 @@ assert(#missing_evidence == 0,
 local lease_export = json
 json = d.export_event(dir, 20000)
 assert(json == lease_export, "event-owned lease sidecar was consumed on re-export")
-write("activity-wifi.truncated", "")
+os.remove(dir .. "/activity-wifi.truncated")
 write("activity-wifi.tsv",
     "sample\t1\t-5000\t1700000030\tpre\t1\t0\n" ..
     "station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25\n" ..
@@ -637,18 +666,24 @@ json = d.export_event(dir, 20000)
 assert(json:find('"wifi_station_events_missing":true', 1, true),
     "Wi-Fi missing evidence was not reported")
 write("activity-wifi.tsv", "sample\t1\t-5000\t1700000030\tpre\t0\t0\n")
-write("activity-wifi.missing", "")
-write("activity-wifi.truncated", "")
+os.remove(dir .. "/activity-wifi.missing")
+os.remove(dir .. "/activity-wifi.truncated")
+os.remove(dir .. "/activity-wifi.gap")
 json = d.export_event(dir, 20000)
 assert(json:find('"wifi_station_events_available":true', 1, true)
     and json:find('"wifi_station_events_missing":false', 1, true)
     and json:find('"wifi_station_events_truncated":false', 1, true),
     "successful empty Wi-Fi sample was treated as missing or truncated")
+write("activity-wifi.gap", "")
+json = d.export_event(dir, 20000)
+assert(json:find('"wifi_station_events_truncated":true', 1, true),
+    "an unpaired Wi-Fi gap marker was not exported as truncation")
+os.remove(dir .. "/activity-wifi.gap")
 write("activity-leases.missing", "1\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"lease_events_missing":true', 1, true), "DHCP capture loss was hidden")
 write("activity-leases.capture", "configured\n")
-write("activity-leases.capture.missing", "")
+os.remove(dir .. "/activity-leases.capture.missing")
 json = d.export_event(dir, 20000)
 assert(json:find('"lease_capture_state":"configured"', 1, true)
     and json:find('"lease_capture_state_missing":false', 1, true),
@@ -699,9 +734,9 @@ write("activity-devices.missing", "1\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"activity_devices":{"state":"unavailable","missing":true', 1, true),
     "missing device activity was not represented honestly")
-write("activity-devices.missing", "")
-write("activity-devices.truncated", "")
-write("activity-devices.stale", "")
+os.remove(dir .. "/activity-devices.missing")
+os.remove(dir .. "/activity-devices.truncated")
+os.remove(dir .. "/activity-devices.stale")
 write("activity.stale", "1\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"stale":true', 1, true),
@@ -716,7 +751,7 @@ json = d.export_event(dir, 20000)
 assert(json:find('"state":"unavailable"', 1, true)
     and json:find('"missing":true', 1, true),
     "missing activity source was not represented honestly")
-write("activity.missing", "")
+os.remove(dir .. "/activity.missing")
 
 write("event.meta", "id=activity-device-budget\nend_state=recovered\n")
 write("pre.tsv", "")

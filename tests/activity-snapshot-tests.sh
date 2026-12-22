@@ -384,6 +384,25 @@ grep -qF "$(printf 'sample\t1\t-5000\t1700000030\tpre\t0\t0')" \
 }
 
 reset_spool
+cat > "$ACTIVITY_WIFI_SOURCE" <<'EOF'
+sample	1	1010.000	1700000030	1	1	1
+station	1	1010.000	1700000030	wlan0	02:11:22:33:44:55	25
+EOF
+activity_snapshot_take
+grep -qF "$(printf 'sample\t1\t-5000\t1700000030\tpre\t1\t1')" \
+    "$SPOOL/activity-wifi.tsv" || {
+    echo "FAIL: complete Wi-Fi sample after a gap was discarded instead of marked" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+grep -qF "$(printf 'station\t1\t-5000\t1700000030\tpre\twlan0\t02:11:22:33:44:55\t25')" \
+    "$SPOOL/activity-wifi.tsv" || {
+    echo "FAIL: complete Wi-Fi sample after a gap lost its station rows" >&2
+    cat "$SPOOL/activity-wifi.tsv" >&2
+    exit 1
+}
+
+reset_spool
 ACTIVITY_TEST_NOW=1400
 awk 'BEGIN {
     for (i = 1000; i < 1258; i++) {

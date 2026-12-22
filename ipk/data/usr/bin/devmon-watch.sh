@@ -272,7 +272,14 @@ probe_phase_for_start() {
 
 probe_lock_acquire() {
     exec 9>>"$WDIR/probe-record.lock" || return 1
-    flock -x 9 2>/dev/null
+    if [ "${1:-}" = nonblocking ]; then
+        flock -n -x 9 2>/dev/null
+    else
+        flock -x 9 2>/dev/null
+    fi
+    lock_rc=$?
+    [ "$lock_rc" = 0 ] || exec 9>&-
+    return "$lock_rc"
 }
 
 probe_lock_release() {
@@ -3008,8 +3015,8 @@ activity_wifi_snapshot_take() {
         }
         function finish_sample(    i, phase) {
             if (!have_sample) return
-            if (!sample_valid || station_count != expected_stations ||
-                source_dropped != 0) {
+            if (source_dropped != 0) gap=1
+            if (!sample_valid || station_count != expected_stations) {
                 mark_truncated()
                 if (sample_mono > cursor) gap=1
                 have_sample=0
@@ -3400,6 +3407,7 @@ activity_device_snapshot_take() {
 }
 
 event_start() {
+    [ -z "$active_event" ] || return 1
     active_event=$(event_id_new)
     event_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     event_started_mono=$(now_mono)
@@ -3552,13 +3560,39 @@ event_close() {
         case "$partial_rounds" in ''|*[!0-9]*) partial_rounds=0 ;; esac
         [ "$partial_rounds" -gt 0 ] && close_state="degraded"
     fi
-    probe_lock_acquire || {
+    if [ "$close_state" = interrupted ] || [ "${3:-}" = nonblocking ]; then
+        probe_lock_acquire nonblocking
+    else
+        probe_lock_acquire
+    fi || {
         degr_add "probe-record-lock-timeout"
-        return 0
+        return 1
     }
-    : > "$SPOOL/probes.closed"
+    if [ "${watch_worker_stop_failed:-0}" = 1 ]; then
+        probe_lock_release
+        echo 'devmon-watch: worker stop timed out; active spool retained for retry' >&2
+        return 1
+    fi
+    existing_end_state=$(sed -n 's/^end_state=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    if [ -z "$existing_end_state" ]; then
+        event_meta_tmp="$SPOOL/event.meta.tmp.$$"
+        if ! { cat "$SPOOL/event.meta" &&
+            printf 'closed_utc=%s\nend_state=%s\nmarks=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$close_state" "$event_marks"
+        } > "$event_meta_tmp" || ! chmod 600 "$event_meta_tmp" \
+            || ! mv "$event_meta_tmp" "$SPOOL/event.meta"; then
+            rm -f "$event_meta_tmp"
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not close event metadata; evidence retained in spool' >&2
+            return 1
+        fi
+    fi
+    if ! : > "$SPOOL/probes.closed"; then
+        probe_lock_release
+        return 1
+    fi
     probe_lock_release
-    printf 'closed_utc=%s\nend_state=%s\nmarks=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$close_state" "$event_marks" >> "$SPOOL/event.meta"
+    event_persisted=0
     if [ "$CAP_LUA" = "1" ]; then
         budget_epoch=$(cat "$BUDGET_FILE" 2>/dev/null | cut -d' ' -f1)
         budget_bytes=$(cat "$BUDGET_FILE" 2>/dev/null | cut -d' ' -f2)
@@ -3597,8 +3631,9 @@ event_close() {
         if [ "$persist_ok" = "1" ]; then
             out="$EVDIR/$active_event.json"
             tmpout="$EVDIR/.$active_event.tmp"
-            if "$LUA_BIN" "$LUA_SCRIPT" export-event "$SPOOL" "$event_max" > "$tmpout" 2>>"$LOG_FILE" && [ -s "$tmpout" ]; then
-                mv "$tmpout" "$out"
+            if "$LUA_BIN" "$LUA_SCRIPT" export-event "$SPOOL" "$event_max" > "$tmpout" 2>>"$LOG_FILE" \
+                && [ -s "$tmpout" ] && mv "$tmpout" "$out"; then
+                event_persisted=1
                 chmod 600 "$out" 2>/dev/null
                 printf '%s %d\n' "$budget_epoch" $((budget_bytes + sz)) > "$BUDGET_FILE"
                 n_files=$(ls -1 "$EVDIR" 2>/dev/null | grep -c '\.json$')
@@ -3609,13 +3644,15 @@ event_close() {
                 done
             else
                 degr_add "export-failed"
-                mv "$SPOOL" "$OVERFLOW/$active_event" 2>/dev/null
             fi
-        else
-            mv "$SPOOL" "$OVERFLOW/$active_event" 2>/dev/null
         fi
-    else
-        mv "$SPOOL" "$OVERFLOW/$active_event" 2>/dev/null
+    fi
+    if [ "$event_persisted" = 0 ]; then
+        if [ -e "$OVERFLOW/$active_event" ] || ! mv "$SPOOL" "$OVERFLOW/$active_event"; then
+            degr_add "event-persist-failed"
+            echo 'devmon-watch: could not persist closed event; evidence retained in spool' >&2
+            return 1
+        fi
     fi
     # Hard caps: overflow dirs and processed mark files cannot grow forever.
     ov_max=$((event_max_count + 4))
@@ -3636,6 +3673,29 @@ event_close() {
     active_event=""
     event_layers=""
     event_marks=""
+}
+
+recover_unclosed_event() {
+    [ -f "$SPOOL/event.meta" ] || return 0
+    recover_event_id=$(sed -n 's/^id=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    case "$recover_event_id" in
+        ''|*[!A-Za-z0-9-]*)
+            echo 'devmon-watch: invalid event id; evidence retained in spool' >&2
+            return 1
+            ;;
+    esac
+    recover_end_state=$(sed -n 's/^end_state=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    if [ -n "$recover_end_state" ] \
+        && { [ -s "$EVDIR/$recover_event_id.json" ] || [ -f "$OVERFLOW/$recover_event_id/event.meta" ]; }; then
+        return 0
+    fi
+    active_event="$recover_event_id"
+    event_started_utc=$(sed -n 's/^started_utc=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    event_started_mono=$(sed -n 's/^started_mono=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    event_layers=$(sed -n 's/^layers=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    event_marks=$(sed -n 's/^marks=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    # Persist the recorded window before a new event can reuse this spool.
+    event_close "${recover_end_state:-interrupted}" "tick-complete" nonblocking
 }
 
 marks_process() {
@@ -3813,18 +3873,6 @@ printf '%s\n' "$$" > "$WDIR/watch.pid"
 dns_worker_pid=""; http_worker_pid=""
 DEVMON_WATCH_MAIN_PID=$$
 export DEVMON_WATCH_MAIN_PID
-[ "$dns_configured" = "1" ] || rm -f "$WDIR/dns.result" 2>/dev/null
-    [ "$CAP_NSLOOKUP" = "1" ] && [ "$dns_configured" = "1" ] \
-        && { dns_worker_loop & dns_worker_pid=$!; }
-if [ "$CAP_CURL" = "1" ]; then
-    # A restart can retain /tmp. Previous-generation results are not this
-    # worker's first observation, even if their timestamp is recent.
-    rm -f "$WDIR/http.result" "$WDIR/ip.result"
-    if [ "$http_configured" = "1" ] || [ "$ip_configured" = "1" ]; then
-        http_worker_loop & http_worker_pid=$!
-    fi
-fi
-trap 'portal_tmp_cleanup' EXIT
 
 finish_watch_workers() {
     # Poll before wait so shutdown remains bounded. An inherited shared lock
@@ -3849,9 +3897,32 @@ finish_watch_workers() {
             wait "$worker" 2>/dev/null || :
         fi
     done
+    if [ "$worker_failed" != 0 ]; then
+        echo 'devmon-watch: worker stop timed out; forcing remaining workers down' >&2
+        for worker in $dns_worker_pid $http_worker_pid $wan_capture_pid; do
+            kill -9 "$worker" 2>/dev/null || :
+        done
+        dns_worker_pid=""
+        http_worker_pid=""
+        wan_capture_pid=""
+    fi
     [ "$worker_failed" = 0 ] || echo 'devmon-watch: worker stop timed out' >&2
     return "$worker_failed"
 }
+
+recover_unclosed_event || exit 1
+[ "$dns_configured" = "1" ] || rm -f "$WDIR/dns.result" 2>/dev/null
+    [ "$CAP_NSLOOKUP" = "1" ] && [ "$dns_configured" = "1" ] \
+        && { dns_worker_loop & dns_worker_pid=$!; }
+if [ "$CAP_CURL" = "1" ]; then
+    # A restart can retain /tmp. Previous-generation results are not this
+    # worker's first observation, even if their timestamp is recent.
+    rm -f "$WDIR/http.result" "$WDIR/ip.result"
+    if [ "$http_configured" = "1" ] || [ "$ip_configured" = "1" ]; then
+        http_worker_loop & http_worker_pid=$!
+    fi
+fi
+trap 'portal_tmp_cleanup' EXIT
 
 round=0
 last_tick_mono=0
@@ -4231,3 +4302,12 @@ while [ "$watch_stopping" = 0 ]; do
     watch_main_sleep_pid=""
 done
 finish_watch_workers
+worker_stop_rc=$?
+if [ "$worker_stop_rc" != 0 ]; then
+    watch_worker_stop_failed=1
+else
+    watch_worker_stop_failed=0
+fi
+event_close interrupted "tick-complete"
+event_close_rc=$?
+[ "$worker_stop_rc" = 0 ] && [ "$event_close_rc" = 0 ] || exit 1

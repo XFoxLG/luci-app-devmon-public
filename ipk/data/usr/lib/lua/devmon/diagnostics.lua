@@ -18,19 +18,38 @@ function M.json_escape(s)
     return s
 end
 
--- Read bounded lines of a text file. Returns list of trimmed lines.
-function M.read_lines(path, max_lines)
+local function marker_present(path)
+    local f = io.open(path, "r")
+    if not f then return false end
+    f:close()
+    return true
+end
+
+-- Read bounded lines of a text file. Returns lines and whether the source
+-- exceeded the bound. When keep_tail is true, retain the first max_lines - 1
+-- lines and the latest source line so bounded exports keep both endpoints.
+function M.read_lines(path, max_lines, keep_tail)
     local out = {}
     local f = io.open(path, "r")
-    if not f then return out end
+    if not f then return out, false end
     local n = 0
+    local limit = max_lines or 5000
+    local truncated = false
     for line in f:lines() do
         n = n + 1
-        if n > (max_lines or 5000) then break end
-        out[#out + 1] = line
+        if n <= limit then
+            out[#out + 1] = line
+        else
+            truncated = true
+            if keep_tail and limit > 0 then
+                out[limit] = line
+            else
+                break
+            end
+        end
     end
     f:close()
-    return out
+    return out, truncated
 end
 
 -- Parse a "key=value" meta file into a table.
@@ -793,8 +812,8 @@ local function read_activity(dir)
     local lines = M.read_lines(dir .. "/activity.tsv", 601)
     local available = #lines > 0
     local truncated = #lines > 600
-        or #M.read_lines(dir .. "/activity.truncated", 1) > 0
-    local stale = #M.read_lines(dir .. "/activity.stale", 1) > 0
+        or marker_present(dir .. "/activity.truncated")
+    local stale = marker_present(dir .. "/activity.stale")
     if #lines > 600 then table.remove(lines, 1) end
     local previous_offset = nil
 
@@ -826,7 +845,7 @@ local function read_activity(dir)
         end
     end
     return rows, available, truncated, stale,
-        #M.read_lines(dir .. "/activity.missing", 1) > 0
+        marker_present(dir .. "/activity.missing")
 end
 
 local function valid_activity_ip(value)
@@ -859,9 +878,9 @@ local function read_activity_devices(dir)
     local sample_by_seq = {}
     local available = #lines > 0
     local truncated = #lines > 1300
-        or #M.read_lines(dir .. "/activity-devices.truncated", 1) > 0
-    local stale = #M.read_lines(dir .. "/activity-devices.stale", 1) > 0
-    local missing = #M.read_lines(dir .. "/activity-devices.missing", 1) > 0
+        or marker_present(dir .. "/activity-devices.truncated")
+    local stale = marker_present(dir .. "/activity-devices.stale")
+    local missing = marker_present(dir .. "/activity-devices.missing")
     local current
 
     for _, line in ipairs(lines) do
@@ -1033,10 +1052,10 @@ local function read_activity_leases(dir)
     local lines = M.read_lines(dir .. "/activity-leases.tsv", 129)
     local rows = {}
     local truncated = #lines > 128
-        or #M.read_lines(dir .. "/activity-leases.truncated", 1) > 0
+        or marker_present(dir .. "/activity-leases.truncated")
     local capture_state_lines = M.read_lines(dir .. "/activity-leases.capture", 1)
     local capture_state = capture_state_lines[1]
-    local capture_missing = #M.read_lines(dir .. "/activity-leases.capture.missing", 1) > 0
+    local capture_missing = marker_present(dir .. "/activity-leases.capture.missing")
     if capture_state ~= nil and capture_state ~= "configured"
         and capture_state ~= "unavailable" and capture_state ~= "conflict"
         and capture_state ~= "unknown" then
@@ -1075,7 +1094,7 @@ local function read_activity_leases(dir)
             truncated = true
         end
     end
-    return rows, truncated, #M.read_lines(dir .. "/activity-leases.missing", 1) > 0,
+    return rows, truncated, marker_present(dir .. "/activity-leases.missing"),
         capture_state, capture_missing
 end
 
@@ -1084,8 +1103,9 @@ local function read_activity_wifi(dir)
     local samples = {}
     local events = {}
     local truncated = #lines > 1024
-        or #M.read_lines(dir .. "/activity-wifi.truncated", 1) > 0
-    local missing = #M.read_lines(dir .. "/activity-wifi.missing", 1) > 0
+        or marker_present(dir .. "/activity-wifi.truncated")
+        or marker_present(dir .. "/activity-wifi.gap")
+    local missing = marker_present(dir .. "/activity-wifi.missing")
     local current
     local previous_offset
     local previous_epoch
@@ -1302,9 +1322,11 @@ function M.export_event(dir, max_bytes)
     max_bytes = math.floor(max_bytes)
     local meta = M.parse_meta(dir .. "/event.meta")
     local pre = read_samples(dir .. "/pre.tsv", 1200)
-    local during_lines = M.read_lines(dir .. "/during.tsv", 2400)
+    local during_lines, during_truncated =
+        M.read_lines(dir .. "/during.tsv", 2400, true)
     local during = samples_from_lines(during_lines)
-    local recover_lines = M.read_lines(dir .. "/recover.tsv", 600)
+    local recover_lines, recover_truncated =
+        M.read_lines(dir .. "/recover.tsv", 600, true)
     local recover = samples_from_lines(recover_lines)
     local portal, portal_summary, policy = read_portal_samples(dir)
     for _, lines in ipairs({during_lines, recover_lines}) do
@@ -1347,7 +1369,7 @@ function M.export_event(dir, max_bytes)
     end)
     while #http_probes > 128 do table.remove(http_probes, 1) end
     local probe_truncated = dns_dropped or http_dropped
-        or #M.read_lines(dir .. "/probes.truncated", 1) > 0
+        or marker_present(dir .. "/probes.truncated")
     local activity, activity_available, activity_truncated,
         activity_stale, activity_missing = read_activity(dir)
     local activity_devices, activity_devices_available, activity_devices_truncated,
@@ -1370,7 +1392,7 @@ function M.export_event(dir, max_bytes)
     local snaps = read_snapshots(dir .. "/snapshots")
     local event_class = M.classify_event(
         meta, during_lines, snaps, portal_summary, policy.seen)
-    local truncated = false
+    local truncated = during_truncated or recover_truncated
 
     local function assemble()
         local parts = {}

@@ -146,7 +146,7 @@ case "$key" in
     devmon.main.http_interval) echo 5 ;;
     devmon.main.confirm_fail) echo 1 ;;
     devmon.main.recover_ok) echo 1 ;;
-    devmon.main.tail_seconds) echo 0 ;;
+    devmon.main.tail_seconds) echo "${WATCH_TEST_TAIL_SECONDS:-0}" ;;
     devmon.main.http_timeout) echo 2 ;;
     devmon.main.http_target) echo 'https://example.invalid/health' ;;
     devmon.main.ping_timeout) echo 1 ;;
@@ -305,7 +305,9 @@ start_watch() {
     wireless_root="${9:-$dir/wireless}"
     brctl_cmd="${10:-$BIN/no-brctl}"
     iwconfig_cmd="${11:-$BIN/no-iwconfig}"
-    rm -rf "$dir" "$WORK/evidence"
+    if [ "${WATCH_PRESERVE_DIR:-0}" != 1 ]; then
+        rm -rf "$dir" "$WORK/evidence"
+    fi
     rm -f "$dir/ping.state"
     mkdir -p "$dir"
     : > "$dir/nfqueue"
@@ -327,6 +329,7 @@ start_watch() {
     : > "$WATCH_ERR_FILE"
     env DEVMON_WATCH_DIR="$dir" \
         DEVMON_TEST_UBUS_STATE_FILE="${WATCH_TEST_UBUS_STATE_FILE:-}" \
+        WATCH_TEST_TAIL_SECONDS="${WATCH_TAIL_SECONDS:-0}" \
         DEVMON_SERVICE_LOCK="$WORK/devmon-service.lock" \
         DEVMON_UPTIME="$uptime_file" DEVMON_BOOT_FILE="$BOOT_FILE" \
         DEVMON_ACTIVITY_HISTORY_PATH="$WATCH_ACTIVITY_FILE" \
@@ -372,9 +375,7 @@ start_watch() {
 }
 
 stop_watch() {
-    # Let the watcher's TERM trap release its worker children. Killing only the
-    # outer shell with -9 leaves those children behind on the Windows/BusyBox
-    # compatibility runtime and makes later timing scenarios flaky.
+    # Give TERM enough time to reap workers and persist any active evidence.
     stop_pids="$WATCH_PID"
     if [ -n "${CUR_DIR:-}" ] && [ -f "$CUR_DIR/watch.pid" ]; then
         recorded_pid=$(cat "$CUR_DIR/watch.pid" 2>/dev/null)
@@ -387,11 +388,33 @@ stop_watch() {
     for stop_pid in $stop_pids; do
         kill -TERM "$stop_pid" 2>/dev/null
     done
-    sleep 1
-    for stop_pid in $stop_pids; do
-        kill -9 "$stop_pid" 2>/dev/null
+    stop_wait=0
+    stop_running=1
+    while [ "$stop_wait" -lt 35 ]; do
+        stop_running=0
+        for stop_pid in $stop_pids; do
+            kill -0 "$stop_pid" 2>/dev/null || continue
+            if [ -r "/proc/$stop_pid/stat" ]; then
+                read -r stop_stat < "/proc/$stop_pid/stat" || continue
+                stop_stat=${stop_stat##*) }
+                case "$stop_stat" in Z\ *) continue ;; esac
+            fi
+            stop_running=1
+        done
+        [ "$stop_running" = 1 ] || break
+        sleep 1
+        stop_wait=$((stop_wait + 1))
     done
+    if [ "$stop_running" = 1 ]; then
+        fail "watcher TERM shutdown timed out after 35s"
+        for stop_pid in $stop_pids; do
+            kill -9 "$stop_pid" 2>/dev/null
+        done
+    fi
     wait "$WATCH_PID" 2>/dev/null
+    stop_rc=$?
+    [ "$stop_rc" = 0 ] || fail "watcher TERM shutdown exited with $stop_rc"
+    [ "$stop_running" = 0 ] && [ "$stop_rc" = 0 ]
 }
 
 # wait_status <dir> <max_seconds>
@@ -597,58 +620,247 @@ stop_watch
 st=$(state_of "$WD_S2")
 [ "$st" = "suspect" ] || [ "$st" = "outage" ] || fail "expected suspect/outage, got '$st'"
 [ "$(event_traces "$WD_S2")" = "yes" ] || fail "real break created no event"
-[ -f "$WD_S2/spool/portal.tsv" ] || fail "real break did not create portal evidence"
-grep -q '^-' "$WD_S2/spool/activity.tsv" || \
+S2_EVENT_DIR=$(closed_event_dir "$WD_S2") || fail "stopped outage was not preserved in overflow"
+[ -f "$S2_EVENT_DIR/portal.tsv" ] || fail "real break did not create portal evidence"
+grep -q '^-' "$S2_EVENT_DIR/activity.tsv" || \
     fail "event omitted its aggregate pre-event activity sample"
-grep -q 'pre' "$WD_S2/spool/activity.tsv" || \
+grep -q 'pre' "$S2_EVENT_DIR/activity.tsv" || \
     fail "event omitted the available pre-event aggregate sample"
 grep -Eq '192\.0\.2\.|02:00:00|syntheticclient|br-lan|eth1' \
-    "$WD_S2/spool/activity.tsv" && \
+    "$S2_EVENT_DIR/activity.tsv" && \
     fail "aggregate activity evidence retained a device or interface identity"
-grep -q '192.0.2.10' "$WD_S2/spool/activity-devices.tsv" || \
+grep -q '192.0.2.10' "$S2_EVENT_DIR/activity-devices.tsv" || \
     fail "event omitted the observed LAN device address"
-grep -q '02:11:22:33:44:55' "$WD_S2/spool/activity-devices.tsv" || \
+grep -q '02:11:22:33:44:55' "$S2_EVENT_DIR/activity-devices.tsv" || \
     fail "event omitted the observed LAN device MAC address"
-grep -q 'syntheticclient' "$WD_S2/spool/activity-devices.tsv" || \
+grep -q 'syntheticclient' "$S2_EVENT_DIR/activity-devices.tsv" || \
     fail "event omitted the observed DHCP hostname"
 [ "$(wc -l < "$WD_S2/capture.calls" 2>/dev/null)" = 1 ] || fail "event did not capture exactly once after portal completion"
 grep -q 'eth1.*192.0.2.10.*192.0.2.1 192.0.2.2 192.0.2.3 203.0.113.53' "$WD_S2/capture.calls" || fail "capture lacks WAN identity or upstream/public target set"
-grep -q 'unavailable' "$WD_S2/spool/portal.tsv" 2>/dev/null || \
+grep -q 'unavailable' "$S2_EVENT_DIR/portal.tsv" 2>/dev/null || \
     fail "no-curl portal evidence must say unavailable"
 awk -F '\t' '$1 == "meta" && $2 == "l2-snapshot" && $3 == 1 { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "first LAN-side snapshot lacks bounded metadata"
 awk -F '\t' '$1 == "net" && $2 == "br-lan" && $3 == 1000 && $4 == 10 { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "first LAN-side snapshot lacks interface counters"
 awk -F '\t' '$1 == "arp" && $2 == "br-lan" && $3 == "0x2" && $4 == 2 { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "ARP evidence was not aggregated without addresses"
 awk -F '\t' '$1 == "fdb" && $2 == "unavailable" { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "missing bridge command did not degrade cleanly"
 awk -F '\t' '$1 == "wifi" && $2 == "-" && $3 == "no-wireless" { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "missing wireless devices did not degrade cleanly"
 awk -F '\t' '$1 == "delta" && $2 == "net" && $3 == "br-lan" &&
     $4 == "RX_bytes" && $5 == 120 { found=1 } END { exit !found }' \
-    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    "$S2_EVENT_DIR/snapshots/l2_002.txt" 2>/dev/null || \
     fail "second LAN-side snapshot did not compute the interface delta"
 awk -F '\t' '$1 == "delta" && $2 == "softnet" && $3 == 0 &&
     $4 == "dropped" && $5 == 1 { found=1 } END { exit !found }' \
-    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    "$S2_EVENT_DIR/snapshots/l2_002.txt" 2>/dev/null || \
     fail "second LAN-side snapshot did not compute the softnet delta"
 awk -F '\t' '$1 == "delta" && $2 == "softnet" && $3 == 1 &&
     $4 == "processed" && $5 == 20 { found=1 } END { exit !found }' \
-    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    "$S2_EVENT_DIR/snapshots/l2_002.txt" 2>/dev/null || \
     fail "softnet hexadecimal counters were not decoded"
-grep -qF 'aa:bb:cc' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null && \
+grep -qF 'aa:bb:cc' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null && \
     fail "LAN-side evidence retained raw MAC addresses"
-grep -qF '192.0.2.10' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null && \
+grep -qF '192.0.2.10' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null && \
     fail "LAN-side evidence retained a raw IP address"
-[ "$(wc -c < "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || echo 999999)" -lt 16384 ] || \
+[ "$(wc -c < "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || echo 999999)" -lt 16384 ] || \
     fail "LAN-side snapshot exceeded its bounded size"
 finish "real break escalated to an event"
+
+begin "TERM closes an active event as interrupted without losing evidence"
+WD_INTERRUPT="$WORK/watch.interrupted"
+CUR_DIR="$WD_INTERRUPT"
+WATCH_TAIL_SECONDS=60
+start_watch "$WD_INTERRUPT" fail 0 1
+WATCH_TAIL_SECONDS=
+wait_status "$WD_INTERRUPT" 40 || { stop_watch; fail "no status.json for interrupted-event fixture"; }
+wait_state "$WD_INTERRUPT" outage 40 || \
+    { stop_watch; fail "interrupted-event fixture did not reach outage"; }
+wait_path "$WD_INTERRUPT/spool/snapshots/l2_002.txt" 40 || \
+    { stop_watch; fail "interrupted-event fixture has no second LAN snapshot"; }
+printf 'ok\n' > "$WD_INTERRUPT/ping.state"
+write_results "$WD_INTERRUPT" 2 0 2 1
+wait_state "$WD_INTERRUPT" recovering 40 || \
+    { stop_watch; fail "interrupted-event fixture did not reach its recovery tail"; }
+cp -R "$WD_INTERRUPT/spool" "$WORK/interrupted-before"
+stop_watch
+INTERRUPTED_EVENT_DIR=$(closed_event_dir "$WD_INTERRUPT") || \
+    fail "TERM moved no active event into overflow"
+grep -q '^end_state=interrupted$' "$INTERRUPTED_EVENT_DIR/event.meta" || \
+    fail "TERM-closed event did not record end_state=interrupted"
+[ "$(grep -c '^end_state=' "$INTERRUPTED_EVENT_DIR/event.meta")" = 1 ] || \
+    fail "TERM-closed event recorded more than one end state"
+[ "$(grep -c '^closed_utc=' "$INTERRUPTED_EVENT_DIR/event.meta")" = 1 ] || \
+    fail "TERM-closed event recorded more than one closure"
+[ -s "$INTERRUPTED_EVENT_DIR/during.tsv" ] || \
+    fail "interrupted event lost during samples"
+[ -s "$INTERRUPTED_EVENT_DIR/recover.tsv" ] || \
+    fail "interrupted event lost recovery samples"
+[ -s "$INTERRUPTED_EVENT_DIR/portal.tsv" ] || \
+    fail "interrupted event lost portal evidence"
+[ -s "$INTERRUPTED_EVENT_DIR/upstream.tsv" ] || \
+    fail "interrupted event lost upstream evidence"
+[ -s "$INTERRUPTED_EVENT_DIR/snapshots/l2_001.txt" ] || \
+    fail "interrupted event lost its first LAN snapshot"
+[ -s "$INTERRUPTED_EVENT_DIR/snapshots/l2_002.txt" ] || \
+    fail "interrupted event lost its second LAN snapshot"
+for interrupted_evidence in during.tsv recover.tsv portal.tsv upstream.tsv; do
+    interrupted_bytes=$(wc -c < "$WORK/interrupted-before/$interrupted_evidence")
+    head -c "$interrupted_bytes" "$INTERRUPTED_EVENT_DIR/$interrupted_evidence" \
+        > "$WORK/interrupted-prefix.tsv"
+    cmp "$WORK/interrupted-before/$interrupted_evidence" "$WORK/interrupted-prefix.tsv" || \
+        fail "TERM shutdown changed existing $interrupted_evidence"
+done
+for interrupted_snapshot in l2_001.txt l2_002.txt; do
+    cmp "$WORK/interrupted-before/snapshots/$interrupted_snapshot" \
+        "$INTERRUPTED_EVENT_DIR/snapshots/$interrupted_snapshot" || \
+        fail "TERM shutdown changed existing $interrupted_snapshot"
+done
+WATCH_EXPORT_LUA="${DEVMON_TEST_LUA:-lua5.1}"
+if command -v "$WATCH_EXPORT_LUA" >/dev/null 2>&1; then
+    "$WATCH_EXPORT_LUA" "$ROOT/../ipk/data/usr/lib/lua/devmon/diagnostics.lua" \
+        export-event "$INTERRUPTED_EVENT_DIR" 262144 > "$WD_INTERRUPT/export.json" || \
+        fail "interrupted overflow event could not be exported"
+    "$JSON_PYTHON" - "$WD_INTERRUPT/export.json" <<'PY' || fail "interrupted event export lost its evidence or end state"
+import json, sys
+event = json.load(open(sys.argv[1]))
+assert event["meta"]["end_state"] == "interrupted", event["meta"]
+assert event["during"], event
+assert event["recover"], event
+assert event["portal"], event
+assert event["upstream"], event
+assert len(event["snapshots"]) >= 2, event
+PY
+else
+    echo "  SKIP: interrupted event Lua export ($WATCH_EXPORT_LUA missing)"
+fi
+finish "TERM preserves active event evidence with an interrupted end state"
+
+begin "restart persists an unclosed event before replacing the spool"
+WD_RESTART="$WORK/watch.restart"
+CUR_DIR="$WD_RESTART"
+rm -rf "$WD_RESTART" "$WORK/evidence"
+mkdir -p "$WD_RESTART/spool/snapshots" "$WD_RESTART/overflow"
+cat > "$WD_RESTART/spool/event.meta" <<'EOF'
+id=E20261221T000000-001
+started_utc=2026-12-21T00:00:00Z
+started_mono=1000.00
+layers=pub+wan
+probe_interval=1
+confirm_fail=1
+recover_ok=1
+tail_seconds=0
+EOF
+printf '1000.00\t1797801600\t0\t-\t0\t3\n' > "$WD_RESTART/spool/during.tsv"
+printf '1001.00\t1797801601\t1\t192.0.2.10\t3\t3\n' > "$WD_RESTART/spool/recover.tsv"
+printf 'portal\tstart\t0\t-1\t0\tunavailable\tno-curl\t-\n' > "$WD_RESTART/spool/portal.tsv"
+printf 'start\t192.0.2.1\t0\tok\t1\t3\n' > "$WD_RESTART/spool/upstream.tsv"
+printf 'snapshot-before-restart\n' > "$WD_RESTART/spool/snapshots/l2_001.txt"
+cp -R "$WD_RESTART/spool" "$WORK/restart-before"
+WATCH_PRESERVE_DIR=1
+start_watch "$WD_RESTART" ok 2 0
+wait_status "$WD_RESTART" 40 || { stop_watch; fail "no status.json for restart-recovery fixture"; }
+wait_path "$WD_RESTART/overflow/E20261221T000000-001/event.meta" 40 || \
+    { stop_watch; fail "restart did not persist the unclosed event"; }
+grep -q '^end_state=interrupted$' \
+    "$WD_RESTART/overflow/E20261221T000000-001/event.meta" || \
+    fail "restart recovery did not mark the event interrupted"
+for restart_evidence in during.tsv recover.tsv portal.tsv upstream.tsv snapshots/l2_001.txt; do
+    cmp "$WORK/restart-before/$restart_evidence" \
+        "$WD_RESTART/overflow/E20261221T000000-001/$restart_evidence" || \
+        fail "restart recovery changed recorded $restart_evidence"
+done
+stop_watch
+WATCH_PRESERVE_DIR=
+finish "restart closes an unclosed event before initializing a new spool"
+
+begin "failed restart persistence retains the spool for a successful retry"
+WD_RETRY="$WORK/watch.restart-retry"
+CUR_DIR="$WD_RETRY"
+rm -rf "$WD_RETRY" "$WORK/evidence"
+mkdir -p "$WD_RETRY/overflow"
+cp -R "$WORK/restart-before" "$WD_RETRY/spool"
+printf 'occupied\n' > "$WD_RETRY/overflow/E20261221T000000-001"
+WATCH_PRESERVE_DIR=1
+start_watch "$WD_RETRY" ok 2 0
+RETRY_WAIT=0
+RETRY_RUNNING=1
+while [ "$RETRY_WAIT" -lt 40 ]; do
+    if ! kill -0 "$WATCH_PID" 2>/dev/null; then
+        RETRY_RUNNING=0
+        break
+    fi
+    if [ -r "/proc/$WATCH_PID/stat" ]; then
+        read -r RETRY_STAT < "/proc/$WATCH_PID/stat"
+        RETRY_STAT=${RETRY_STAT##*) }
+        case "$RETRY_STAT" in Z\ *) RETRY_RUNNING=0; break ;; esac
+    fi
+    sleep 1
+    RETRY_WAIT=$((RETRY_WAIT + 1))
+done
+if [ "$RETRY_RUNNING" = 1 ]; then
+    fail "failed restart persistence did not exit within 40s"
+    stop_watch
+fi
+wait "$WATCH_PID" 2>/dev/null
+RETRY_EXIT=$?
+[ "$RETRY_EXIT" = 1 ] || fail "failed restart persistence exited with $RETRY_EXIT"
+grep -q '^end_state=interrupted$' "$WD_RETRY/spool/event.meta" || \
+    fail "failed restart persistence omitted its interrupted end state"
+cmp "$WORK/restart-before/during.tsv" "$WD_RETRY/spool/during.tsv" || \
+    fail "failed restart persistence replaced the recorded window"
+[ ! -e "$WD_RETRY/status.json" ] || fail "failed persistence started a new watcher window"
+rm -f "$WD_RETRY/overflow/E20261221T000000-001"
+start_watch "$WD_RETRY" ok 2 0
+wait_status "$WD_RETRY" 40 || { stop_watch; fail "retry did not start after preserving the event"; }
+stop_watch
+[ "$(grep -c '^end_state=' "$WD_RETRY/overflow/E20261221T000000-001/event.meta")" = 1 ] || \
+    fail "retry recorded a duplicate end state"
+[ "$(grep -c '^closed_utc=' "$WD_RETRY/overflow/E20261221T000000-001/event.meta")" = 1 ] || \
+    fail "retry recorded a duplicate closure"
+cmp "$WORK/restart-before/during.tsv" "$WD_RETRY/overflow/E20261221T000000-001/during.tsv" || \
+    fail "retry changed the recorded window"
+WATCH_PRESERVE_DIR=
+finish "failed restart persistence is explicit and retryable"
+
+begin "restart leaves an already exported event closed once"
+WD_CLOSED_RESTART="$WORK/watch.closed-restart"
+CUR_DIR="$WD_CLOSED_RESTART"
+rm -rf "$WD_CLOSED_RESTART" "$WORK/evidence"
+mkdir -p "$WD_CLOSED_RESTART/spool" "$WORK/evidence"
+cat > "$WD_CLOSED_RESTART/spool/event.meta" <<'EOF'
+id=E20261221T000000-002
+started_utc=2026-12-21T00:00:00Z
+started_mono=1000.00
+layers=pub
+closed_utc=2026-12-21T00:01:00Z
+end_state=recovered
+marks=
+EOF
+printf '{"meta":{"id":"E20261221T000000-002","end_state":"recovered"}}\n' \
+    > "$WORK/evidence/E20261221T000000-002.json"
+cp "$WORK/evidence/E20261221T000000-002.json" "$WORK/closed-restart-before.json"
+WATCH_PRESERVE_DIR=1
+start_watch "$WD_CLOSED_RESTART" ok 2 0
+wait_status "$WD_CLOSED_RESTART" 40 || { stop_watch; fail "no status.json for already-closed restart fixture"; }
+grep -q '"event":null' "$WD_CLOSED_RESTART/status.json" || \
+    fail "restart reopened an already exported event"
+stop_watch
+cmp "$WORK/closed-restart-before.json" "$WORK/evidence/E20261221T000000-002.json" || \
+    fail "restart replaced an already exported event"
+[ "$(grep -c '^end_state=' "$WD_CLOSED_RESTART/spool/event.meta")" = 1 ] || \
+    fail "restart closed an already exported event again"
+[ ! -e "$WD_CLOSED_RESTART/overflow/E20261221T000000-002" ] || \
+    fail "restart duplicated an already exported event in overflow"
+WATCH_PRESERVE_DIR=
+finish "restart preserves an already exported event without duplicate closure"
 
 begin "LAN-side parsers aggregate bridge and Wi-Fi counters without identifiers"
 WD_S2B="$WORK/watch.s2b"
@@ -690,7 +902,8 @@ wait_status "$WD_S2B" 40 || fail "no status.json for parser fixture"
 wait_path "$WD_S2B/spool/snapshots/l2_001.txt" 40 || \
     fail "parser fixture produced no LAN-side snapshot"
 stop_watch
-L2_FIX="$WD_S2B/spool/snapshots/l2_001.txt"
+L2_EVENT_DIR=$(closed_event_dir "$WD_S2B") || fail "stopped parser fixture was not preserved in overflow"
+L2_FIX="$L2_EVENT_DIR/snapshots/l2_001.txt"
 awk -F '\t' '$1 == "fdb" && $2 == "master" && $3 == "lan1" &&
     $4 == "reachable" && $5 == 2 { found=1 } END { exit !found }' "$L2_FIX" || \
     fail "bridge FDB parser did not aggregate by scope/port/state"
@@ -786,7 +999,8 @@ wait_status "$WD_S2C" 40 || fail "no status.json for phy80211 fixture"
 wait_path "$WD_S2C/spool/snapshots/l2_001.txt" 40 || \
     fail "phy80211 fixture produced no LAN-side snapshot"
 stop_watch
-L2_PHY="$WD_S2C/spool/snapshots/l2_001.txt"
+L2_PHY_EVENT_DIR=$(closed_event_dir "$WD_S2C") || fail "stopped phy80211 fixture was not preserved in overflow"
+L2_PHY="$L2_PHY_EVENT_DIR/snapshots/l2_001.txt"
 awk -F '\t' '$1 == "wifi" && $2 == "phy1-ap0" && $3 == 1 &&
     $4 == 2 && $5 == 0 && $6 == 900 && $7 == 1200 { found=1 }
     END { exit !found }' "$L2_PHY" 2>/dev/null || \
