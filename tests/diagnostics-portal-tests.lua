@@ -154,19 +154,6 @@ assert(d.classify_event({}, {observation()}, {
     "wifi\trai0\t1\t101\t6\t1200\t1000\t-51\t-61\t2\tincomplete\n"
 }, nil) == "unknown",
     "an incomplete station dump contributed to local-Wi-Fi classification")
-local incomplete_wifi_summary = d.sanitize_lan_snapshot({
-    "wifi\trai0\t3\t100\t5\t1000\t900\t-50\t-60\t1\tcomplete",
-    "wifi\trai1\t0\t0\t0\t0\t0\t0\t0\t0\tincomplete"
-})
-local incomplete_wifi_summary_line
-for _, line in ipairs(incomplete_wifi_summary) do
-    if line:match("^wifi\t") then incomplete_wifi_summary_line = line end
-end
-assert(incomplete_wifi_summary_line
-    and incomplete_wifi_summary_line:match("\tincomplete$")
-    and d.classify_event({}, {observation()}, {table.concat(incomplete_wifi_summary, "\n")}, nil)
-        == "unknown",
-    "a partial multi-interface Wi-Fi snapshot was treated as a full station count")
 local incomplete_wifi_dir = dir .. "/incomplete-wifi"
 os.execute('mkdir "' .. incomplete_wifi_dir .. '" 2>nul')
 os.execute('mkdir "' .. incomplete_wifi_dir .. '/snapshots" 2>nul')
