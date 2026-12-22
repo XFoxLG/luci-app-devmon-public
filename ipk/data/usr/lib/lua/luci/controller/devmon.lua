@@ -1341,7 +1341,13 @@ function action_events()
         write_json('{"events":[],"error":"diagnostics-module-unavailable"}')
         return
     end
-    local events = diag.list_events("/etc/devmon/evidence", 50)
+    local uci = require("luci.model.uci").cursor()
+    local evidence_dir = tostring(uci:get("devmon", "main", "evidence_dir") or "")
+        :gsub("[^%w%.:/_%-]", "")
+    if not evidence_dir:match("^/") then
+        evidence_dir = "/etc/devmon/evidence"
+    end
+    local events = diag.list_events(evidence_dir, 50)
     local parts = {}
     for i, ev in ipairs(events) do
         local portal_state = (ev.portal_state or ""):gsub('[^%w%-]', "")

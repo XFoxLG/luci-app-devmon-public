@@ -891,11 +891,12 @@ end
 --     would otherwise silently turn the new UI column back into "未记录".
 do
     reset()
+    local expected_event_dir = "/etc/devmon/evidence"
     package.preload["devmon.diagnostics"] = function()
         return {
             list_events = function(dir, limit)
-                check(dir == "/etc/devmon/evidence",
-                    "19: fixed evidence directory", dir)
+                check(dir == expected_event_dir,
+                    "19: configured event evidence directory", dir)
                 check(limit == 50, "19: event limit", limit)
                 return {
                     {
@@ -973,6 +974,33 @@ do
         and body:find('"portal_state":"policy-restriction"', 1, true) ~= nil
         and body:find('"portal_code":403', 1, true) ~= nil,
         "19: policy restriction evidence did not cross the controller API", body)
+
+    reset()
+    local event_id = "E20261020T000000-000"
+    expected_event_dir = "/tmp/devmoneventsafe"
+    CURRENT_UCI:set("devmon", "main", "evidence_dir", "/tmp/devmon event;safe")
+    event_files[expected_event_dir .. "/" .. event_id .. ".json"] = '{"id":"custom"}'
+    package.preload["devmon.diagnostics"] = function()
+        return {
+            list_events = function(dir, limit)
+                check(dir == expected_event_dir,
+                    "19: custom event evidence directory was not used", dir)
+                check(limit == 50, "19: custom event limit", limit)
+                return { { id = event_id } }
+            end
+        }
+    end
+    mod.action_events()
+    package.preload["devmon.diagnostics"] = nil
+    body = HTTP.output()
+    check(body:find('"id":"' .. event_id .. '"', 1, true) ~= nil,
+        "19: event in the custom evidence directory was not listed", body)
+    HTTP.reset()
+    HTTP.form.id = event_id
+    mod.action_event_download()
+    check(HTTP.output() == '{"id":"custom"}',
+        "19: listed event in the custom evidence directory was not downloadable",
+        HTTP.output())
 end
 
 -- 19a. Event downloads read the configured evidence directory, with the same
