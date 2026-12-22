@@ -117,6 +117,33 @@ activity_snapshot_take
 assert_device_samples 2
 
 reset_spool
+cat > "$ACTIVITY_SOURCE" <<'EOF'
+1020.00	10	5	5	1	1	4
+EOF
+activity_snapshot_take
+awk -F '\t' 'NF == 10 && $10 == 10 && $8 == 0 && $9 == 0 { found=1 }
+    END { exit !found }' "$SPOOL/activity.tsv" || {
+    echo "FAIL: first aggregate activity import had a non-zero baseline delta" >&2
+    exit 1
+}
+printf '1025.00\t11\t5\t5\t2\t2\t6\n' >> "$ACTIVITY_SOURCE"
+activity_snapshot_take
+awk -F '\t' 'NF == 10 && $10 == 11 && $8 == 1 && $9 == 0 { found=1 }
+    END { exit !found }' "$SPOOL/activity.tsv" || {
+    echo "FAIL: first new aggregate activity row lost its online join" >&2
+    cat "$SPOOL/activity.tsv" >&2
+    exit 1
+}
+printf '1030.00\t12\t5\t5\t1\t1\t3\n' >> "$ACTIVITY_SOURCE"
+activity_snapshot_take
+awk -F '\t' 'NF == 10 && $10 == 12 && $8 == 0 && $9 == 1 { found=1 }
+    END { exit !found }' "$SPOOL/activity.tsv" || {
+    echo "FAIL: first new aggregate activity row lost its online leave" >&2
+    cat "$SPOOL/activity.tsv" >&2
+    exit 1
+}
+
+reset_spool
 rm -f "$ACTIVITY_SOURCE"
 activity_snapshot_take
 [ -f "$SPOOL/activity.missing" ] || {

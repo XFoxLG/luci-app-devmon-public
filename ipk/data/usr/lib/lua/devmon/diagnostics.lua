@@ -1841,8 +1841,8 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
             elseif #f >= 27 and num_or_zero(f[26]) > 0 then
                 stats.ip_ok = stats.ip_ok + 1
             end
-            local flags = f[18] or ""
-            if flags:find("memory%-pressure") then
+            local mem_avail = tonumber(f[17])
+            if mem_avail and mem_avail > 0 and mem_avail < 4096 then
                 stats.memory_pressure = stats.memory_pressure + 1
             end
         end

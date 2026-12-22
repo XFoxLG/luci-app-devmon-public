@@ -34,7 +34,7 @@ local function observation(opts)
         tostring(opts.dns_local or 0), tostring(opts.dns_upstream or 0),
         tostring(opts.http_ok or 2), "2",
         "100", "16000", "0", "0", "0",
-        "0.2", "12000", opts.flags or "",
+        "0.2", tostring(opts.mem_avail or 12000), opts.flags or "",
         "10", "10", tostring(opts.rtt or 0),
         tostring(opts.route or 1), "192.0.2.1", tostring(opts.gateway or 1),
         "000.28,000.28",
@@ -127,13 +127,33 @@ assert(d.classify_event({}, {observation({wan_up=0})}, {},
     { "", "start", "403", "0", "10", "policy-restriction" })
     == "policy-restriction",
     "explicit policy warning was hidden by a concurrent inferred WAN failure")
+local resource_dir = dir .. "/resource-pressure"
+os.execute('mkdir "' .. resource_dir .. '" 2>nul')
+os.execute('mkdir "' .. resource_dir .. '/snapshots" 2>nul')
+local function resource_write(name, body)
+    local f = assert(io.open(resource_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+resource_write("event.meta", "id=resource-pressure\nend_state=recovered\n")
+resource_write("pre.tsv", "")
+resource_write("during.tsv",
+    observation({mem_avail=2048}) .. "\n" .. observation({mem_avail=3072}) .. "\n")
+resource_write("recover.tsv", "")
+resource_write("portal.tsv", "")
+resource_write("upstream.tsv", "")
+resource_write("probe-dns.tsv", "")
+resource_write("probe-http.tsv", "")
+resource_write("snapshots/fingerprint_001.txt", "")
+assert(d.export_event(resource_dir, 20000):find('"event_class":"router%-resource"'),
+    "actual low-memory sample values did not classify a router-resource event")
 assert(d.classify_event({}, {
-    observation({flags="memory-pressure"}),
-    observation({flags="memory-pressure"})
+    observation({mem_avail=2048}),
+    observation({mem_avail=4095})
 }, {}, nil) == "router-resource")
 assert(d.classify_event({}, {
-    observation({flags="memory-pressure"}),
-    observation()
+    observation({mem_avail=2048}),
+    observation({mem_avail=4096})
 }, {}, nil) == "unknown",
     "one transient memory sample must not relabel an upstream event")
 assert(d.classify_event({}, {observation({pub_ok=0, http_ok=0, ip_ok=0})},

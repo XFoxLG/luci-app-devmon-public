@@ -2745,13 +2745,24 @@ EOF
         rm -f "$SPOOL/activity.stale"
     fi
     activity_last_seq=0
+    activity_previous_online=""
     if [ -s "$activity_file" ]; then
-        activity_last_seq=$(tail -n 1 "$activity_file" | awk -F '\t' 'NF == 10 { print $10 }')
+        activity_cursor=$(tail -n 1 "$activity_file" | awk -F '\t' '
+            NF == 10 && $5 ~ /^[0-9]+$/ && $10 ~ /^[0-9]+$/ {
+                print $5 "\t" $10
+            }')
+        IFS="$(printf '\t')" read -r activity_previous_online activity_last_seq <<EOF
+$activity_cursor
+EOF
         case "$activity_last_seq" in ''|*[!0-9]*) activity_last_seq=0 ;; esac
     fi
     activity_rows=$(awk -F '\t' -v last_seq="$activity_last_seq" \
+        -v previous_online="$activity_previous_online" \
         -v event_started_mono="$event_started_mono" \
         -v recovery_started_mono="${state_since_mono:-0}" -v state="$state" '
+        BEGIN {
+            if (previous_online ~ /^[0-9]+$/) have_previous = 1
+        }
         NF == 7 && $1 ~ /^[0-9]+([.][0-9]+)?$/ \
             && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ \
             && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ \
