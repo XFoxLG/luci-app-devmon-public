@@ -1381,7 +1381,13 @@ function action_event_download()
         write_json('{"error":"invalid-event-id"}')
         return
     end
-    local path = "/etc/devmon/evidence/" .. event_id .. ".json"
+    local uci = require("luci.model.uci").cursor()
+    local evidence_dir = tostring(uci:get("devmon", "main", "evidence_dir") or "")
+        :gsub("[^%w%.:/_%-]", "")
+    if not evidence_dir:match("^/") then
+        evidence_dir = "/etc/devmon/evidence"
+    end
+    local path = evidence_dir .. "/" .. event_id .. ".json"
     -- Match devmon-watch.sh's maximum event_max_bytes (1 MiB).
     local content = read_file_limited(path, 1048576)
     if not content or content == "" then

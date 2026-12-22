@@ -180,6 +180,7 @@ local protocol_detail_text = nil
 local domain_detail_text = nil
 local dpi_day_text = nil
 local dpi_pending_day_text = nil
+local event_files = {}
 local written_files = nil
 local executed = {}
 local fail_command_pattern = nil
@@ -251,6 +252,9 @@ io.open = function(path, mode)
         end
         if path == "/tmp/devmon/stats/dpi/domains.tsv" and domain_detail_text ~= nil then
             return fake_readable(domain_detail_text)
+        end
+        if event_files[path] ~= nil then
+            return fake_readable(event_files[path])
         end
         -- This suite is also runnable on a router. A missing fixture must be
         -- absence, never permission to read that router's live status or
@@ -395,6 +399,7 @@ local function reset(seed_rules)
     domain_detail_text = nil
     dpi_day_text = nil
     dpi_pending_day_text = nil
+    event_files = {}
     written_files = {}
     fail_command_pattern = nil
     backup_listing = nil
@@ -968,6 +973,27 @@ do
         and body:find('"portal_state":"policy-restriction"', 1, true) ~= nil
         and body:find('"portal_code":403', 1, true) ~= nil,
         "19: policy restriction evidence did not cross the controller API", body)
+end
+
+-- 19a. Event downloads read the configured evidence directory, with the same
+--      default used by the recorder when the option is absent or invalid.
+do
+    reset()
+    local event_id = "E20261020T000000-000"
+    event_files["/etc/devmon/evidence/" .. event_id .. ".json"] = '{"id":"default"}'
+    HTTP.form.id = event_id
+    mod.action_event_download()
+    check(HTTP.output() == '{"id":"default"}',
+        "19a: default event evidence directory was not used", HTTP.output())
+
+    reset()
+    CURRENT_UCI:set("devmon", "main", "evidence_dir", "/tmp/devmon event;safe")
+    event_files["/tmp/devmoneventsafe/" .. event_id .. ".json"] = '{"id":"custom"}'
+    HTTP.form.id = event_id
+    mod.action_event_download()
+    check(HTTP.output() == '{"id":"custom"}',
+        "19a: configured and sanitized event evidence directory was not used",
+        HTTP.output())
 end
 
 -- 19b. The page's combined status endpoint must merge collector, recorder and
