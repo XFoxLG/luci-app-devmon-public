@@ -511,7 +511,7 @@ assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
     and not json:find("rai0", 1, true)
     and not json:find("PrivateSSID") and not json:find("router%-private")
     and not json:find("private%.example") and not json:find("token=secret"),
-    "snapshot export leaked addresses, interface names, SSIDs or URLs")
+    "snapshot export leaked addresses, interface names, SSIDs or URLs: " .. json)
 local fast_error_dir = dir .. "/fast-rtt-error"
 os.execute('mkdir "' .. fast_error_dir .. '" 2>nul')
 os.execute('mkdir "' .. fast_error_dir .. '/snapshots" 2>nul')
