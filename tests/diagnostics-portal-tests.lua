@@ -411,6 +411,22 @@ assert(not json:find("根据安全策略", 1, true), "portal body text leaked in
 assert(d.classify_event({}, {observation()}, {},
     { "", "start", "403", "0", "10", "unexpected" }) == "unknown",
     "a generic HTTP 403 was misclassified as a policy restriction")
+local long_policy_rows = {}
+local unique_policy_row = observation({pub_ok=0, http_ok=0, ip_ok=0})
+    .. string.rep("\t0", 13) .. "\t0\t0\t1\t0"
+for sequence = 1, 2401 do
+    long_policy_rows[#long_policy_rows + 1] =
+        sequence == 2400 and unique_policy_row or observation()
+end
+write("event.meta", "id=long-policy-warning\nend_state=recovered\n")
+write("during.tsv", table.concat(long_policy_rows, "\n") .. "\n")
+write("recover.tsv", "")
+write("portal.tsv", "")
+json = d.export_event(dir, 5000000)
+assert(json:find('"event_class":"policy-restriction"', 1, true),
+    "the unique middle policy sample was lost when the event source was bounded")
+assert(json:find('"truncated":true', 1, true),
+    "the long event did not report that its source was bounded")
 write("portal.tsv", "")
 os.execute('mkdir "' .. dir .. '/snapshots" 2>nul')
 write("snapshots/00-wan-capture.txt", "wan-capture\tstate=ok\n")

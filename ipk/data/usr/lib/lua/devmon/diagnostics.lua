@@ -135,6 +135,35 @@ local function sample_has_policy_restriction(fields)
         and (num_or_zero(fields[43]) > 0 or num_or_zero(fields[44]) > 0)
 end
 
+local function record_policy_sample(policy, line)
+    local fields = M.split_tsv(line)
+    if sample_has_policy_restriction(fields) then
+        policy.seen = true
+        if #fields >= 46 then
+            policy.proxy = policy.proxy
+                or num_or_zero(fields[45]) > 0 or num_or_zero(fields[46]) > 0
+            policy.shared = policy.shared
+                or num_or_zero(fields[43]) > num_or_zero(fields[45])
+                or num_or_zero(fields[44]) > num_or_zero(fields[46])
+        end
+    end
+end
+
+local function read_event_policy_samples(dir, policy)
+    -- Event rows are bounded for JSON output, but a middle row may be the only
+    -- explicit policy evidence. Stream the source for this fixed summary so
+    -- the export limit cannot rewrite the event classification.
+    for _, name in ipairs({"during.tsv", "recover.tsv"}) do
+        local file = io.open(dir .. "/" .. name, "r")
+        if file then
+            for line in file:lines() do
+                record_policy_sample(policy, line)
+            end
+            file:close()
+        end
+    end
+end
+
 local function sample_json(line)
     local fields = M.split_tsv(line)
     local keys
@@ -1352,19 +1381,7 @@ function M.export_event(dir, max_bytes)
         M.read_lines(dir .. "/recover.tsv", 600, true)
     local recover = samples_from_lines(recover_lines)
     local portal, portal_summary, policy = read_portal_samples(dir)
-    for _, lines in ipairs({during_lines, recover_lines}) do
-        for _, line in ipairs(lines) do
-            local f = M.split_tsv(line)
-            if sample_has_policy_restriction(f) then
-                policy.seen = true
-                if #f >= 46 then
-                    policy.proxy = policy.proxy or num_or_zero(f[45]) > 0 or num_or_zero(f[46]) > 0
-                    policy.shared = policy.shared or num_or_zero(f[43]) > num_or_zero(f[45])
-                        or num_or_zero(f[44]) > num_or_zero(f[46])
-                end
-            end
-        end
-    end
+    read_event_policy_samples(dir, policy)
     local policy_type = ""
     if policy.proxy and policy.shared then policy_type = "mixed"
     elseif policy.proxy then policy_type = "proxy-ban"
