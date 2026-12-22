@@ -213,8 +213,12 @@ wait_state() {
         grep -q "\"state\":\"$wanted\"" "$directory/status.json" 2>/dev/null && return 0
         sleep 1
     done
-    grep -q "\"state\":\"$wanted\"" "$directory/status.json" 2>/dev/null && return 0
-    cat "$directory/status.json" "$directory/err" 2>/dev/null || :
+    final_status=$(cat "$directory/status.json" 2>/dev/null || :)
+    case "$final_status" in
+        *"\"state\":\"$wanted\""*) return 0 ;;
+    esac
+    printf '%s\n' "$final_status"
+    cat "$directory/err" 2>/dev/null || :
     echo "FAIL: expected $wanted in $directory" >&2
     return 1
 }
