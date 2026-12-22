@@ -1781,12 +1781,14 @@ wan_probe() {
     wan_status=$("$UBUS_CMD" call network.interface.wan status 2>/dev/null)
     wan_status_rc=$?
     if [ "$wan_status_rc" -eq 0 ]; then
-        wan_json_fields=$(printf '%s\n' "$wan_status" \
-            | "$JSONFILTER_CMD" -t '@' -t '@.up' -e '@.up' 2>/dev/null) \
-            || wan_json_fields=""
-        set -- $wan_json_fields
-        if [ "$#" -eq 3 ] && [ "$1" = object ] && [ "$2" = boolean ]; then
-            case "$3" in
+        wan_root_type=$(printf '%s\n' "$wan_status" \
+            | "$JSONFILTER_CMD" -t '@' 2>/dev/null) || wan_root_type=""
+        wan_up_type=$(printf '%s\n' "$wan_status" \
+            | "$JSONFILTER_CMD" -t '@.up' 2>/dev/null) || wan_up_type=""
+        if [ "$wan_root_type" = object ] && [ "$wan_up_type" = boolean ]; then
+            wan_up_value=$(printf '%s\n' "$wan_status" \
+                | "$JSONFILTER_CMD" -e '@.up' 2>/dev/null) || wan_up_value=""
+            case "$wan_up_value" in
                 1|true) wan_up=1 ;;
                 0|false) wan_up=0 ;;
             esac
