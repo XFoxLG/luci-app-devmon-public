@@ -371,8 +371,8 @@ local l2_snapshot =
     "delta\twifi\trai0\ttx_failed\t1\n"
 write("snapshots/l2_001.txt", l2_snapshot)
 write("snapshots/l2_002.txt", l2_snapshot)
-json = d.export_event(dir, 4000)
-assert(#json <= 4000, "fingerprint retention exceeded the event budget")
+json = d.export_event(dir, 2500)
+assert(#json <= 2500, "fingerprint retention exceeded the event budget")
 assert(json:find("fingerprint-summary", 1, true),
     "budget trimming discarded the compact fingerprint")
 assert(json:find("probe-ua-omitted", 1, true) and json:find("ua_state=omitted", 1, true),
@@ -392,9 +392,6 @@ assert(json:find("wifi\\taggregate\\t3", 1, true),
     "aggregate Wi-Fi activity was not retained: " .. json)
 assert(json:find("station-changes\\tjoins=1", 1, true),
     "station activity changes were not retained")
-assert(json:find("wifi-station\\trai0\\t02:11:22:33:44:55", 1, true)
-    and json:find("station-join\\trai0\\t02:11:22:33:44:55", 1, true),
-    "Wi-Fi station identity or join observation was not exported")
 assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
     and not json:find("eth1") and not json:find("br%-lan")
     and json:find("rai0", 1, true)
@@ -403,6 +400,11 @@ assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
     "snapshot export leaked addresses, interface names, SSIDs or URLs")
 assert(json:find('"truncated":true', 1, true),
     "snapshot trimming was not reported")
+json = d.export_event(dir, 16384)
+assert(#json <= 16384
+    and json:find("wifi-station\\trai0\\t02:11:22:33:44:55", 1, true)
+    and json:find("station-join\\trai0\\t02:11:22:33:44:55", 1, true),
+    "Wi-Fi station identity or join observation was not retained when the budget allowed it")
 
 local short_during_dir = dir .. "/short-during-budget"
 os.execute('mkdir "' .. short_during_dir .. '" 2>nul')
