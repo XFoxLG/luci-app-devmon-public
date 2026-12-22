@@ -197,6 +197,10 @@ missing_during:close()
 local missing_activity = assert(io.open(missing_phase_dir .. "/activity.tsv", "w"))
 missing_activity:write("12000\tduring\t2\t2\t1\t1\t5\t0\t0\t1\n")
 missing_activity:close()
+local missing_phase_history =
+    assert(io.open(missing_phase_dir .. "/activity-phases.tsv", "w"))
+missing_phase_history:write("100\tduring\n105\trecovering\n")
+missing_phase_history:close()
 local missing_phase_marker =
     assert(io.open(missing_phase_dir .. "/activity-phase-history.missing", "w"))
 missing_phase_marker:write("1\n")
