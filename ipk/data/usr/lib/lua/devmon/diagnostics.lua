@@ -871,7 +871,8 @@ local function read_activity_phases(dir, started_mono)
             local fields = M.split_tsv(line)
             local mono = tonumber(fields[1])
             if #fields ~= 2 or not mono
-                or not fields[1]:match("^%d+([.]%d+)?$")
+                or not (fields[1]:match("^%d+$")
+                    or fields[1]:match("^%d+[.]%d+$"))
                 or (fields[2] ~= "during" and fields[2] ~= "recovering")
                 or (previous_mono and mono <= previous_mono) then
                 invalid_history = true
