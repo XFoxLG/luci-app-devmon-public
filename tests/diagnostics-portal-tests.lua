@@ -859,8 +859,9 @@ for sequence = 1, 128 do
     local phase = "during"
     if sequence == 1 then phase = "pre" end
     if sequence == 128 then phase = "recovering" end
+    local slot = sequence == 2 and 17 or 1
     exact_limit_rows[#exact_limit_rows + 1] = probe(sequence, sequence, 0,
-        "http", 1, 0, 204, "http-response", "-", "-", "-", "-", "-", "-",
+        "http", slot, 0, 204, "http-response", "-", "-", "-", "-", "-", "-",
         sequence, phase)
 end
 write("probe-dns.tsv", "")
@@ -871,6 +872,8 @@ json = d.export_event(dir, 100000)
 assert(json:find('"seq":1,', 1, true) and json:find('"seq":2,', 1, true)
     and json:find('"seq":128,', 1, true),
     "an exact-limit probe file lost its first, second, or last row")
+assert(json:find('"slot":17', 1, true),
+    "an HTTP probe from slot 17 was omitted")
 assert(json:find('"probe_truncated":false', 1, true),
     "an exact-limit probe file was incorrectly reported as truncated")
 

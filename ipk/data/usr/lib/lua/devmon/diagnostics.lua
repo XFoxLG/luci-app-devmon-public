@@ -733,7 +733,7 @@ local function read_probe_samples(path, expected_type)
             local ts = probe_integer(fields[1], 0, 4102444800)
             local mono = probe_time(fields[2])
             local elapsed = probe_integer(fields[3], 0, 86400000)
-            local slot = probe_integer(fields[5], 1, 16)
+            local slot = probe_integer(fields[5], 1, 2147483647)
             local rc = probe_integer(fields[6], -1, 255)
             local status = fields[7] == "-" and nil or probe_integer(fields[7], 0, 599)
             local answers
