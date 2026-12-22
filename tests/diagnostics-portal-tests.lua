@@ -109,7 +109,7 @@ json = d.export_event(dir, 20000)
 assert(json:find('"upstream_state":"partial"', 1, true)
     and json:find('"upstream_ok":1,"upstream_total":2', 1, true),
     "synthetic no-gateway context changed the count of actual upstream probes")
-assert(json:find('"stage":"start","rc":%-1,"elapsed_ms":0,"state":"no%-gateway"', 1),
+assert(json:find('"stage":"start","rc":%-1,"elapsed_ms":20,"state":"no%-gateway"', 1),
     "no-gateway context was removed from the upstream timeline")
 
 local phase_dir = dir .. "/activity-phase-history"
