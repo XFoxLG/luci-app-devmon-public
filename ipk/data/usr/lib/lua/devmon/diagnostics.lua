@@ -1392,7 +1392,7 @@ function M.export_event(dir, max_bytes)
     end
     local snaps = read_snapshots(dir .. "/snapshots")
     local event_class = M.classify_event(
-        meta, during_lines, snaps, portal_summary, policy.seen)
+        meta, during_lines, snaps, portal_summary, policy.seen, recover_lines)
     local truncated = during_truncated or recover_truncated
 
     local function assemble()
@@ -1775,7 +1775,7 @@ end
 -- missing or contradictory layer stays "unknown"; this field never asserts that
 -- the upstream network network was performing multi-device detection.
 function M.classify_event(meta, during_lines, snapshots, portal_summary,
-        policy_restriction_seen)
+        policy_restriction_seen, recovery_lines)
     local stats = {
         samples = 0, wan_down = 0, route_known = 0, route_down = 0,
         gateway_known = 0, gateway_down = 0,
@@ -1838,6 +1838,17 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
             if flags:find("memory%-pressure") then
                 stats.memory_pressure = stats.memory_pressure + 1
             end
+        end
+    end
+    -- A portal redirect can first become visible during the recovery tail when
+    -- the dedicated portal probe is unavailable. Preserve that explicit HTTP
+    -- evidence without allowing healthy recovery rows to rewrite the core path
+    -- classification above.
+    for _, line in ipairs(recovery_lines or {}) do
+        local f = M.split_tsv(line)
+        if #f >= 42
+            and (num_or_zero(f[41]) > 0 or num_or_zero(f[42]) > 0) then
+            stats.login_redirect = stats.login_redirect + 1
         end
     end
 
