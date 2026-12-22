@@ -108,21 +108,11 @@ local function phase_write(name, body)
     f:write(body)
     f:close()
 end
-local function phase_observation(mono)
-    return (observation():gsub("^1\t", tostring(mono) .. "\t", 1)) .. "\n"
-end
-local function phase_row(mono, phase, suffix)
-    local fields = observation():gsub("^1\t", tostring(mono) .. "\t", 1)
-    fields = fields:gsub("\t$", "")
-    return fields .. "\t" .. (suffix or "") .. "\n"
-end
 phase_write("event.meta",
     "id=activity-phase-history\nstarted_mono=100\nend_state=recovered\n")
 phase_write("pre.tsv", "")
-phase_write("during.tsv",
-    phase_row(126, "during") .. phase_row(145, "during"))
-phase_write("recover.tsv",
-    phase_row(120, "recovering") .. phase_row(140, "recovering"))
+phase_write("during.tsv", "")
+phase_write("recover.tsv", "")
 phase_write("activity-phases.tsv",
     "100\tduring\n120\trecovering\n126\tduring\n140\trecovering\n145\tduring\n")
 phase_write("portal.tsv", "")
@@ -154,7 +144,7 @@ assert(phase_json:find('"offset_ms":23500,"phase":"recovering"', 1, true)
     and phase_json:find('"offset_ms":30000,"phase":"during"', 1, true)
     and phase_json:find('"offset_ms":42000,"phase":"recovering"', 1, true)
     and phase_json:find('"offset_ms":47000,"phase":"during"', 1, true),
-    "delayed aggregate activity lost repeated recovery/outage phase boundaries")
+    "delayed aggregate activity lost repeated recovery/outage phase boundaries\n" .. phase_json)
 assert(phase_json:find('"source":"dhcp","action":"add"', 1, true)
     and phase_json:find('"phase":"recovering","source":"dhcp"', 1, true),
     "delayed DHCP notification kept its import-time phase")
