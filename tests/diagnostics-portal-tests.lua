@@ -149,6 +149,48 @@ assert(d.classify_event({}, {observation()}, {
     "wifi\trai0\t1\t101\t6\t1200\t1000\t-51\t-61\t2\n"
 }, nil) == "local-wifi",
     "a station collapse may be local only when the router paths stayed healthy")
+assert(d.classify_event({}, {observation()}, {
+    "wifi\trai0\t3\t100\t5\t1000\t900\t-50\t-60\t1\tcomplete\n",
+    "wifi\trai0\t1\t101\t6\t1200\t1000\t-51\t-61\t2\tincomplete\n"
+}, nil) == "unknown",
+    "an incomplete station dump contributed to local-Wi-Fi classification")
+local incomplete_wifi_summary = d.sanitize_lan_snapshot({
+    "wifi\trai0\t3\t100\t5\t1000\t900\t-50\t-60\t1\tcomplete",
+    "wifi\trai1\t0\t0\t0\t0\t0\t0\t0\t0\tincomplete"
+})
+local incomplete_wifi_summary_line
+for _, line in ipairs(incomplete_wifi_summary) do
+    if line:match("^wifi\t") then incomplete_wifi_summary_line = line end
+end
+assert(incomplete_wifi_summary_line
+    and incomplete_wifi_summary_line:match("\tincomplete$")
+    and d.classify_event({}, {observation()}, {table.concat(incomplete_wifi_summary, "\n")}, nil)
+        == "unknown",
+    "a partial multi-interface Wi-Fi snapshot was treated as a full station count")
+local incomplete_wifi_dir = dir .. "/incomplete-wifi"
+os.execute('mkdir "' .. incomplete_wifi_dir .. '" 2>nul')
+os.execute('mkdir "' .. incomplete_wifi_dir .. '/snapshots" 2>nul')
+local function incomplete_wifi_write(name, body)
+    local f = assert(io.open(incomplete_wifi_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+incomplete_wifi_write("event.meta", "id=incomplete-wifi\nend_state=recovered\n")
+incomplete_wifi_write("pre.tsv", "")
+incomplete_wifi_write("during.tsv", observation() .. "\n")
+incomplete_wifi_write("recover.tsv", "")
+incomplete_wifi_write("portal.tsv", "")
+incomplete_wifi_write("upstream.tsv", "")
+incomplete_wifi_write("probe-dns.tsv", "")
+incomplete_wifi_write("probe-http.tsv", "")
+incomplete_wifi_write("snapshots/l2_001.txt",
+    "wifi\trai0\t3\t100\t5\t1000\t900\t-50\t-60\t1\tcomplete\n")
+incomplete_wifi_write("snapshots/l2_002.txt",
+    "wifi\trai0\t1\t101\t6\t1200\t1000\t-51\t-61\t2\tcomplete\n" ..
+    "wifi\trai1\t0\t0\t0\t0\t0\t0\t0\t0\tincomplete\n")
+local incomplete_wifi_json = d.export_event(incomplete_wifi_dir, 20000)
+assert(incomplete_wifi_json:find('"event_class":"unknown"', 1, true),
+    "event export used an incomplete station dump to classify local Wi-Fi")
 assert(d.classify_event({}, {
     observation({dns_local=124, http_ok=2, ip_ok=2})
 }, {}, nil) == "dns-only", "local resolver failure with a working literal IP is DNS-only")

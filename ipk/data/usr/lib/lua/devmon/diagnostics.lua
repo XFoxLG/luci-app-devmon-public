@@ -362,6 +362,7 @@ local function sanitize_lan_snapshot(lines)
     local tcp_totals = {}
     local section = ""
     local has_net, has_softnet, has_wifi = false, false, false
+    local wifi_incomplete = false
 
     for _, line in ipairs(lines) do
         if line == "# top sources (original direction, first src= per entry)" then
@@ -397,10 +398,15 @@ local function sanitize_lan_snapshot(lines)
                     master = true, fresh = true, unknown = true, empty = true
                 })
                 fdb[state_name] = (fdb[state_name] or 0) + tonumber(fields[5])
-            elseif fields[1] == "wifi" and #fields >= 9 and fields[3]:match("^%d+$") then
-                has_wifi = true
-                for index = 1, 8 do
-                    wifi[index] = wifi[index] + (tonumber(fields[index + 2]) or 0)
+            elseif fields[1] == "wifi" then
+                if fields[3] == "unavailable" or fields[3] == "no-wireless"
+                    or fields[11] == "incomplete" then
+                    wifi_incomplete = true
+                elseif #fields >= 9 and fields[3]:match("^%d+$") then
+                    has_wifi = true
+                    for index = 1, 8 do
+                        wifi[index] = wifi[index] + (tonumber(fields[index + 2]) or 0)
+                    end
                 end
             elseif fields[1] == "wifi-set" and fields[3] and fields[4]
                 and fields[3]:match("^%d+$") and fields[4]:match("^%d+$") then
@@ -493,10 +499,11 @@ local function sanitize_lan_snapshot(lines)
     for state_name, count in pairs(fdb) do
         output[#output + 1] = string.format("fdb\taggregate\t%s\t%d", state_name, count)
     end
-    if has_wifi then
+    if has_wifi or wifi_incomplete then
         output[#output + 1] = string.format(
-            "wifi\taggregate\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f",
-            wifi[1], wifi[2], wifi[3], wifi[4], wifi[5], wifi[6], wifi[7], wifi[8])
+            "wifi\taggregate\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%s",
+            wifi[1], wifi[2], wifi[3], wifi[4], wifi[5], wifi[6], wifi[7], wifi[8],
+            wifi_incomplete and "incomplete" or "complete")
     end
     if station_changes.joins + station_changes.leaves
         + station_changes.resets + station_changes.deltas > 0 then
@@ -1863,7 +1870,8 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
         for line in tostring(snapshot):gmatch("[^\r\n]+") do
             local f = M.split_tsv(line)
             if f[1] == "wifi" and f[2] and f[2] ~= "-"
-                and f[3] and f[3]:match("^%d+$") then
+                and f[3] and f[3]:match("^%d+$")
+                and f[11] ~= "incomplete" then
                 local count = tonumber(f[3]) or 0
                 stations_now[f[2]] = count
                 if wifi_station_first[f[2]] == nil then
