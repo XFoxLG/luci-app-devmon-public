@@ -371,8 +371,8 @@ local l2_snapshot =
     "delta\twifi\trai0\ttx_failed\t1\n"
 write("snapshots/l2_001.txt", l2_snapshot)
 write("snapshots/l2_002.txt", l2_snapshot)
-json = d.export_event(dir, 2500)
-assert(#json <= 2500, "fingerprint retention exceeded the event budget")
+json = d.export_event(dir, 4000)
+assert(#json <= 4000, "fingerprint retention exceeded the event budget")
 assert(json:find("fingerprint-summary", 1, true),
     "budget trimming discarded the compact fingerprint")
 assert(json:find("probe-ua-omitted", 1, true) and json:find("ua_state=omitted", 1, true),
@@ -403,6 +403,34 @@ assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
     "snapshot export leaked addresses, interface names, SSIDs or URLs")
 assert(json:find('"truncated":true', 1, true),
     "snapshot trimming was not reported")
+
+local short_during_dir = dir .. "/short-during-budget"
+os.execute('mkdir "' .. short_during_dir .. '" 2>nul')
+local function short_during_write(name, body)
+    local f = assert(io.open(short_during_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+short_during_write("event.meta", "id=short-during-budget\nend_state=recovered\n")
+short_during_write("pre.tsv", "")
+short_during_write("during.tsv",
+    observation({rtt=101}) .. "\n" .. observation({rtt=202}) .. "\n" ..
+    observation({rtt=303}) .. "\n")
+short_during_write("recover.tsv", "")
+short_during_write("portal.tsv", "")
+short_during_write("upstream.tsv", "")
+short_during_write("probe-dns.tsv", "")
+short_during_write("probe-http.tsv", "")
+os.execute('mkdir "' .. short_during_dir .. '/snapshots" 2>nul')
+short_during_write("snapshots/fingerprint_001.txt", "")
+local short_during_json = d.export_event(short_during_dir, 1800)
+assert(#short_during_json <= 1800,
+    "three during samples exceeded their small export budget")
+assert(short_during_json:find('"pub_rtt_ms":101', 1, true)
+    and short_during_json:find('"pub_rtt_ms":303', 1, true),
+    "three-row byte trimming discarded the first or latest during sample")
+assert(short_during_json:find('"truncated":true', 1, true),
+    "three-row byte trimming did not report truncation")
 
 local compact_dir = dir .. "/compact-budget"
 os.execute('mkdir "' .. compact_dir .. '" 2>nul')

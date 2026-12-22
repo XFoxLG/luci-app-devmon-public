@@ -1548,7 +1548,7 @@ function M.export_event(dir, max_bytes)
     while #json > max_bytes and #during > 2 do
         -- Drop a middle chunk to shrink fastest while keeping start and end.
         local remove_n = math.max(1, math.floor(#during / 4))
-        local mid = math.floor(#during / 2)
+        local mid = math.max(2, math.floor(#during / 2))
         local kept = {}
         for i = 1, #during do
             if i < mid or i >= mid + remove_n then kept[#kept + 1] = during[i] end
