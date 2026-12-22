@@ -476,6 +476,36 @@ assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
     and not json:find("PrivateSSID") and not json:find("router%-private")
     and not json:find("private%.example") and not json:find("token=secret"),
     "snapshot export leaked addresses, interface names, SSIDs or URLs")
+local fast_error_dir = dir .. "/fast-rtt-error"
+os.execute('mkdir "' .. fast_error_dir .. '" 2>nul')
+os.execute('mkdir "' .. fast_error_dir .. '/snapshots" 2>nul')
+local function fast_error_write(name, body)
+    local f = assert(io.open(fast_error_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+fast_error_write("event.meta", "id=fast-rtt-error\nend_state=recovered\n")
+fast_error_write("pre.tsv", "")
+fast_error_write("during.tsv", "")
+fast_error_write("recover.tsv", "")
+fast_error_write("portal.tsv", "")
+fast_error_write("upstream.tsv", "")
+fast_error_write("probe-dns.tsv", "")
+fast_error_write("probe-http.tsv", "")
+fast_error_write("snapshots/snap_001.txt",
+    "fast-rtt-error\t1700000000\t3\tclock-jump\n" ..
+    "fast-rtt-error\t1700000001\t3\tssid=PrivateSSID\n" ..
+    "# recent system log (filtered)\n" ..
+    "fast-rtt-error\t1700000002\t3\tpoll\n" ..
+    "network host=router-private.example token=secret\n")
+local fast_error_json = d.export_event(fast_error_dir, 20000)
+assert(fast_error_json:find(
+    "fast-rtt-error\\tts=1700000000\\trc=3\\treason=clock-jump", 1, true),
+    "bounded quick RTT failure evidence was lost from the event export")
+assert(not fast_error_json:find("ssid=PrivateSSID", 1, true)
+    and not fast_error_json:find("router%-private")
+    and not fast_error_json:find("token=secret"),
+    "quick RTT sanitization retained an unapproved reason or system log text")
 assert(json:find('"truncated":true', 1, true),
     "snapshot trimming was not reported")
 local wifi_detail_dir = dir .. "/wifi-detail-budget"

@@ -373,7 +373,21 @@ local function sanitize_lan_snapshot(lines)
             section = "discard"
         else
             local fields = M.split_tsv(line)
-            if fields[1] == "meta" and fields[2] == "l2-snapshot" then
+            if fields[1] == "fast-rtt-error" and section ~= "discard" and #fields == 4
+                and fields[2]:match("^%d+$") and fields[3]:match("^%d+$")
+                and tonumber(fields[2]) <= 4102444800
+                and tonumber(fields[3]) >= 1 and tonumber(fields[3]) <= 255
+                and ({
+                    unavailable = true, socket = true, nonce = true,
+                    ["nonce-length"] = true, id = true, clock = true,
+                    ["clock-jump"] = true, ["poll-limit"] = true, poll = true,
+                    recv = true, ["packet-limit"] = true, rtt = true,
+                    uptime = true, internal = true, unknown = true
+                })[fields[4]] then
+                output[#output + 1] = string.format(
+                    "fast-rtt-error\tts=%d\trc=%d\treason=%s",
+                    tonumber(fields[2]), tonumber(fields[3]), fields[4])
+            elseif fields[1] == "meta" and fields[2] == "l2-snapshot" then
                 output[#output + 1] = "meta\tl2-snapshot\t" ..
                     safe_enum(fields[6] or "", { ["router-lan-not-upstream"] = true, unknown = true })
             elseif fields[1] == "net" and #fields >= 18 then
