@@ -442,7 +442,7 @@ assert(long_policy_json:find('"truncated":true', 1, true),
     "the long event did not report that its source was bounded")
 write("event.meta", "id=snapshot-budget\nend_state=recovered\n")
 write("pre.tsv", "")
-write("during.tsv", "")
+write("during.tsv", observation() .. "\n")
 write("recover.tsv", "")
 write("portal.tsv", "")
 write("upstream.tsv", "")
