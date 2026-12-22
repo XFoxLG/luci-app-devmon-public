@@ -100,6 +100,18 @@ local events = d.list_events(dir, 50)
 assert(#events == 1, "actual event listing lost a file: " .. #events)
 assert(events[1].portal_state == "login" and events[1].bytes == #json)
 
+write("event.meta", "id=upstream-no-gateway\nend_state=recovered\n")
+write("upstream.tsv",
+    upstream(10, "start", "-", -1, "no-gateway", 0) ..
+    upstream(10, "start", "192.0.2.2", 0, "ok", 3) ..
+    upstream(10, "start", "192.0.2.3", 1, "no-reply", 0))
+json = d.export_event(dir, 20000)
+assert(json:find('"upstream_state":"partial"', 1, true)
+    and json:find('"upstream_ok":1,"upstream_total":2', 1, true),
+    "synthetic no-gateway context changed the count of actual upstream probes")
+assert(json:find('"stage":"start","rc":%-1,"elapsed_ms":0,"state":"no%-gateway"', 1),
+    "no-gateway context was removed from the upstream timeline")
+
 local phase_dir = dir .. "/activity-phase-history"
 os.execute('mkdir "' .. phase_dir .. '" 2>nul')
 os.execute('mkdir "' .. phase_dir .. '/snapshots" 2>nul')

@@ -650,20 +650,24 @@ end
 
 local function upstream_group_state(rows)
     local ok_count = 0
+    local probe_count = 0
     for _, row in ipairs(rows) do
-        if row[6] == "ok" then ok_count = ok_count + 1 end
+        if row[6] ~= "no-gateway" then
+            probe_count = probe_count + 1
+            if row[6] == "ok" then ok_count = ok_count + 1 end
+        end
     end
     local state
-    if #rows == 0 then
+    if probe_count == 0 then
         state = "unavailable"
-    elseif ok_count == #rows then
+    elseif ok_count == probe_count then
         state = "ok"
     elseif ok_count > 0 then
         state = "partial"
     else
         state = "no-reply"
     end
-    return state, ok_count, #rows
+    return state, ok_count, probe_count
 end
 
 local function read_upstream_samples(dir)

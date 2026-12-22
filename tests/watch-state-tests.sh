@@ -173,6 +173,11 @@ if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
     exit 0
 fi
 if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "no-gateway-route" ]; then
+    echo "default dev eth1"
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
     && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "invalid-response" ]; then
     echo 'not a route response'
     exit 0
@@ -1491,7 +1496,45 @@ grep -q 'recovering' "$UPSTREAM_TSV" 2>/dev/null || \
 UPSTREAM_EVENT_DIR=$(dirname "$UPSTREAM_TSV")
 grep -q '^end_state=recovered$' "$UPSTREAM_EVENT_DIR/event.meta" 2>/dev/null || \
     fail "closed event was not found in overflow with its recovered end state"
-unset WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
+
+WD_S6_NO_GATEWAY="$WORK/watch.s6-no-gateway"
+CUR_DIR="$WD_S6_NO_GATEWAY"
+S6_NO_GATEWAY_UPTIME="$WORK/uptime.s6-no-gateway"
+printf '2000.00 500.00\n' > "$S6_NO_GATEWAY_UPTIME"
+WATCH_UPTIME_FILE="$S6_NO_GATEWAY_UPTIME"
+WATCH_TEST_UPTIME_FILE="$S6_NO_GATEWAY_UPTIME"
+WATCH_CLOCK_DATE_CMD=date
+export WATCH_UPTIME_FILE WATCH_TEST_UPTIME_FILE WATCH_CLOCK_DATE_CMD
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.s6-no-gateway"
+printf 'no-gateway-route\n' > "$WATCH_TEST_IP_STATE_FILE"
+start_watch "$WD_S6_NO_GATEWAY" ok 2 0
+waited=0
+while [ "$waited" -lt 30 ]; do
+    [ -s "$WD_S6_NO_GATEWAY/upstream.baseline.tsv" ] && break
+    sleep 1
+    waited=$((waited + 1))
+done
+[ -s "$WD_S6_NO_GATEWAY/upstream.baseline.tsv" ] || {
+    stop_watch
+    fail "no-via default route did not produce a complete fixed-target baseline"
+}
+S6_NO_GATEWAY_BASELINE="$WD_S6_NO_GATEWAY/upstream.baseline.tsv"
+awk -F '\t' '
+    NR == 1 && NF == 4 && $1 == "meta" && $2 == "" && $4 == 2 { meta=1; next }
+    NR > 1 && NF == 7 && $2 == "baseline" && $6 == "ok" \
+        && ($3 == "192.0.2.2" || $3 == "192.0.2.3") { targets[$3]=1; rows++ }
+    END { exit !(meta && rows == 2 && targets["192.0.2.2"] && targets["192.0.2.3"]) }
+' "$S6_NO_GATEWAY_BASELINE" || {
+    stop_watch
+    fail "no-via baseline included a synthetic row or omitted a configured target"
+}
+! grep -q 'baseline.*no-gateway' "$S6_NO_GATEWAY_BASELINE" || {
+    stop_watch
+    fail "synthetic no-gateway evidence was counted as a baseline target"
+}
+stop_watch
+WATCH_TEST_IP_STATE_FILE=
+unset WATCH_UPTIME_FILE WATCH_TEST_UPTIME_FILE WATCH_CLOCK_DATE_CMD
 finish "upstream baseline freshness is bounded and event-scoped"
 
 begin "recovering must not bounce back to outage on an ICMP-only failure"

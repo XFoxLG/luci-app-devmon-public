@@ -745,10 +745,7 @@ upstream_build_expected_set() {
     upstream_expected_target_count=0
     upstream_expected_probe_total=0
     [ -n "$UPSTREAM_TARGETS" ] || return 0
-    if [ "$gw_ip" = "-" ]; then
-        upstream_expected_targets="-"
-        upstream_expected_target_count=1
-    else
+    if [ "$gw_ip" != "-" ]; then
         upstream_expected_targets="$gw_ip"
         upstream_expected_target_count=1
         upstream_expected_probe_total=1
@@ -790,7 +787,10 @@ upstream_probe_once() {
     upstream_ok=0; upstream_total=0; upstream_detail=""
 
     if [ "$gw_ip" = "-" ]; then
-        upstream_record "$up_stage" "-" -1 0 "no-gateway" 0
+        # Keep this diagnostic in event timelines. It is not an ICMP target,
+        # so it must not become a baseline row or target in completeness checks.
+        [ "$up_stage" = "baseline" ] \
+            || upstream_record "$up_stage" "-" -1 0 "no-gateway" 0
     else
         upstream_ping_one "$gw_ip"
         upstream_record "$up_stage" "$gw_ip" "$up_rc" "${up_elapsed_ms:-0}" "$up_state" "${up_rtt:-0}"
