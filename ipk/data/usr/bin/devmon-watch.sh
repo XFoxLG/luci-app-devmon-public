@@ -3477,8 +3477,8 @@ activity_phase_record() {
     case "$last_phase_mono" in
         ''|*[!0-9.]*|*.*.*) return 1 ;;
     esac
-    if ! awk -v previous="$last_phase_mono" -v next="$phase_mono" \
-        'BEGIN { exit !(next + 0 > previous + 0) }'; then
+    if ! awk -v previous="$last_phase_mono" -v candidate="$phase_mono" \
+        'BEGIN { exit !(candidate + 0 > previous + 0) }'; then
         return 1
     fi
     if ! {
