@@ -485,8 +485,8 @@ local l2_snapshot =
     "delta\twifi\trai0\ttx_failed\t1\n"
 write("snapshots/l2_001.txt", l2_snapshot)
 write("snapshots/l2_002.txt", l2_snapshot)
-json = d.export_event(dir, 2500)
-assert(#json <= 2500, "fingerprint retention exceeded the event budget")
+json = d.export_event(dir, 1800)
+assert(#json <= 1800, "fingerprint retention exceeded the event budget")
 assert(json:find("fingerprint-summary", 1, true),
     "budget trimming discarded the compact fingerprint")
 assert(json:find("probe-ua-omitted", 1, true) and json:find("ua_state=omitted", 1, true),
