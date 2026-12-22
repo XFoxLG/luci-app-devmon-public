@@ -198,6 +198,7 @@ function eventActivityDetails() {
   assert.equal(body.children[3].hidden, false);
   respond(recordedRequest, { meta: {}, activity_devices: {
     state: 'recorded',
+    phase_history_missing: true,
     samples,
     lease_events: [
       { phase: 'during', offset_ms: 1125, action: 'add', kind: 'dhcp-add',
@@ -227,7 +228,7 @@ function eventActivityDetails() {
     '此前关联', 'IP 192.0.2.25', 'MAC 02:00:00:00:00:25',
     'Wi‑Fi 关联记录', 'wlan0', '不活跃时间', '采样时已关联',
     '新关联', '接口变化', '后续样本未观察到', '接口从 wlan0 变为 wlan1',
-    '无法据此确认物理离开']) {
+    '无法据此确认物理离开', '事件阶段历史不完整', '阶段标签可能不准确']) {
     assert.ok(text.includes(expected), 'event activity omitted ' + expected);
   }
   const leaseTable = content(1).children.find(node =>

@@ -1481,6 +1481,8 @@ function M.export_event(dir, max_bytes)
     local probe_truncated = dns_dropped or http_dropped
         or marker_present(dir .. "/probes.truncated")
     local activity_started_mono = tonumber(meta.started_mono)
+    local activity_phase_history_missing =
+        marker_present(dir .. "/activity-phase-history.missing")
     local activity_phases = read_activity_phases(dir, activity_started_mono)
     local activity, activity_available, activity_truncated,
         activity_stale, activity_missing = read_activity(dir, activity_phases, activity_started_mono)
@@ -1563,6 +1565,8 @@ function M.export_event(dir, max_bytes)
             '","missing":' .. (activity_devices_missing and "true" or "false") ..
             ',"stale":' .. (activity_devices_stale and "true" or "false") ..
             ',"truncated":' .. (activity_devices_truncated and "true" or "false") ..
+            ',"phase_history_missing":' ..
+                (activity_phase_history_missing and "true" or "false") ..
             ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]" ..
             ',"lease_events_missing":' .. (activity_leases_missing and "true" or "false") ..
             ',"lease_events_truncated":' .. (activity_leases_truncated and "true" or "false") ..

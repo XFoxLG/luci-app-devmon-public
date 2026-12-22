@@ -1849,6 +1849,8 @@
     }
     renderEventLeaseEvents(activity, container);
     renderEventWifiEvents(activity, container);
+    var phaseHistoryWarning = activity.phase_history_missing === true
+      ? ' 事件阶段历史不完整，阶段标签可能不准确。' : '';
     if (activity.state !== 'recorded') {
       status.textContent = activity.missing
         ? '设备活动记录不可用：事件期间未取得可读的设备样本。'
@@ -1857,6 +1859,7 @@
       if (activity.truncated || (data.meta && data.meta.truncated)) {
         status.textContent += ' 事件记录已截断。';
       }
+      status.textContent += phaseHistoryWarning;
       return;
     }
     var samples = Array.isArray(activity.samples) ? activity.samples : [];
@@ -1866,6 +1869,7 @@
       (activity.missing ? '部分时间段没有样本。' : '') +
       (activity.truncated || (data.meta && data.meta.truncated) || viewTruncated
         ? ' 事件记录已截断，以下只显示保留样本。' : '设备活动样本已记录。') +
+      phaseHistoryWarning +
       ' “未观察到”只表示该设备未出现在某次采集样本中，不能证明设备物理断开。';
     if (!shownSamples.length) {
       var empty = document.createElement('p');

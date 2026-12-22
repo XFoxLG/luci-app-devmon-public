@@ -197,9 +197,15 @@ missing_during:close()
 local missing_activity = assert(io.open(missing_phase_dir .. "/activity.tsv", "w"))
 missing_activity:write("12000\tduring\t2\t2\t1\t1\t5\t0\t0\t1\n")
 missing_activity:close()
+local missing_phase_marker =
+    assert(io.open(missing_phase_dir .. "/activity-phase-history.missing", "w"))
+missing_phase_marker:write("1\n")
+missing_phase_marker:close()
 local missing_phase_json = assert(d.export_event(missing_phase_dir, 20000))
 assert(missing_phase_json:find('"offset_ms":12000,"phase":"during"', 1, true),
     "missing phase history was rewritten using incomplete sample sidecars")
+assert(missing_phase_json:find('"phase_history_missing":true', 1, true),
+    "missing phase history was not exposed with the import-time phase label")
 
 -- Event classification is evidence-only. Each row below changes one input and
 -- pins the explicit priority order used by the controller.
