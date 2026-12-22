@@ -1349,6 +1349,8 @@ function action_events()
         local portal_code = tonumber(ev.portal_code) or 0
         local portal_location = (ev.portal_location_type or ""):gsub('[^%w%-]', "")
         local event_class = (ev.event_class or "unknown"):gsub('[^%w%-]', "")
+        local policy_type = (ev.policy_type or ""):gsub('[^%w%-]', "")
+        local portal_kind = (ev.portal_kind or ""):gsub('[^%w%-]', "")
         local upstream_state = (ev.upstream_state or ""):gsub('[^%w%-]', "")
         local upstream_stage = (ev.upstream_stage or ""):gsub('[^%w%-]', "")
         local upstream_ok = math.floor(tonumber(ev.upstream_ok) or 0)
@@ -1356,7 +1358,8 @@ function action_events()
         parts[i] = string.format(
             '{"id":"%s","started_utc":"%s","end_state":"%s","bytes":%d,'
             .. '"portal_state":"%s","portal_stage":"%s","portal_code":%d,'
-            .. '"portal_location_type":"%s","upstream_state":"%s",'
+            .. '"portal_location_type":"%s","portal_kind":"%s",'
+            .. '"policy_type":"%s","upstream_state":"%s",'
             .. '"upstream_stage":"%s",'
             .. '"upstream_ok":%d,"upstream_total":%d,"event_class":"%s"}',
             (ev.id or ""):gsub('[^%w%-]', ""),
@@ -1364,7 +1367,7 @@ function action_events()
             (ev.end_state or ""):gsub('[^%w%-]', ""),
             math.floor(tonumber(ev.bytes) or 0),
             portal_state, portal_stage, math.floor(portal_code), portal_location,
-            upstream_state, upstream_stage,
+            portal_kind, policy_type, upstream_state, upstream_stage,
             upstream_ok, upstream_total, event_class)
     end
     write_json('{"events":[' .. table.concat(parts, ",") .. "]}")

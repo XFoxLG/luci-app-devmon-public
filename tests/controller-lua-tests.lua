@@ -903,6 +903,8 @@ do
                         portal_stage = "recovering",
                         portal_code = 302,
                         portal_location_type = "redirect-success",
+                        portal_kind = "success-literal",
+                        policy_type = "proxy-ban",
                         upstream_state = "partial",
                         upstream_stage = "start",
                         upstream_target = "203.0.113.1",
@@ -922,6 +924,8 @@ do
                         bytes = 64,
                         event_class = "policy-restriction",
                         portal_state = "policy-restriction",
+                        portal_kind = "proxy-ban",
+                        policy_type = "proxy-ban",
                         portal_stage = "during",
                         portal_code = 403
                     }
@@ -940,6 +944,10 @@ do
         "19: events endpoint omitted portal_code", body)
     check(body:find('"portal_location_type":"redirect-success"', 1, true) ~= nil,
         "19: events endpoint omitted portal_location_type", body)
+    check(body:find('"portal_kind":"success-literal"', 1, true) ~= nil,
+        "19: events endpoint omitted portal_kind", body)
+    check(body:find('"policy_type":"proxy-ban"', 1, true) ~= nil,
+        "19: events endpoint omitted policy_type", body)
     check(body:find('"upstream_state":"partial"', 1, true) ~= nil,
         "19: events endpoint omitted upstream_state", body)
     check(body:find('"upstream_stage":"start"', 1, true) ~= nil,
