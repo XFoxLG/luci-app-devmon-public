@@ -400,11 +400,33 @@ assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
     "snapshot export leaked addresses, interface names, SSIDs or URLs")
 assert(json:find('"truncated":true', 1, true),
     "snapshot trimming was not reported")
-json = d.export_event(dir, 16384)
-assert(#json <= 16384
-    and json:find("rai0", 1, true)
-    and json:find("wifi-station\\trai0\\t02:11:22:33:44:55", 1, true)
-    and json:find("station-join\\trai0\\t02:11:22:33:44:55", 1, true),
+local wifi_detail_dir = dir .. "/wifi-detail-budget"
+os.execute('mkdir "' .. wifi_detail_dir .. '" 2>nul')
+os.execute('mkdir "' .. wifi_detail_dir .. '/snapshots" 2>nul')
+local function wifi_detail_write(name, body)
+    local f = assert(io.open(wifi_detail_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+wifi_detail_write("event.meta", "id=wifi-detail-budget\nend_state=recovered\n")
+wifi_detail_write("pre.tsv", "")
+wifi_detail_write("during.tsv", "")
+wifi_detail_write("recover.tsv", "")
+wifi_detail_write("portal.tsv", "")
+wifi_detail_write("upstream.tsv", "")
+wifi_detail_write("probe-dns.tsv", "")
+wifi_detail_write("probe-http.tsv", "")
+wifi_detail_write("snapshots/fingerprint_001.txt",
+    "meta\tfingerprint-summary\tprobe-ua-omitted\tlower-bound\n")
+wifi_detail_write("snapshots/l2_001.txt",
+    "wifi\trai0\t3\t4\t5\t1000\t900\t-50\t-60\t1\t2\n" ..
+    "wifistation\trai0\t02:11:22:33:44:55\t10\t-50\n" ..
+    "station-join\trai0\t02:11:22:33:44:55\n")
+local wifi_detail_json = d.export_event(wifi_detail_dir, 4096)
+assert(#wifi_detail_json <= 4096
+    and wifi_detail_json:find("rai0", 1, true)
+    and wifi_detail_json:find("wifi-station\\trai0\\t02:11:22:33:44:55", 1, true)
+    and wifi_detail_json:find("station-join\\trai0\\t02:11:22:33:44:55", 1, true),
     "Wi-Fi station identity or join observation was not retained when the budget allowed it")
 
 local short_during_dir = dir .. "/short-during-budget"
