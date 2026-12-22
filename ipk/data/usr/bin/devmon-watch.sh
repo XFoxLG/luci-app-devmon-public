@@ -2344,7 +2344,7 @@ network_snapshot_delta() {
                 old_wifi[key, 2] = $5
                 old_wifi[key, 3] = $6
                 old_wifi[key, 4] = $7
-                old_wifi[key, 5] = ($11 == "" ? "0" : $11)
+                old_wifi[key, 5] = (NF >= 11 && $11 == "complete")
                 seen_wifi[key] = 1
             } else if ($1 == "wifistation" && NF >= 5) {
                 key = $2 " " $3
@@ -2376,50 +2376,81 @@ network_snapshot_delta() {
                 if (d != 0) printf "delta\tfdb\t%s\t%s\t%s\t%.0f\n", $2, $3, $4, d
             } else if ($1 == "wifi" && NF >= 9 && seen_wifi[$2]) {
                 new_wifi[$2] = 1
-                split("tx_retries tx_failed rx_bytes tx_bytes", wn, " ")
-                current_sig = ($11 == "" ? "0" : $11)
-                if (($3 + 0) != (old_wifi[$2, 0] + 0) ||
-                    current_sig != old_wifi[$2, 5]) {
-                    printf "wifi-set\t%s\t%.0f\t%.0f\n", $2,
-                        old_wifi[$2, 0] + 0, $3 + 0
-                } else {
-                    for (i = 1; i <= 4; i++) {
-                        d = ($(i + 3) + 0) - (old_wifi[$2, i] + 0)
-                        if (d < 0)
-                            printf "wifi-counter-reset\t%s\t%s\n", $2, wn[i]
-                        else if (d > 0)
-                            printf "delta\twifi\t%s\t%s\t%.0f\n", $2, wn[i], d
-                    }
-                }
+                current_wifi[$2, 0] = $3
+                for (i = 1; i <= 4; i++) current_wifi[$2, i] = $(i + 3)
+                current_wifi[$2, 5] = (NF >= 11 && $11 == "complete")
+                current_wifi_seen[$2] = 1
             } else if ($1 == "wifistation" && NF >= 5) {
                 key = $2 " " $3
-                new_station[key] = 1
-                if (!(key in old_station)) {
-                    printf "station-join\t%s\t%s\n", $2, $3
-                } else {
-                    split(old_station[key], previous_station, " ")
-                    inactive_delta = ($4 + 0) - (previous_station[1] + 0)
-                    signal_delta = ($5 + 0) - (previous_station[2] + 0)
-                    if (inactive_delta < 0)
-                        printf "station-counter-reset\t%s\t%s\tinactive\n",
-                            $2, $3
-                    else if (inactive_delta > 0)
-                        printf "station-delta\t%s\t%s\tinactive\t%.0f\n",
-                            $2, $3, inactive_delta
-                    if (signal_delta != 0)
-                        printf "station-delta\t%s\t%s\tsignal\t%.0f\n",
-                            $2, $3, signal_delta
-                }
+                new_station[key] = $4 " " $5
+                seen_station[key] = 1
             }
         }
         END {
+            split("tx_retries tx_failed rx_bytes tx_bytes", wn, " ")
+            for (iface in current_wifi_seen) {
+                set_changed = (current_wifi[iface, 0] + 0) != (old_wifi[iface, 0] + 0)
+                for (key in old_station) {
+                    split(key, station_key, " ")
+                    if (station_key[1] == iface && !(key in new_station))
+                        set_changed = 1
+                }
+                for (key in new_station) {
+                    split(key, station_key, " ")
+                    if (station_key[1] == iface && !(key in old_station))
+                        set_changed = 1
+                }
+                if (old_wifi[iface, 5] && current_wifi[iface, 5] && set_changed) {
+                    printf "wifi-set\t%s\t%.0f\t%.0f\n", iface,
+                        old_wifi[iface, 0] + 0, current_wifi[iface, 0] + 0
+                } else if (old_wifi[iface, 5] && current_wifi[iface, 5]) {
+                    for (i = 1; i <= 4; i++) {
+                        d = (current_wifi[iface, i] + 0) -
+                            (old_wifi[iface, i] + 0)
+                        if (d < 0)
+                            printf "wifi-counter-reset\t%s\t%s\n", iface, wn[i]
+                        else if (d > 0)
+                            printf "delta\twifi\t%s\t%s\t%.0f\n", iface, wn[i], d
+                    }
+                    for (key in seen_station) {
+                        split(key, station_key, " ")
+                        if (station_key[1] != iface || !(key in old_station))
+                            continue
+                        split(old_station[key], previous_station, " ")
+                        split(new_station[key], current_station, " ")
+                        inactive_delta = (current_station[1] + 0) -
+                            (previous_station[1] + 0)
+                        signal_delta = (current_station[2] + 0) -
+                            (previous_station[2] + 0)
+                        if (inactive_delta < 0)
+                            printf "station-counter-reset\t%s\t%s\tinactive\n",
+                                station_key[1], station_key[2]
+                        else if (inactive_delta > 0)
+                            printf "station-delta\t%s\t%s\tinactive\t%.0f\n",
+                                station_key[1], station_key[2], inactive_delta
+                        if (signal_delta != 0)
+                            printf "station-delta\t%s\t%s\tsignal\t%.0f\n",
+                                station_key[1], station_key[2], signal_delta
+                    }
+                }
+            }
+            for (key in seen_station) {
+                split(key, station_key, " ")
+                if (old_wifi[station_key[1], 5] &&
+                    current_wifi[station_key[1], 5] &&
+                    !(key in old_station)) {
+                    printf "station-join\t%s\t%s\n", station_key[1], station_key[2]
+                }
+            }
             for (key in old_station) {
                 if (key in new_station) continue
                 split(key, station_key, " ")
                 # An unreadable station list is missing evidence, not an empty
                 # station set. Only report departures for interfaces whose
                 # current numeric aggregate was actually collected.
-                if (!(station_key[1] in new_wifi)) continue
+                if (!(station_key[1] in new_wifi) ||
+                    !old_wifi[station_key[1], 5] ||
+                    !current_wifi[station_key[1], 5]) continue
                 printf "station-leave\t%s\t%s\n",
                     station_key[1], station_key[2]
             }
@@ -2591,7 +2622,7 @@ network_snapshot_take() {
                         stations = 0; retries = 0; failed = 0
                         rx_bytes = 0; tx_bytes = 0
                         signal_sum = 0; signal_n = 0; signal_min = 0
-                        inactive_max = 0
+                        inactive_max = 0; complete = 1
                     }
                     function hex_value(c) {
                         c = tolower(c)
@@ -2599,6 +2630,8 @@ network_snapshot_take() {
                     }
                     $1 == "Station" {
                         current = $2
+                        if (tolower($2) !~ /^([[:xdigit:]][[:xdigit:]]:){5}[[:xdigit:]][[:xdigit:]]$/)
+                            complete = 0
                         stations++
                         station_order[stations] = current
                         station_inactive[current] = 0
@@ -2620,16 +2653,16 @@ network_snapshot_take() {
                     }
                     END {
                         signal_avg = signal_n > 0 ? signal_sum / signal_n : 0
-                        signature = 0
                         for (i = 1; i <= stations; i++) {
                             mac = station_order[i]
                             printf "wifistation\t%s\t%s\t%.0f\t%.0f\n",
                                 ifname, tolower(mac),
                                 station_inactive[mac], station_signal[mac]
                         }
-                        printf "wifi\t%s\t%d\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t%d\t%d\n",
+                        printf "wifi\t%s\t%d\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t%d\t%s\n",
                             ifname, stations, retries, failed, rx_bytes, tx_bytes,
-                            signal_avg, signal_min, inactive_max, signature
+                            signal_avg, signal_min, inactive_max,
+                            (complete ? "complete" : "incomplete")
                     }
                 ' "$net_snap_cmd_tmp" 2>/dev/null
             else

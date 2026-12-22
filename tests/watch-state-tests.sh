@@ -347,6 +347,7 @@ start_watch() {
         DEVMON_BRIDGE_CMD="$bridge_cmd" DEVMON_IW_CMD="$iw_cmd" \
         DEVMON_BRCTL_CMD="$brctl_cmd" DEVMON_IWCONFIG_CMD="$iwconfig_cmd" \
         DEVMON_WIRELESS_ROOT="$wireless_root" \
+        DEVMON_TEST_IW_STATE_FILE="${WATCH_IW_STATE_FILE:-}" \
         DEVMON_WAN_CAPTURE_SCRIPT="$BIN/wan-capture" \
         DEVMON_NSLOOKUP_CMD="$BIN/no-nslookup" \
         DEVMON_CURL_CMD="$BIN/no-curl" \
@@ -913,7 +914,7 @@ awk -F '\t' '$1 == "fdb" && $2 == "self" && $3 == "lan2" &&
 awk -F '\t' '$1 == "wifi" && $2 == "rai0" && $3 == 2 &&
     $4 == 7 && $5 == 1 && $6 == 300 && $7 == 400 &&
     $8 == -45 && $9 == -50 && $10 == 12 && NF == 11 &&
-    $11 ~ /^[0-9]+$/ { found=1 }
+    $11 == "complete" { found=1 }
     END { exit !found }' "$L2_FIX" || \
     fail "Wi-Fi station parser did not aggregate counters"
 [ "$(awk -F '\t' '$1 == "wifistation" && NF == 5 {n++} END{print n+0}' "$L2_FIX")" = 2 ] || \
@@ -930,17 +931,17 @@ sed -n '/^network_snapshot_delta()/,/^}/p' "$WATCH" > "$DELTA_FN"
 [ -s "$DELTA_FN" ] || fail "could not extract network_snapshot_delta"
 . "$DELTA_FN"
 cat > "$WORK/l2-old.txt" <<'EOF'
-wifi	rai0	2	10	1	1000	2000	-50	-60	5	77
+wifi	rai0	2	10	1	1000	2000	-50	-60	5	complete
 wifistation	rai0	02:11:22:33:44:55	5	-50
 wifistation	rai0	02:11:22:33:44:56	10	-60
 EOF
 cat > "$WORK/l2-same.txt" <<'EOF'
-wifi	rai0	2	11	1	1200	2300	-49	-58	5	77
+wifi	rai0	2	11	1	1200	2300	-49	-58	5	complete
 wifistation	rai0	02:11:22:33:44:55	8	-49
 wifistation	rai0	02:11:22:33:44:56	15	-58
 EOF
 cat > "$WORK/l2-changed.txt" <<'EOF'
-wifi	rai0	2	20	2	2500	3000	-45	-55	2	88
+wifi	rai0	2	20	2	2500	3000	-45	-55	2	complete
 wifistation	rai0	02:11:22:33:44:56	20	-55
 wifistation	rai0	02:11:22:33:44:57	2	-45
 EOF
@@ -952,6 +953,9 @@ printf '%s\n' "$same_delta" | grep -q '^delta	wifi	rai0	tx_retries	1$' || \
     fail "same station set did not preserve aggregate retry delta"
 printf '%s\n' "$same_delta" | grep -q '^station-delta	rai0	02:11:22:33:44:55	inactive	3$' || \
     fail "same station set did not preserve per-station inactive delta"
+unreadable_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-unavailable.txt")
+printf '%s\n' "$unreadable_delta" | grep -q 'station-leave' && \
+    fail "an unreadable station list was treated as an empty set"
 changed_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-changed.txt")
 printf '%s\n' "$changed_delta" | grep -q '^wifi-set	rai0	2	2$' || \
     fail "station-set change was not labelled"
@@ -961,10 +965,89 @@ printf '%s\n' "$changed_delta" | grep -q '^station-leave	rai0	02:11:22:33:44:55$
     fail "station leave was not reported"
 printf '%s\n' "$changed_delta" | grep -q '^delta	wifi	' && \
     fail "station-set change produced a misleading aggregate delta"
-unavailable_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-unavailable.txt")
-printf '%s\n' "$unavailable_delta" | grep -q 'station-leave' && \
-    fail "an unreadable station list was treated as an empty set"
+printf '%s\n' "$changed_delta" | grep -q '^station-delta	rai0	02:11:22:33:44:56	' && \
+    fail "station-set change produced a per-station delta"
 finish "Wi-Fi counter deltas stay scoped to an unchanged station set"
+
+begin "production Wi-Fi snapshots detect equal-count station replacement"
+WD_S2B_REPLACE="$WORK/watch.s2b-replace"
+CUR_DIR="$WD_S2B_REPLACE"
+cat > "$BIN/iw-l2-replace" <<'STUB'
+#!/bin/sh
+state=$(cat "$DEVMON_TEST_IW_STATE_FILE" 2>/dev/null)
+case "$state" in
+    initial)
+        cat <<'EOF'
+Station 02:11:22:33:44:55 (on rai0)
+	inactive time:	5 ms
+	signal:  	-50 dBm
+	rx bytes:	1000
+	tx bytes:	1000
+	tx retries:	10
+	tx failed:	1
+Station 02:11:22:33:44:56 (on rai0)
+	inactive time:	10 ms
+	signal:  	-60 dBm
+	rx bytes:	0
+	tx bytes:	1000
+	tx retries:	0
+	tx failed:	0
+EOF
+        ;;
+    replacement)
+        cat <<'EOF'
+Station 02:11:22:33:44:56 (on rai0)
+	inactive time:	20 ms
+	signal:  	-55 dBm
+	rx bytes:	1500
+	tx bytes:	1500
+	tx retries:	20
+	tx failed:	2
+Station 02:11:22:33:44:57 (on rai0)
+	inactive time:	2 ms
+	signal:  	-45 dBm
+	rx bytes:	1000
+	tx bytes:	0
+	tx retries:	0
+	tx failed:	0
+EOF
+        ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$BIN/iw-l2-replace"
+mkdir -p "$WORK/l2-replace-wireless/rai0/wireless"
+printf 'initial\n' > "$WORK/l2-replace-state"
+WATCH_IW_STATE_FILE="$WORK/l2-replace-state"
+start_watch "$WD_S2B_REPLACE" fail 0 1 "$BIN/uci" 0 \
+    "$BIN/no-bridge" "$BIN/iw-l2-replace" "$WORK/l2-replace-wireless"
+wait_status "$WD_S2B_REPLACE" 40 || \
+    { stop_watch; WATCH_IW_STATE_FILE=; fail "no status.json for Wi-Fi replacement fixture"; }
+wait_path "$WD_S2B_REPLACE/spool/snapshots/l2_001.txt" 40 || \
+    { stop_watch; WATCH_IW_STATE_FILE=; fail "first production Wi-Fi snapshot is missing"; }
+printf 'replacement\n' > "$WORK/l2-replace-state"
+wait_path "$WD_S2B_REPLACE/spool/snapshots/l2_002.txt" 40 || \
+    { stop_watch; WATCH_IW_STATE_FILE=; fail "second production Wi-Fi snapshot is missing"; }
+stop_watch
+WATCH_IW_STATE_FILE=
+L2_REPLACE_EVENT_DIR=$(closed_event_dir "$WD_S2B_REPLACE") || \
+    fail "production Wi-Fi replacement event was not preserved"
+L2_REPLACE="$L2_REPLACE_EVENT_DIR/snapshots/l2_002.txt"
+awk -F '\t' '$1 == "wifi" && $2 == "rai0" && $3 == 2 && $4 == 20 &&
+    $5 == 2 && $6 == 2500 && $7 == 3000 && $11 == "complete" { found=1 }
+    END { exit !found }' "$L2_REPLACE" || \
+    fail "production snapshot parser did not collect replacement station totals"
+grep -q '^wifi-set	rai0	2	2$' "$L2_REPLACE" || \
+    fail "equal-count station replacement was not labelled"
+grep -q '^station-join	rai0	02:11:22:33:44:57$' "$L2_REPLACE" || \
+    fail "replacement station was not reported as a join"
+grep -q '^station-leave	rai0	02:11:22:33:44:55$' "$L2_REPLACE" || \
+    fail "replaced station was not reported as a leave"
+grep -q '^delta	wifi	' "$L2_REPLACE" && \
+    fail "station replacement produced a misleading aggregate counter delta"
+grep -q '^station-delta	rai0	02:11:22:33:44:56	' "$L2_REPLACE" && \
+    fail "station replacement produced a per-station delta across changed sets"
+finish "production Wi-Fi snapshots detect equal-count station replacement"
 
 begin "phy80211 and brctl-only firmware still yield Wi-Fi and FDB evidence"
 WD_S2C="$WORK/watch.s2c"
@@ -1002,7 +1085,8 @@ stop_watch
 L2_PHY_EVENT_DIR=$(closed_event_dir "$WD_S2C") || fail "stopped phy80211 fixture was not preserved in overflow"
 L2_PHY="$L2_PHY_EVENT_DIR/snapshots/l2_001.txt"
 awk -F '\t' '$1 == "wifi" && $2 == "phy1-ap0" && $3 == 1 &&
-    $4 == 2 && $5 == 0 && $6 == 900 && $7 == 1200 { found=1 }
+    $4 == 2 && $5 == 0 && $6 == 900 && $7 == 1200 &&
+    $11 == "complete" { found=1 }
     END { exit !found }' "$L2_PHY" 2>/dev/null || \
     fail "phy80211 symlink was not recognised as a wireless interface"
 awk -F '\t' '$1 == "fdb" && $2 == "brctl" && $3 == "port2" &&
