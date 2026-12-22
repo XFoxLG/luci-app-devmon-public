@@ -210,16 +210,21 @@ start_watch() {
 wait_state() {
     directory="$1"; wanted="$2"; max_ticks="${3:-35}"
     for tick in $(seq 1 "$max_ticks"); do
-        grep -q "\"state\":\"$wanted\"" "$directory/status.json" 2>/dev/null && return 0
+        grep -Fq "\"state\":\"$wanted\"" "$directory/status.json" 2>/dev/null && return 0
         sleep 1
     done
-    final_status=$(cat "$directory/status.json" 2>/dev/null || :)
-    case "$final_status" in
-        *"\"state\":\"$wanted\""*) return 0 ;;
-    esac
+    # The watcher can publish the expected state just after the last regular
+    # poll. Give one heartbeat period to observe that completed transition.
+    for final_tick in 1 2 3 4 5; do
+        final_status=$(cat "$directory/status.json" 2>/dev/null || :)
+        printf '%s\n' "$final_status" | grep -Fq "\"state\":\"$wanted\"" && return 0
+        sleep 1
+    done
     printf '%s\n' "$final_status"
     cat "$directory/err" 2>/dev/null || :
-    echo "FAIL: expected $wanted in $directory" >&2
+    final_state=$(printf '%s\n' "$final_status" \
+        | sed -n 's/.*"state":"\([^"]*\)".*/\1/p')
+    echo "FAIL: expected $wanted, observed ${final_state:-unavailable} in $directory" >&2
     return 1
 }
 wait_auth_rounds() {
