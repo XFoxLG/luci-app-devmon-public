@@ -448,8 +448,8 @@ short_during_write("probe-dns.tsv", "")
 short_during_write("probe-http.tsv", "")
 os.execute('mkdir "' .. short_during_dir .. '/snapshots" 2>nul')
 short_during_write("snapshots/fingerprint_001.txt", "")
-local short_during_json = d.export_event(short_during_dir, 1800)
-assert(#short_during_json <= 1800,
+local short_during_json = d.export_event(short_during_dir, 1600)
+assert(#short_during_json <= 1600,
     "three during samples exceeded their small export budget")
 assert(short_during_json:find('"pub_rtt_ms":101', 1, true)
     and short_during_json:find('"pub_rtt_ms":303', 1, true),
