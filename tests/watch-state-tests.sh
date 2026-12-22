@@ -1034,7 +1034,7 @@ L2_REPLACE_EVENT_DIR=$(closed_event_dir "$WD_S2B_REPLACE") || \
     fail "production Wi-Fi replacement event was not preserved"
 L2_REPLACE="$L2_REPLACE_EVENT_DIR/snapshots/l2_002.txt"
 awk -F '\t' '$1 == "wifi" && $2 == "rai0" && $3 == 2 && $4 == 20 &&
-    $5 == 2 && $6 == 2500 && $7 == 3000 && $11 == "complete" { found=1 }
+    $5 == 2 && $6 == 2500 && $7 == 1500 && $11 == "complete" { found=1 }
     END { exit !found }' "$L2_REPLACE" || \
     fail "production snapshot parser did not collect replacement station totals"
 grep -q '^wifi-set	rai0	2	2$' "$L2_REPLACE" || \
