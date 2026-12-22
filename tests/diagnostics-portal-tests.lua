@@ -394,7 +394,7 @@ assert(json:find("station-changes\\tjoins=1", 1, true),
     "station activity changes were not retained")
 assert(not json:find("192%.0%.2%.") and not json:find("203%.0%.113%.")
     and not json:find("eth1") and not json:find("br%-lan")
-    and json:find("rai0", 1, true)
+    and not json:find("rai0", 1, true)
     and not json:find("PrivateSSID") and not json:find("router%-private")
     and not json:find("private%.example") and not json:find("token=secret"),
     "snapshot export leaked addresses, interface names, SSIDs or URLs")
@@ -402,6 +402,7 @@ assert(json:find('"truncated":true', 1, true),
     "snapshot trimming was not reported")
 json = d.export_event(dir, 16384)
 assert(#json <= 16384
+    and json:find("rai0", 1, true)
     and json:find("wifi-station\\trai0\\t02:11:22:33:44:55", 1, true)
     and json:find("station-join\\trai0\\t02:11:22:33:44:55", 1, true),
     "Wi-Fi station identity or join observation was not retained when the budget allowed it")
@@ -722,6 +723,11 @@ write("activity-leases.capture", "conflict\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"lease_capture_state":"conflict"', 1, true),
     "DHCP hook conflict state was not exported")
+write("activity-leases.capture", "absent\n")
+json = d.export_event(dir, 20000)
+assert(json:find('"lease_capture_state":"absent"', 1, true)
+    and json:find('"lease_capture_state_missing":false', 1, true),
+    "an absent DHCP hook was changed to an unknown state")
 write("activity-leases.capture", "unexpected-state\n")
 json = d.export_event(dir, 20000)
 assert(json:find('"lease_capture_state":"unknown"', 1, true)

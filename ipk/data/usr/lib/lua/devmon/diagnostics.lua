@@ -1057,7 +1057,8 @@ local function read_activity_leases(dir)
     local capture_state = capture_state_lines[1]
     local capture_missing = marker_present(dir .. "/activity-leases.capture.missing")
     if capture_state ~= nil and capture_state ~= "configured"
-        and capture_state ~= "unavailable" and capture_state ~= "conflict"
+        and capture_state ~= "unavailable" and capture_state ~= "absent"
+        and capture_state ~= "conflict"
         and capture_state ~= "unknown" then
         capture_state = "unknown"
         capture_missing = true

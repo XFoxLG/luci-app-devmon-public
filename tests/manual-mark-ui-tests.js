@@ -265,7 +265,7 @@ function eventActivityDetails() {
   click(4);
   respond(eventRequests().at(-1), { meta: {}, activity_devices: {
     samples: [], lease_events: [], lease_events_missing: true,
-    lease_events_truncated: false, lease_capture_state: 'unavailable',
+    lease_events_truncated: false, lease_capture_state: 'absent',
     lease_capture_state_missing: false
   } });
   assert.match(content(4).textContent, /devmon 的 DHCP hook 未配置/);
