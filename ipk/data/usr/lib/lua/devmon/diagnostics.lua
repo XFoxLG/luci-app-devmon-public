@@ -572,7 +572,7 @@ end
 
 local function read_portal_samples(dir)
     local out, summary, last = {}, nil, nil
-    local policy = { seen = false, proxy = false, shared = false }
+    local policy = { seen = false, proxy = false, shared = false, login = false }
     local f = io.open(dir .. "/portal.tsv", "r")
     if not f then return out, nil, policy end
     for line in f:lines() do
@@ -584,6 +584,7 @@ local function read_portal_samples(dir)
                 if f[7] == "proxy-ban" then policy.proxy = true
                 elseif f[7] == "policy-restriction" then policy.shared = true end
             end
+            if f[6]:match("^login") then policy.login = true end
             -- Recovery is retained in the timeline. The list describes the
             -- outage window, otherwise every recovered event appears healthy.
             if f[2] ~= "recovering" then summary = f end
@@ -1399,7 +1400,7 @@ function M.export_event(dir, max_bytes)
     end
     local snaps = read_snapshots(dir .. "/snapshots")
     local event_class = M.classify_event(
-        meta, during_lines, snaps, portal_summary, policy.seen, recover_lines)
+        meta, during_lines, snaps, portal_summary, policy.seen, recover_lines, policy.login)
     local truncated = during_truncated or recover_truncated
 
     local function assemble()
@@ -1782,7 +1783,7 @@ end
 -- missing or contradictory layer stays "unknown"; this field never asserts that
 -- the upstream network network was performing multi-device detection.
 function M.classify_event(meta, during_lines, snapshots, portal_summary,
-        policy_restriction_seen, recovery_lines)
+        policy_restriction_seen, recovery_lines, portal_login_seen)
     local stats = {
         samples = 0, wan_down = 0, route_known = 0, route_down = 0,
         gateway_known = 0, gateway_down = 0,
@@ -1897,7 +1898,7 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
     if portal_summary and #portal_summary >= 6 then
         portal_state = portal_summary[6] or ""
     end
-    local portal_login = portal_state:match("^login")
+    local portal_login = portal_login_seen == true or portal_state:match("^login") ~= nil
     policy_restriction_seen = policy_restriction_seen
         or portal_state == "policy-restriction"
     local wan_known_up = stats.samples > 0 and stats.wan_down == 0

@@ -4052,6 +4052,23 @@ while [ "$watch_stopping" = 0 ]; do
         && [ "$dns_age" -le "$probe_result_max_age" ] \
         && [ "$dns_upstream" -ne 3 ] && dns_known=1
     [ "$ip_configured" = "1" ] && [ "$ip_result_state" = "ready" ] && ip_known=1
+    # Keep live status counters and age visible, but do not copy an unmeasured
+    # or expired worker result into durable samples. The existing sentinel 3
+    # already means "not observed" to the event classifier.
+    sample_dns_local=$dns_local
+    sample_dns_upstream=$dns_upstream
+    sample_http_ok=$http_ok
+    sample_http_total=$http_total
+    sample_http_codes=$http_codes
+    if [ "$dns_known" != "1" ]; then
+        sample_dns_local=3
+        sample_dns_upstream=3
+    fi
+    if [ "$http_known" != "1" ]; then
+        sample_http_ok=0
+        sample_http_total=0
+        sample_http_codes="pending"
+    fi
     auth_observe
     if { [ "$http_known" = "1" ] && [ "$http_ok" -gt 0 ]; } \
         || { [ "$ip_known" = "1" ] && [ "$ip_ok" -gt 0 ]; }; then
@@ -4274,10 +4291,10 @@ while [ "$watch_stopping" = 0 ]; do
         fi
         line=$(printf '%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\t%d\t%s' \
             "$(now_mono)" "$(date +%s)" "$wan_up" "$wan_ip" "$pub_ok" "$pub_total" \
-            "$dns_local" "$dns_upstream" "$http_ok" "$http_total" \
+            "$sample_dns_local" "$sample_dns_upstream" "$sample_http_ok" "$sample_http_total" \
             "$ct_cur" "$ct_max" "$st_drop" "$st_early" "$st_insf" "$load" "$mem_avail" "event" \
             "${dns_elapsed:-0}" "${http_elapsed:-0}" "${pub_rtt_ms:-0}" \
-            "$wan_route" "$gw_ip" "${gw_ping:--1}" "$http_codes")
+            "$wan_route" "$gw_ip" "${gw_ping:--1}" "$sample_http_codes")
         line=$(printf '%s\t%d\t%d' "$line" "$ip_ok" "$ip_total")
         line=$(sample_loss_fields "$line")
         case "${event_close_phase:-$state}" in
@@ -4299,10 +4316,10 @@ while [ "$watch_stopping" = 0 ]; do
 
     ring_line=$(printf '%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\t%d\t%s' \
         "$(now_mono)" "$(date +%s)" "$wan_up" "$wan_ip" "$pub_ok" "$pub_total" \
-        "$dns_local" "$dns_upstream" "$http_ok" "$http_total" \
+        "$sample_dns_local" "$sample_dns_upstream" "$sample_http_ok" "$sample_http_total" \
         "$ct_cur" "$ct_max" "$st_drop" "$st_early" "$st_insf" "$load" "$mem_avail" "-" \
         "${dns_elapsed:-0}" "${http_elapsed:-0}" "${pub_rtt_ms:-0}" \
-        "$wan_route" "$gw_ip" "${gw_ping:--1}" "$http_codes")
+        "$wan_route" "$gw_ip" "${gw_ping:--1}" "$sample_http_codes")
     ring_line=$(printf '%s\t%d\t%d' "$ring_line" "$ip_ok" "$ip_total")
     ring_line=$(sample_loss_fields "$ring_line")
     ring_append "$ring_line"

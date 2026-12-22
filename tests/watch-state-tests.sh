@@ -315,6 +315,9 @@ start_watch() {
     printf '100\n' > "$dir/ct_count"
     printf '16384\n' > "$dir/ct_max"
     seed_results "$dir" "$http_ok" "$dns_up" "${6:-0}"
+    [ "${WATCH_SKIP_SEEDED_RESULTS:-0}" = 1 ] && \
+        rm -f "$dir/http.result" "$dir/dns.result" "$dir/ip.result"
+    [ "${WATCH_SKIP_SEEDED_DNS:-0}" = 1 ] && rm -f "$dir/dns.result"
     seed_l2 "$dir"
     uptime_file="${WATCH_UPTIME_FILE:-$MONO_FILE}"
     activity_mono=$(cut -d' ' -f1 "$uptime_file" 2>/dev/null || echo 1000.00)
@@ -1507,6 +1510,51 @@ sleep 4
 grep -q '"ip":{"ok":0,"total":0' "$WD_S9/status.json" || fail "expired IP success was treated as usable"
 stop_watch
 finish "unmeasured and stale results are honest"
+
+begin "pending DNS and expired HTTP values stay unobserved in event evidence"
+WD_S9B="$WORK/watch.s9b"
+CUR_DIR="$WD_S9B"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.s9b"
+printf 'down-once\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WATCH_SKIP_SEEDED_DNS=1
+start_watch "$WD_S9B" fail 0 124 "$BIN/uci" 0
+wait_status "$WD_S9B" 40 || { stop_watch; fail "no status.json for pending-probe fixture"; }
+wait_state "$WD_S9B" suspect 20 || { stop_watch; fail "WAN failure did not open the evidence window"; }
+sleep 2
+stop_watch
+S9B_EVENT=$(closed_event_dir "$WD_S9B") || fail "pending-probe event was not preserved"
+awk -F '\t' '$7 == 3 && $8 == 3 && $9 == 0 && $10 == 2 { found=1 }
+    END { exit !found }' "$S9B_EVENT/during.tsv" || \
+    fail "pending DNS or HTTP values were exported as measured failures"
+WATCH_SKIP_SEEDED_DNS=
+
+WD_S9C="$WORK/watch.s9c"
+CUR_DIR="$WD_S9C"
+S9C_UPTIME="$WORK/uptime.s9c"
+printf '1000.00 500.00\n' > "$S9C_UPTIME"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.s9c"
+printf 'down-once\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WATCH_UPTIME_FILE="$S9C_UPTIME"
+WATCH_CLOCK_DATE_CMD=date
+WATCH_TEST_UPTIME_FILE="$S9C_UPTIME"
+export WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
+WATCH_SKIP_SEEDED_RESULTS=1
+start_watch "$WD_S9C" fail 0 124 "$BIN/uci" pending
+wait_status "$WD_S9C" 40 || { stop_watch; fail "no status.json for expired-probe fixture"; }
+wait_state "$WD_S9C" suspect 20 || { stop_watch; fail "WAN failure did not open the expired-probe window"; }
+printf '1400.00 500.00\n' > "$S9C_UPTIME"
+printf '{"ts":1700001000,"mono":1000,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}\n' > "$WD_S9C/http.result"
+printf '{"ts":1700001000,"mono":1000,"elapsed_ms":10,"local_rc":0,"upstream_rc":1,"seq":2}\n' > "$WD_S9C/dns.result"
+sleep 2
+stop_watch
+S9C_EVENT=$(closed_event_dir "$WD_S9C") || fail "expired-probe event was not preserved"
+awk -F '\t' '$7 == 3 && $8 == 3 && $9 == 0 && $10 == 0 && $25 == "pending" { found=1 }
+    END { exit !found }' "$S9C_EVENT/during.tsv" || \
+    fail "expired DNS or HTTP values were exported as measured failures"
+WATCH_SKIP_SEEDED_RESULTS=
+unset WATCH_TEST_UBUS_STATE_FILE
+unset WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
+finish "pending and stale probe evidence stays unobserved"
 
 begin "without curl, ICMP plus DNS failures retain reduced-evidence fallback"
 WD_S10="$WORK/watch.s10"

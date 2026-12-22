@@ -32,13 +32,13 @@ local function observation(opts)
         tostring(opts.wan_up or 1), "192.0.2.10",
         tostring(opts.pub_ok or 0), "3",
         tostring(opts.dns_local or 0), tostring(opts.dns_upstream or 0),
-        tostring(opts.http_ok or 2), "2",
+        tostring(opts.http_ok or 2), tostring(opts.http_total or 2),
         "100", "16000", "0", "0", "0",
         "0.2", tostring(opts.mem_avail or 12000), opts.flags or "",
         "10", "10", tostring(opts.rtt or 0),
         tostring(opts.route or 1), "192.0.2.1", tostring(opts.gateway or 1),
         "000.28,000.28",
-        tostring(opts.ip_ok or 2), "2"
+        tostring(opts.ip_ok or 2), tostring(opts.ip_total or 2)
     }
     return table.concat(f, "\t")
 end
@@ -214,6 +214,11 @@ assert(d.classify_event({}, {
     observation({dns_upstream=124, http_ok=2, ip_ok=0}),
     observation({dns_upstream=0, http_ok=2, ip_ok=2})
 }, {}, nil) ~= "dns-only", "DNS and literal-IP success must be contemporaneous")
+assert(d.classify_event({}, {
+    observation({pub_ok=0, dns_local=3, dns_upstream=3,
+        http_ok=0, http_total=0, ip_ok=2})
+}, {}, nil) == "unknown",
+    "unmeasured DNS and HTTP values contributed outage classification")
 assert(d.classify_event({}, {}, {}, nil) == "unknown")
 
 -- HTTP login evidence survives export even if the portal itself times out.
@@ -244,6 +249,19 @@ write("recover.tsv", "")
 json = d.export_event(dir, 20000)
 assert(not json:find('"http_login_redirects":', 1, true), "old samples gained invented login evidence")
 assert(not json:find('"http_policy_restrictions":', 1, true), "old samples gained invented policy evidence")
+
+-- A later successful portal check does not erase an earlier login requirement
+-- from the same outage timeline.
+write("event.meta", "id=portal-login-history\nend_state=recovered\n")
+write("during.tsv", observation({pub_ok=0, http_ok=0, ip_ok=0}) .. "\n")
+write("recover.tsv", "")
+write("portal.tsv", sample(1, "start", 302, "login", "login-page") ..
+    sample(2, "during", 204, "success", "success-page"))
+json = d.export_event(dir, 20000)
+assert(json:find('"portal_state":"success"', 1, true),
+    "latest non-recovery portal state was not retained in the summary")
+assert(json:find('"event_class":"portal-logout"', 1, true),
+    "later portal success erased the earlier login evidence")
 
 -- HTTP policy-restriction evidence from normal probes survives export even when
 -- the portal probe itself times out.
