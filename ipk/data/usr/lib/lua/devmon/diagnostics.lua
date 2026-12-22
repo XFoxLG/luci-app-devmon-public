@@ -858,7 +858,58 @@ local function probe_rows_json(rows)
     return out
 end
 
-local function read_activity(dir)
+local function read_activity_phases(dir, started_mono)
+    if not started_mono then return nil end
+    if marker_present(dir .. "/activity-phase-history.missing") then return nil end
+
+    local history = io.open(dir .. "/activity-phases.tsv", "r")
+    if history then
+        local phases = {}
+        local previous_mono
+        local invalid_history = false
+        for line in history:lines() do
+            local fields = M.split_tsv(line)
+            local mono = tonumber(fields[1])
+            if #fields ~= 2 or not mono
+                or not fields[1]:match("^%d+([.]%d+)?$")
+                or (fields[2] ~= "during" and fields[2] ~= "recovering")
+                or (previous_mono and mono <= previous_mono) then
+                invalid_history = true
+                break
+            end
+            phases[#phases + 1] = {mono = mono, phase = fields[2]}
+            previous_mono = mono
+        end
+        history:close()
+        if invalid_history then return nil end
+        if #phases > 0 and phases[1].phase == "during"
+            and phases[1].mono == started_mono then
+            return phases
+        end
+        return nil
+    end
+
+    return nil
+end
+
+local function event_activity_phase(phases, mono, fallback)
+    if not phases then return fallback end
+    local low, high = 1, #phases
+    local found
+    while low <= high do
+        local middle = math.floor((low + high) / 2)
+        if phases[middle].mono <= mono then
+            found = middle
+            low = middle + 1
+        else
+            high = middle - 1
+        end
+    end
+    if not found then return "pre" end
+    return phases[found].phase
+end
+
+local function read_activity(dir, phases, started_mono)
     local rows = {}
     local lines = M.read_lines(dir .. "/activity.tsv", 601)
     local available = #lines > 0
@@ -884,6 +935,9 @@ local function read_activity(dir)
             or phase == "recovering") and observed and known and online
             and active and connections and joins and leaves and sequence
             and (not previous_offset or offset >= previous_offset) then
+            if started_mono then
+                phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+            end
             rows[#rows + 1] = {
                 offset_ms = offset, phase = phase, observed = observed,
                 known = known, online = online, active = active,
@@ -921,7 +975,7 @@ local function activity_identity(device)
     return "ip:" .. device.ip
 end
 
-local function read_activity_devices(dir)
+local function read_activity_devices(dir, phases, started_mono)
     local path = dir .. "/activity-devices.tsv"
     local lines = M.read_lines(path, 1301)
     local rows = {}
@@ -954,6 +1008,9 @@ local function read_activity_devices(dir)
                 truncated = true
                 current = nil
             else
+                if started_mono then
+                    phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+                end
                 current = {
                     offset_ms = offset, epoch = epoch, seq = sequence,
                     phase = phase, observed = observed, captured = captured,
@@ -1099,7 +1156,7 @@ local function activity_devices_json(samples)
     return out
 end
 
-local function read_activity_leases(dir)
+local function read_activity_leases(dir, phases, started_mono)
     local lines = M.read_lines(dir .. "/activity-leases.tsv", 129)
     local rows = {}
     local truncated = #lines > 128
@@ -1133,6 +1190,9 @@ local function read_activity_leases(dir)
             and (previous_ip == "-" or valid_activity_ip(previous_ip))
             and valid_activity_mac(previous_mac)
             and (phase == "pre" or phase == "during" or phase == "recovering") then
+            if started_mono then
+                phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+            end
             local kind = "dhcp-" .. action
             if action ~= "del" and previous_ip ~= "-"
                 and (previous_ip ~= ip or previous_mac ~= mac) then
@@ -1150,7 +1210,7 @@ local function read_activity_leases(dir)
         capture_state, capture_missing
 end
 
-local function read_activity_wifi(dir)
+local function read_activity_wifi(dir, phases, started_mono)
     local lines = M.read_lines(dir .. "/activity-wifi.tsv", 1025)
     local samples = {}
     local events = {}
@@ -1201,7 +1261,7 @@ local function read_activity_wifi(dir)
                 time_valid = offset_delta and epoch_delta
                     and offset_delta > 0 and epoch_delta > 0
                     and math.abs(epoch_delta - offset_delta / 1000) <= 2
-                    and not (previous_phase == "recovering" and phase ~= "recovering")
+                    and (phases or not (previous_phase == "recovering" and phase ~= "recovering"))
             end
             if #fields ~= 7 or fields[2] ~= "1" or not offset or not epoch
                 or not phase_valid or not station_count
@@ -1215,8 +1275,13 @@ local function read_activity_wifi(dir)
                     previous_phase = phase
                 end
             else
+                local source_phase = phase
+                if started_mono then
+                    phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+                end
                 current = {
                     offset_ms = offset, epoch = epoch, phase = phase,
+                    source_phase = source_phase,
                     station_count = station_count, gap_before = gap_before == "1",
                     complete = true, stations = {}
                 }
@@ -1235,7 +1300,7 @@ local function read_activity_wifi(dir)
             local inactive = probe_integer(fields[8], 0, 86400000)
             if not current or #fields ~= 8 or fields[2] ~= "1"
                 or offset ~= current.offset_ms or epoch ~= current.epoch
-                or phase ~= current.phase
+                or phase ~= current.source_phase
                 or not interface or #interface > 32
                 or not interface:match("^[%w%._@%-]+$")
                 or not valid_activity_mac(mac) or mac == "-" or inactive == nil then
@@ -1277,7 +1342,7 @@ local function read_activity_wifi(dir)
                 and delta_ms > 0 and delta_ms <= 60000
                 and sample.epoch > previous.epoch
                 and math.abs((sample.epoch - previous.epoch) - delta_ms / 1000) <= 2
-                and not (previous.phase == "recovering" and sample.phase ~= "recovering")
+                and (phases or not (previous.phase == "recovering" and sample.phase ~= "recovering"))
             if adjacent then
                 local previous_by_mac = {}
                 local current_by_mac = {}
@@ -1410,14 +1475,19 @@ function M.export_event(dir, max_bytes)
     while #http_probes > 128 do table.remove(http_probes, 1) end
     local probe_truncated = dns_dropped or http_dropped
         or marker_present(dir .. "/probes.truncated")
+    local activity_started_mono = tonumber(meta.started_mono)
+    local activity_phases = read_activity_phases(dir, activity_started_mono)
     local activity, activity_available, activity_truncated,
-        activity_stale, activity_missing = read_activity(dir)
+        activity_stale, activity_missing = read_activity(dir, activity_phases, activity_started_mono)
     local activity_devices, activity_devices_available, activity_devices_truncated,
-        activity_devices_stale, activity_devices_missing = read_activity_devices(dir)
+        activity_devices_stale, activity_devices_missing =
+            read_activity_devices(dir, activity_phases, activity_started_mono)
     local activity_leases, activity_leases_truncated, activity_leases_missing,
-        activity_lease_capture, activity_lease_capture_missing = read_activity_leases(dir)
+        activity_lease_capture, activity_lease_capture_missing =
+            read_activity_leases(dir, activity_phases, activity_started_mono)
     local activity_wifi, activity_wifi_available, activity_wifi_truncated,
-        activity_wifi_missing, activity_wifi_samples = read_activity_wifi(dir)
+        activity_wifi_missing, activity_wifi_samples =
+            read_activity_wifi(dir, activity_phases, activity_started_mono)
     local portal_stage, portal_state, portal_kind, portal_code, portal_location = "", "", "", 0, ""
     if portal_summary then
         local f = portal_summary

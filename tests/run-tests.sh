@@ -84,6 +84,67 @@ cat > "$BIN/ubus" <<'EOF'
 #!/bin/sh
 printf '{"up": true, "ipv4-address": [{"address": "198.51.100.23"}], "route": [{"target": "0.0.0.0"}]}'
 EOF
+JSON_PYTHON="$(command -v python3 2>/dev/null || command -v python 2>/dev/null)"
+[ -n "$JSON_PYTHON" ] || fail "python is required for the jsonfilter fixture"
+export JSON_PYTHON
+cat > "$BIN/jsonfilter" <<'EOF'
+#!/bin/sh
+script_dir=${0%/*}
+exec "$JSON_PYTHON" "$script_dir/jsonfilter.py" "$@"
+EOF
+cat > "$BIN/jsonfilter.py" <<'PYEOF'
+import json
+import sys
+
+arguments = sys.argv[1:]
+operations = []
+while arguments:
+    option = arguments.pop(0)
+    if option not in ("-e", "-t") or not arguments:
+        raise SystemExit(2)
+    operations.append((option, arguments.pop(0)))
+
+try:
+    document = json.load(sys.stdin)
+except (ValueError, UnicodeDecodeError):
+    raise SystemExit(1)
+
+missing = object()
+for option, expression in operations:
+    if expression == "@":
+        value = document
+    elif expression == "@.up":
+        value = document.get("up", missing) if isinstance(document, dict) else missing
+    elif expression == '@["ipv4-address"][0].address':
+        addresses = document.get("ipv4-address", []) \
+            if isinstance(document, dict) else []
+        value = addresses[0].get("address", missing) \
+            if addresses and isinstance(addresses[0], dict) else missing
+    else:
+        raise SystemExit(2)
+    if value is missing:
+        raise SystemExit(1)
+    if option == "-t":
+        if isinstance(value, bool):
+            print("boolean")
+        elif isinstance(value, dict):
+            print("object")
+        elif isinstance(value, list):
+            print("array")
+        elif isinstance(value, str):
+            print("string")
+        elif isinstance(value, (int, float)):
+            print("int")
+        else:
+            print("null")
+    elif isinstance(value, bool):
+        # OpenWrt jsonfilter prints JSON booleans as numeric 1/0.
+        print("1" if value else "0")
+    elif isinstance(value, (dict, list)):
+        print(json.dumps(value, separators=(",", ":")))
+    else:
+        print(value)
+PYEOF
 cat > "$BIN/ping" <<'EOF'
 #!/bin/sh
 # Fail unless the target (last argument, like real ping) is listed in
@@ -296,6 +357,7 @@ gateway_result=$(DEVMON_TEST_PING_FILE="$WORK/gateway.ok" sh -c '
     UBUS_CMD=$2
     IP_CMD=$3
     PING_CMD=$4
+    JSONFILTER_CMD=$5
     CAP_PING=1
     upstream_configured=1
     ping_timeout=1
@@ -304,9 +366,9 @@ gateway_result=$(DEVMON_TEST_PING_FILE="$WORK/gateway.ok" sh -c '
     wan_probe
     gateway_probe
     wan_probe
-    printf "%s %s\n" "$gw_ping" "$gw_ip"
-' sh "$gateway_fn" "$BIN/ubus" "$BIN/ip" "$BIN/ping")
-[ "$gateway_result" = "1 192.0.2.1" ] \
+    printf "%s %s %s %s %s\n" "$wan_up" "$wan_ip" "$wan_route" "$gw_ping" "$gw_ip"
+' sh "$gateway_fn" "$BIN/ubus" "$BIN/ip" "$BIN/ping" "$BIN/jsonfilter")
+[ "$gateway_result" = "1 198.51.100.23 1 1 192.0.2.1" ] \
     || fail "gateway reachability was not preserved: $gateway_result"
 
 # The suite has always assumed lua5.1 for the diagnostics unit at the end.

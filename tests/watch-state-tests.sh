@@ -84,12 +84,82 @@ if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
     exit 0
 fi
 if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "malformed-down" ]; then
+    echo '{"up": false broken}'
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "nested-down" ]; then
+    echo '{"nested": {"up": false}}'
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
     && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "down" ]; then
     echo '{"up": false, "address": []}'
     exit 0
 fi
-echo '{"up": true, "address": [{"address": "192.0.2.10"}]}'
+echo '{"up": true, "ipv4-address": [{"address": "192.0.2.10"}]}'
 STUB
+
+cat > "$BIN/jsonfilter" <<'STUB'
+#!/bin/sh
+script_dir=${0%/*}
+exec "$JSON_PYTHON" "$script_dir/jsonfilter.py" "$@"
+STUB
+
+cat > "$BIN/jsonfilter.py" <<'PY'
+import json
+import sys
+
+arguments = sys.argv[1:]
+operations = []
+while arguments:
+    option = arguments.pop(0)
+    if option not in ("-e", "-t") or not arguments:
+        raise SystemExit(2)
+    operations.append((option, arguments.pop(0)))
+
+try:
+    document = json.load(sys.stdin)
+except (ValueError, UnicodeDecodeError):
+    raise SystemExit(1)
+
+missing = object()
+for option, expression in operations:
+    if expression == "@":
+        value = document
+    elif expression == "@.up":
+        value = document.get("up", missing) if isinstance(document, dict) else missing
+    elif expression == '@["ipv4-address"][0].address':
+        addresses = document.get("ipv4-address", []) \
+            if isinstance(document, dict) else []
+        value = addresses[0].get("address", missing) \
+            if addresses and isinstance(addresses[0], dict) else missing
+    else:
+        raise SystemExit(2)
+    if value is missing:
+        raise SystemExit(1)
+    if option == "-t":
+        if isinstance(value, bool):
+            print("boolean")
+        elif isinstance(value, dict):
+            print("object")
+        elif isinstance(value, list):
+            print("array")
+        elif isinstance(value, str):
+            print("string")
+        elif isinstance(value, (int, float)):
+            print("int")
+        else:
+            print("null")
+    elif isinstance(value, bool):
+        # OpenWrt jsonfilter prints JSON booleans as numeric 1/0.
+        print("1" if value else "0")
+    elif isinstance(value, (dict, list)):
+        print(json.dumps(value, separators=(",", ":")))
+    else:
+        print(value)
+PY
 
 # fake ip: a default route exists, gateway 192.0.2.1
 cat > "$BIN/ip" <<'STUB'
@@ -219,7 +289,7 @@ printf 'lsmod\n' >> "${WATCH_FP_COMMAND_LOG:-/dev/null}"
 cat "${WATCH_FP_LSMOD_FILE:-/dev/null}"
 STUB
 
-chmod +x "$BIN/ubus" "$BIN/ip" "$BIN/ping" "$BIN/uci" \
+chmod +x "$BIN/ubus" "$BIN/jsonfilter" "$BIN/ip" "$BIN/ping" "$BIN/uci" \
     "$BIN/fingerprint-ps" "$BIN/fingerprint-iptables-save" \
     "$BIN/fingerprint-lsmod"
 
@@ -367,6 +437,7 @@ start_watch() {
         DEVMON_ACTIVITY_HISTORY_PATH="$WATCH_ACTIVITY_FILE" \
         DEVMON_ACTIVITY_DEVICE_HISTORY_PATH="$dir/activity-devices.tsv" \
         DEVMON_UCI_CMD="$uci_cmd" DEVMON_UBUS_CMD="$BIN/ubus" \
+        DEVMON_JSONFILTER_CMD="$BIN/jsonfilter" JSON_PYTHON="$JSON_PYTHON" \
         DEVMON_IP_CMD="$BIN/ip" DEVMON_PING_CMD="$BIN/ping" \
         DEVMON_NETDEV="$dir/netdev" DEVMON_ARP="$dir/arp" \
         DEVMON_SOFTNET="$dir/softnet" \
@@ -1156,6 +1227,16 @@ S3_RECOVER_BEFORE=$(tail -n 2 "$S3_RECOVER" | head -n1 | cut -f1)
 awk -v before="$S3_RECOVER_BEFORE" -v final="$S3_RECOVER_FINAL" \
     'BEGIN { exit !(final + 0 > before + 0) }' || \
     fail "recovered closing tick monotonic time did not advance"
+S3_PHASE_HISTORY="$S3_EVENT_DIR/activity-phases.tsv"
+[ -s "$S3_PHASE_HISTORY" ] || fail "recovered event omitted phase boundary history"
+S3_PHASE_COUNT=$(wc -l < "$S3_PHASE_HISTORY")
+[ "$S3_PHASE_COUNT" -ge 2 ] || fail "recovery boundary was not persisted"
+awk -F '\t' '
+    NR == 1 && $2 != "during" { bad = 1 }
+    NR == 2 && $2 != "recovering" { bad = 1 }
+    NR > 2 && $2 != "during" && $2 != "recovering" { exit 1 }
+    END { if (NR < 2 || bad) exit 1 }
+' "$S3_PHASE_HISTORY" || fail "phase history contains invalid transition rows"
 grep -q '^end_state=recovered$' "$S3_EVENT_DIR/event.meta" || \
     fail "event closing tick changed the recovered end state"
 finish "recovery path works"
@@ -1623,6 +1704,40 @@ grep -q '"wan":{"up":-1,"ip":"-","route":1,' "$WD_WAN_INVALID/status.json" \
     || fail "invalid ubus response was treated as WAN down"
 [ "$(event_traces "$WD_WAN_INVALID")" = "no" ] \
     || fail "invalid ubus response created false event evidence"
+
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.malformed-down"
+printf 'malformed-down\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WD_WAN_MALFORMED_DOWN="$WORK/watch.wan-malformed-down"
+CUR_DIR="$WD_WAN_MALFORMED_DOWN"
+start_watch "$WD_WAN_MALFORMED_DOWN" ok 0 0
+wait_status "$WD_WAN_MALFORMED_DOWN" 40 || {
+    WATCH_TEST_UBUS_STATE_FILE=
+    stop_watch
+    fail "no status.json for malformed WAN-down fixture"
+}
+sleep 2
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":1,' "$WD_WAN_MALFORMED_DOWN/status.json" \
+    || fail "malformed JSON containing up=false was treated as confirmed WAN-down"
+[ "$(event_traces "$WD_WAN_MALFORMED_DOWN")" = "no" ] \
+    || fail "malformed WAN-down JSON created false event evidence"
+
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.nested-down"
+printf 'nested-down\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WD_WAN_NESTED_DOWN="$WORK/watch.wan-nested-down"
+CUR_DIR="$WD_WAN_NESTED_DOWN"
+start_watch "$WD_WAN_NESTED_DOWN" ok 0 0
+wait_status "$WD_WAN_NESTED_DOWN" 40 || {
+    WATCH_TEST_UBUS_STATE_FILE=
+    stop_watch
+    fail "no status.json for nested WAN-state fixture"
+}
+sleep 2
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":1,' "$WD_WAN_NESTED_DOWN/status.json" \
+    || fail "nested up=false property was treated as WAN state"
+[ "$(event_traces "$WD_WAN_NESTED_DOWN")" = "no" ] \
+    || fail "nested WAN property created false event evidence"
 
 WATCH_TEST_UBUS_STATE_FILE=
 WATCH_TEST_IP_STATE_FILE="$WORK/ip.invalid-response"

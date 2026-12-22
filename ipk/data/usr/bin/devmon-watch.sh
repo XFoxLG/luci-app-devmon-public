@@ -59,6 +59,7 @@ case "$CLOCK_RECOVER_ROUNDS" in ''|*[!0-9]*) CLOCK_RECOVER_ROUNDS=10 ;; esac
 UCI_CMD="${DEVMON_UCI_CMD:-uci}"
 IP_CMD="${DEVMON_IP_CMD:-ip}"
 UBUS_CMD="${DEVMON_UBUS_CMD:-ubus}"
+JSONFILTER_CMD="${DEVMON_JSONFILTER_CMD:-jsonfilter}"
 PING_CMD="${DEVMON_PING_CMD:-ping}"
 NSLOOKUP_CMD="${DEVMON_NSLOOKUP_CMD:-nslookup}"
 CURL_CMD="${DEVMON_CURL_CMD:-curl}"
@@ -1779,33 +1780,22 @@ wan_probe() {
     old_gw_ip=$gw_ip
     wan_status=$("$UBUS_CMD" call network.interface.wan status 2>/dev/null)
     wan_status_rc=$?
-    j=$(printf '%s\n' "$wan_status" | tr -d '\n\r\t')
-    wan_fields=$(printf '%s\n' "$j" | awk '
-        {
-            valid_object = $0 ~ /^[[:space:]]*\{.*\}[[:space:]]*$/
-            if (valid_object && $0 ~ /"up"[[:space:]]*:[[:space:]]*true([,}[:space:]]|$)/) {
-                up=1
-                up_known=1
-            } else if (valid_object && $0 ~ /"up"[[:space:]]*:[[:space:]]*false([,}[:space:]]|$)/) {
-                up=0
-                up_known=1
-            }
-            if (valid_object && ip == "" && match($0, /"address"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
-                value=substr($0, RSTART, RLENGTH)
-                sub(/^.*:[[:space:]]*"/, "", value)
-                sub(/"$/, "", value)
-                ip=value
-            }
-        }
-        END { printf "%d %s", up_known ? up : -1, (ip == "" ? "-" : ip) }
-    ')
-    read -r wan_up wan_ip <<EOF
-$wan_fields
-EOF
-    [ "$wan_status_rc" -eq 0 ] || {
-        wan_up=-1
-        wan_ip="-"
-    }
+    if [ "$wan_status_rc" -eq 0 ]; then
+        wan_json_fields=$(printf '%s\n' "$wan_status" \
+            | "$JSONFILTER_CMD" -t '@' -t '@.up' -e '@.up' 2>/dev/null) \
+            || wan_json_fields=""
+        set -- $wan_json_fields
+        if [ "$#" -eq 3 ] && [ "$1" = object ] && [ "$2" = boolean ]; then
+            case "$3" in
+                1|true) wan_up=1 ;;
+                0|false) wan_up=0 ;;
+            esac
+            wan_ip=$(printf '%s\n' "$wan_status" \
+                | "$JSONFILTER_CMD" -e '@["ipv4-address"][0].address' 2>/dev/null) \
+                || wan_ip="-"
+            case "$wan_ip" in ''|*[!0-9.]*) wan_ip="-" ;; esac
+        fi
+    fi
     case "$wan_up" in -1|0|1) : ;; *) wan_up=-1 ;; esac
     [ -n "$wan_ip" ] || wan_ip="-"
     route_output=$("$IP_CMD" -4 route show default 2>/dev/null)
@@ -3473,6 +3463,33 @@ activity_device_snapshot_take() {
     fi
 }
 
+activity_phase_record() {
+    [ -n "$active_event" ] || return 1
+    phase_mono=$1
+    phase_name=$2
+    case "$phase_mono" in
+        ''|*[!0-9.]*|*.*.*) return 1 ;;
+    esac
+    case "$phase_name" in during|recovering) : ;; *) return 1 ;; esac
+    last_phase_mono=$(tail -n 1 "$SPOOL/activity-phases.tsv" 2>/dev/null | cut -f1)
+    case "$last_phase_mono" in
+        ''|*[!0-9.]*|*.*.*) return 1 ;;
+    esac
+    if ! awk -v previous="$last_phase_mono" -v next="$phase_mono" \
+        'BEGIN { exit !(next + 0 > previous + 0) }'; then
+        return 1
+    fi
+    if ! {
+        printf '%s\t%s\n' "$phase_mono" "$phase_name" >> "$SPOOL/activity-phases.tsv" \
+            && chmod 600 "$SPOOL/activity-phases.tsv"
+    } 2>/dev/null; then
+        : > "$SPOOL/activity-phase-history.missing"
+        degr_add "activity-phase-history-write-failed"
+        echo 'devmon-watch: failed to record or protect activity phase history' >&2
+        return 1
+    fi
+}
+
 event_start() {
     [ -z "$active_event" ] || return 1
     active_event=$(event_id_new)
@@ -3507,7 +3524,8 @@ event_start() {
     rm -f "$SPOOL/probes.truncated" "$SPOOL/probes.closed" \
         "$SPOOL/activity.missing" "$SPOOL/activity.stale" "$SPOOL/activity.truncated" \
         "$SPOOL/activity-devices.missing" "$SPOOL/activity-devices.stale" \
-        "$SPOOL/activity-devices.truncated"
+        "$SPOOL/activity-devices.truncated" "$SPOOL/activity-phases.tsv" \
+        "$SPOOL/activity-phase-history.missing"
     # Keep only a recent healthy comparison before this event. A baseline from
     # an earlier normal period must not be presented as the pre-event path.
     if [ "$upstream_baseline_ready" = "1" ] && upstream_baseline_is_fresh \
@@ -3531,6 +3549,12 @@ event_start() {
             "$probe_interval" "$confirm_fail" "$recover_ok_n" "$tail_seconds"
     } > "$SPOOL/event.meta"
     chmod 600 "$SPOOL/event.meta" 2>/dev/null || :
+    if ! printf '%s\tduring\n' "$event_started_mono" > "$SPOOL/activity-phases.tsv" \
+        || ! chmod 600 "$SPOOL/activity-phases.tsv" 2>/dev/null; then
+        : > "$SPOOL/activity-phase-history.missing"
+        degr_add "activity-phase-history-write-failed"
+        echo 'devmon-watch: failed to initialize activity phase history' >&2
+    fi
     if [ "$probe_event_lock" = 1 ]; then
         for probe_ring_file in "$WDIR/probe-dns.ring.tsv" "$WDIR/probe-http.ring.tsv"; do
             [ -f "$probe_ring_file" ] || continue
@@ -3603,6 +3627,9 @@ event_final_bytes() {
     [ -f "$SPOOL/activity.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.missing")))
     [ -f "$SPOOL/activity.stale" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.stale")))
     [ -f "$SPOOL/activity.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.truncated")))
+    [ -f "$SPOOL/activity-phases.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-phases.tsv")))
+    [ -f "$SPOOL/activity-phase-history.missing" ] \
+        && sz=$((sz + $(wc -c < "$SPOOL/activity-phase-history.missing")))
     [ -f "$SPOOL/event.meta" ] && sz=$((sz + $(wc -c < "$SPOOL/event.meta")))
     for final_file in "$SPOOL"/snapshots/*; do
         [ -f "$final_file" ] && sz=$((sz + $(wc -c < "$final_file")))
@@ -4224,6 +4251,7 @@ while [ "$watch_stopping" = 0 ]; do
             ;;
         outage)
             if [ "$path_oks" -ge "$recover_ok_n" ] && [ "$wan_oks" -ge "$recover_ok_n" ]; then
+                activity_phase_record "$(now_mono)" recovering || :
                 state="recovering"
                 state_since_mono=$(now_mono)
             fi
@@ -4232,6 +4260,7 @@ while [ "$watch_stopping" = 0 ]; do
             # Do not bounce back to outage on an ICMP-only failure. The
             # business-layer consensus is what turned this into an event.
             if [ "$pub_biz_down" = "1" ] || [ "$wan_down_confirmed" = "1" ] || [ "$auth_confirmed" = 1 ]; then
+                activity_phase_record "$(now_mono)" during || :
                 state="outage"
             else
                 elapsed=$(awk -v a="$(now_mono)" -v b="$state_since_mono" 'BEGIN{printf "%d", a - b}')

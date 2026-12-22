@@ -100,6 +100,105 @@ local events = d.list_events(dir, 50)
 assert(#events == 1, "actual event listing lost a file: " .. #events)
 assert(events[1].portal_state == "login" and events[1].bytes == #json)
 
+local phase_dir = dir .. "/activity-phase-history"
+os.execute('mkdir "' .. phase_dir .. '" 2>nul')
+os.execute('mkdir "' .. phase_dir .. '/snapshots" 2>nul')
+local function phase_write(name, body)
+    local f = assert(io.open(phase_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+local function phase_observation(mono)
+    return (observation():gsub("^1\t", tostring(mono) .. "\t", 1)) .. "\n"
+end
+local function phase_row(mono, phase, suffix)
+    local fields = observation():gsub("^1\t", tostring(mono) .. "\t", 1)
+    fields = fields:gsub("\t$", "")
+    return fields .. "\t" .. (suffix or "") .. "\n"
+end
+phase_write("event.meta",
+    "id=activity-phase-history\nstarted_mono=100\nend_state=recovered\n")
+phase_write("pre.tsv", "")
+phase_write("during.tsv",
+    phase_row(126, "during") .. phase_row(145, "during"))
+phase_write("recover.tsv",
+    phase_row(120, "recovering") .. phase_row(140, "recovering"))
+phase_write("activity-phases.tsv",
+    "100\tduring\n120\trecovering\n126\tduring\n140\trecovering\n145\tduring\n")
+phase_write("portal.tsv", "")
+phase_write("upstream.tsv", "")
+phase_write("probe-dns.tsv", "")
+phase_write("probe-http.tsv", "")
+phase_write("activity.tsv",
+    "23500\tduring\t2\t2\t1\t1\t5\t0\t0\t1\n" ..
+    "30000\tduring\t2\t2\t2\t2\t5\t1\t0\t2\n" ..
+    "42000\tduring\t2\t2\t1\t1\t5\t0\t1\t3\n" ..
+    "47000\tduring\t2\t2\t2\t2\t5\t1\t0\t4\n")
+phase_write("activity-devices.tsv",
+    "sample\t1\t23500\t1700000023\t1\tduring\t1\t1\t1\t0\n" ..
+    "device\t1\t1\t192.0.2.10\t02:11:22:33:44:55\tphase-device\t1\treachable\t1\t5\n")
+phase_write("activity-leases.capture", "configured\n")
+phase_write("activity-leases.tsv",
+    "lease\t1\t23500\t1700000023\tadd\t192.0.2.11\t02:11:22:33:44:56\tphase-device\t-\t-\t01234567-89ab-cdef\t1\tduring\n")
+phase_write("activity-wifi.tsv",
+    "sample\t1\t23500\t1700000023\tduring\t1\t0\n" ..
+    "station\t1\t23500\t1700000023\tduring\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t30000\t1700000029\tduring\t1\t0\n" ..
+    "station\t1\t30000\t1700000029\tduring\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t42000\t1700000041\tduring\t1\t0\n" ..
+    "station\t1\t42000\t1700000041\tduring\twlan0\t02:11:22:33:44:55\t25\n" ..
+    "sample\t1\t47000\t1700000046\tduring\t1\t0\n" ..
+    "station\t1\t47000\t1700000046\tduring\twlan0\t02:11:22:33:44:55\t25\n")
+local phase_json = assert(d.export_event(phase_dir, 20000))
+assert(phase_json:find('"offset_ms":23500,"phase":"recovering"', 1, true)
+    and phase_json:find('"offset_ms":30000,"phase":"during"', 1, true)
+    and phase_json:find('"offset_ms":42000,"phase":"recovering"', 1, true)
+    and phase_json:find('"offset_ms":47000,"phase":"during"', 1, true),
+    "delayed aggregate activity lost repeated recovery/outage phase boundaries")
+assert(phase_json:find('"source":"dhcp","action":"add"', 1, true)
+    and phase_json:find('"phase":"recovering","source":"dhcp"', 1, true),
+    "delayed DHCP notification kept its import-time phase")
+assert(phase_json:find('"seq":1,"phase":"recovering"', 1, true),
+    "delayed device sample kept its import-time phase")
+assert(phase_json:find('"offset_ms":23500,"epoch":1700000023,"phase":"recovering"', 1, true),
+    "delayed Wi-Fi sample kept its import-time phase")
+assert(phase_json:find('"wifi_station_events_truncated":false', 1, true),
+    "recovered phase boundaries marked the complete Wi-Fi timeline truncated")
+
+local pre_phase_dir = dir .. "/activity-pre-phase"
+os.execute('mkdir "' .. pre_phase_dir .. '" 2>nul')
+local function pre_phase_write(name, body)
+    local f = assert(io.open(pre_phase_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+pre_phase_write("event.meta",
+    "id=activity-pre-phase\nstarted_mono=100\nend_state=recovered\n")
+pre_phase_write("pre.tsv", "")
+pre_phase_write("during.tsv", "")
+pre_phase_write("recover.tsv", "")
+pre_phase_write("activity-phases.tsv", "100\tduring\n")
+pre_phase_write("activity.tsv",
+    "-5000\tpre\t2\t2\t1\t1\t5\t0\t0\t1\n")
+local pre_phase_json = assert(d.export_event(pre_phase_dir, 20000))
+assert(pre_phase_json:find('"offset_ms":-5000,"phase":"pre"', 1, true),
+    "pre-event activity was relabeled during when phase sidecars were absent")
+
+local missing_phase_dir = dir .. "/activity-missing-phase"
+os.execute('mkdir "' .. missing_phase_dir .. '" 2>nul')
+local missing_meta = assert(io.open(missing_phase_dir .. "/event.meta", "w"))
+missing_meta:write("id=activity-missing-phase\nstarted_mono=100\nend_state=recovered\n")
+missing_meta:close()
+local missing_during = assert(io.open(missing_phase_dir .. "/during.tsv", "w"))
+missing_during:write("")
+missing_during:close()
+local missing_activity = assert(io.open(missing_phase_dir .. "/activity.tsv", "w"))
+missing_activity:write("12000\tduring\t2\t2\t1\t1\t5\t0\t0\t1\n")
+missing_activity:close()
+local missing_phase_json = assert(d.export_event(missing_phase_dir, 20000))
+assert(missing_phase_json:find('"offset_ms":12000,"phase":"during"', 1, true),
+    "missing phase history was rewritten using incomplete sample sidecars")
+
 -- Event classification is evidence-only. Each row below changes one input and
 -- pins the explicit priority order used by the controller.
 assert(d.classify_event({}, {observation()}, {}, nil) == "unknown",
