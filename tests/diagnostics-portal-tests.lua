@@ -418,16 +418,28 @@ for sequence = 1, 2401 do
     long_policy_rows[#long_policy_rows + 1] =
         sequence == 2400 and unique_policy_row or observation()
 end
-write("event.meta", "id=long-policy-warning\nend_state=recovered\n")
-write("during.tsv", table.concat(long_policy_rows, "\n") .. "\n")
-write("recover.tsv", "")
-write("portal.tsv", "")
-json = d.export_event(dir, 5000000)
-assert(json:find('"event_class":"policy-restriction"', 1, true),
+local long_policy_dir = dir .. "/long-policy-warning"
+os.execute('mkdir "' .. long_policy_dir .. '" 2>nul')
+os.execute('mkdir "' .. long_policy_dir .. '/snapshots" 2>nul')
+local function long_policy_write(name, body)
+    local f = assert(io.open(long_policy_dir .. "/" .. name, "w"))
+    f:write(body)
+    f:close()
+end
+long_policy_write("event.meta", "id=long-policy-warning\nend_state=recovered\n")
+long_policy_write("pre.tsv", "")
+long_policy_write("during.tsv", table.concat(long_policy_rows, "\n") .. "\n")
+long_policy_write("recover.tsv", "")
+long_policy_write("portal.tsv", "")
+long_policy_write("upstream.tsv", "")
+long_policy_write("probe-dns.tsv", "")
+long_policy_write("probe-http.tsv", "")
+long_policy_write("snapshots/fingerprint_001.txt", "")
+local long_policy_json = d.export_event(long_policy_dir, 5000000)
+assert(long_policy_json:find('"event_class":"policy-restriction"', 1, true),
     "the unique middle policy sample was lost when the event source was bounded")
-assert(json:find('"truncated":true', 1, true),
+assert(long_policy_json:find('"truncated":true', 1, true),
     "the long event did not report that its source was bounded")
-write("portal.tsv", "")
 os.execute('mkdir "' .. dir .. '/snapshots" 2>nul')
 write("snapshots/00-wan-capture.txt", "wan-capture\tstate=ok\n")
 write("snapshots/fingerprint_001.txt",
