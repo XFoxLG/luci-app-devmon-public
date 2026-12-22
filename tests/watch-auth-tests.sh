@@ -131,6 +131,16 @@ cat > "$WORK/bin/ubus" <<'EOF'
 #!/bin/sh
 echo '{"up":true,"ipv4-address":[{"address":"198.51.100.3"}]}'
 EOF
+cat > "$WORK/bin/jsonfilter" <<'EOF'
+#!/bin/sh
+case "$1:$2" in
+    '-t:@') printf 'object\n' ;;
+    '-t:@.up') printf 'boolean\n' ;;
+    '-e:@.up') printf '1\n' ;;
+    '-e:@["ipv4-address"][0].address') printf '198.51.100.3\n' ;;
+    *) exit 2 ;;
+esac
+EOF
 cat > "$WORK/bin/ip" <<'EOF'
 #!/bin/sh
 echo 'default via 192.0.2.1 dev eth1'
@@ -170,6 +180,7 @@ start_watch() {
     # killing its PID would leave the actual watcher alive after wait returned.
     DEVMON_WATCH_DIR="$directory" DEVMON_UPTIME="$WORK/uptime" DEVMON_BOOT_FILE="$WORK/boot" \
         DEVMON_UCI_CMD="$WORK/bin/uci" DEVMON_UBUS_CMD="$WORK/bin/ubus" \
+        DEVMON_JSONFILTER_CMD="$WORK/bin/jsonfilter" \
         DEVMON_IP_CMD="$WORK/bin/ip" DEVMON_PING_CMD="$WORK/bin/ping" \
         DEVMON_MEMINFO="$WORK/meminfo" DEVMON_LOADAVG="$WORK/loadavg" \
         DEVMON_NFQUEUE="$WORK/empty" DEVMON_CONNTRACK_STAT="$WORK/empty" \
@@ -210,20 +221,18 @@ start_watch() {
 wait_state() {
     directory="$1"; wanted="$2"; max_ticks="${3:-35}"
     for tick in $(seq 1 "$max_ticks"); do
-        grep -Fq "\"state\":\"$wanted\"" "$directory/status.json" 2>/dev/null && return 0
+        observed_state=$(sed -n \
+            's/.*,"state":"\([^"]*\)","state_since_mono":.*/\1/p' \
+            "$directory/status.json" 2>/dev/null)
+        [ "$observed_state" = "$wanted" ] && return 0
         sleep 1
     done
-    # The watcher can publish the expected state just after the last regular
-    # poll. Give one heartbeat period to observe that completed transition.
-    for final_tick in 1 2 3 4 5; do
-        final_status=$(cat "$directory/status.json" 2>/dev/null || :)
-        printf '%s\n' "$final_status" | grep -Fq "\"state\":\"$wanted\"" && return 0
-        sleep 1
-    done
+    final_status=$(cat "$directory/status.json" 2>/dev/null || :)
+    final_state=$(printf '%s\n' "$final_status" | sed -n \
+        's/.*,"state":"\([^"]*\)","state_since_mono":.*/\1/p')
+    [ "$final_state" = "$wanted" ] && return 0
     printf '%s\n' "$final_status"
     cat "$directory/err" 2>/dev/null || :
-    final_state=$(printf '%s\n' "$final_status" \
-        | sed -n 's/.*"state":"\([^"]*\)".*/\1/p')
     echo "FAIL: expected $wanted, observed ${final_state:-unavailable} in $directory" >&2
     return 1
 }
