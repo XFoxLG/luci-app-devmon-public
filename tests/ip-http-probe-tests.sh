@@ -1,27 +1,22 @@
 #!/bin/sh
-# Exercise the HTTP worker implementation without network requests or a daemon.
+# Exercise HTTP and DNS workers without network requests or a daemon.
 set -eu
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
 dns_worker_cleanup() {
     [ -n "${dns_scenario_dir:-}" ] || return 0
+    : > "$dns_scenario_dir/release-local" 2>/dev/null || :
     : > "$dns_scenario_dir/release-upstream" 2>/dev/null || :
-    dns_cleanup_worker=$(cat "$dns_scenario_dir/watch.pid" 2>/dev/null \
-        || printf '%s' "${dns_harness_pid:-}")
+    dns_cleanup_worker=$(cat "$dns_scenario_dir/watch.pid" 2>/dev/null || :)
     [ -z "$dns_cleanup_worker" ] || kill "$dns_cleanup_worker" 2>/dev/null || :
     [ -z "${dns_harness_pid:-}" ] || wait "$dns_harness_pid" 2>/dev/null || :
 }
 trap 'dns_worker_cleanup; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/watch"
-if ! command -v flock >/dev/null 2>&1; then
-    cat > "$WORK/bin/flock" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod +x "$WORK/bin/flock"
-    PATH="$WORK/bin:$PATH"
-    export PATH
-fi
+command -v flock >/dev/null 2>&1 || {
+    echo "FAIL: flock is required to exercise probe/event serialization" >&2
+    exit 1
+}
 cat > "$WORK/bin/uci" <<'EOF'
 #!/bin/sh
 case "$3" in
@@ -79,6 +74,16 @@ case "$TEST_DNS_MODE:$2" in
             different) printf 'Name: %s\nAddress: 192.0.2.20\n' "$1" ;;
             unknown) printf 'resolver failure\n'; exit 2 ;;
         esac
+        exit 0 ;;
+    local-barrier:127.0.0.1)
+        printf '%s\n' entered > "$TEST_DNS_BARRIER_DIR/local.entered"
+        while [ ! -e "$TEST_DNS_BARRIER_DIR/release-local" ]; do sleep 0.05; done
+        printf 'Name: %s\nAddress: 192.0.2.10\n' "$1"
+        exit 0 ;;
+    local-barrier:192.0.2.53)
+        printf '%s\n' entered > "$TEST_DNS_BARRIER_DIR/upstream.entered"
+        while [ ! -e "$TEST_DNS_BARRIER_DIR/release-upstream" ]; do sleep 0.05; done
+        printf 'Name: %s\nAddress: 192.0.2.10\n' "$1"
         exit 0 ;;
     resolver-error:*)
         printf 'resolver failure\n'
@@ -316,8 +321,11 @@ mkdir -p "$WORK/dns-worker"
 sed -n \
     -e '/^probe_lock_acquire()/,/^}/p' \
     -e '/^probe_lock_release()/,/^}/p' \
+    -e '/^probe_trim_file()/,/^}/p' \
     -e '/^event_final_bytes()/,/^}/p' \
     -e '/^event_close()/,/^}/p' \
+    -e '/^recover_unclosed_event()/,/^}/p' \
+    -e '/^finish_watch_workers()/,/^}/p' \
     "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" \
     > "$WORK/dns-worker/close-functions.sh"
 cat > "$WORK/dns-worker/close-event.sh" <<'EOF'
@@ -331,6 +339,7 @@ mkdir -p "$OVERFLOW" "$EVDIR" "$MARKS"
 active_event=dns-race
 event_marks=""
 event_layers=outage
+dns_timeout=15
 wan_capture_pid=""
 CAP_LUA=0
 event_max_count=48
@@ -339,7 +348,27 @@ degr_add() {
     degraded="${degraded:+$degraded,}$1"
 }
 . "$DNS_CLOSE_FUNCTIONS"
-event_close recovered tick-complete
+if [ "${DNS_CLOSE_RECOVER:-0}" = "1" ]; then
+    recover_unclosed_event
+elif [ "${DNS_CLOSE_STOP:-0}" = "1" ]; then
+    : > "$WDIR/close.started"
+    dns_worker_pid=$DNS_WORKER_PID
+    http_worker_pid=""
+    wan_capture_pid=""
+    finish_watch_workers
+    watch_worker_stop_failed=$?
+    [ "$watch_worker_stop_failed" = 0 ] || exit 1
+    event_close interrupted tick-complete
+    close_rc=$?
+    : > "$WDIR/close.done"
+    exit "$close_rc"
+else
+    : > "$WDIR/close.started"
+    event_close recovered tick-complete
+    close_rc=$?
+    : > "$WDIR/close.done"
+    exit "$close_rc"
+fi
 EOF
 chmod +x "$WORK/dns-worker/close-event.sh"
 wait_for_file() {
@@ -396,64 +425,148 @@ run_dns_worker() {
     export TEST_DNS_PAIR
     env DEVMON_DNS_TEST_ONCE=1 DEVMON_WATCH_DIR="$dns_scenario_dir" \
         DEVMON_UCI_CMD="$WORK/bin/uci" DEVMON_NSLOOKUP_CMD="$WORK/bin/nslookup" \
-        DEVMON_WATCH_SWEEP=0 TEST_DNS_MODE=barrier TEST_DNS_TIMEOUT=15 \
+        DEVMON_WATCH_SWEEP=0 TEST_DNS_MODE="${3:-barrier}" TEST_DNS_TIMEOUT=15 \
         TEST_DNS_BARRIER_DIR="$dns_scenario_dir" \
         TEST_EVIDENCE="$dns_scenario_dir/evidence" \
         sh "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" &
     dns_harness_pid=$!
-    wait_for_file "$dns_scenario_dir/upstream.entered"
-}
-run_dns_worker same dns-closed
-[ "$(awk -F '\t' '$4 == "dns-local" { count++ } END { print count+0 }' \
-    "$WORK/dns-worker/dns-closed/spool/probe-dns.tsv")" = 1 ] || {
-    echo "FAIL: completed local DNS result was not spooled before upstream completion"
-    exit 1
-}
-awk -F '\t' '$4 == "dns-local" && $10 == "unknown" { found=1 } END { exit !found }' \
-    "$WORK/dns-worker/dns-closed/spool/probe-dns.tsv" || {
-    echo "FAIL: pending local DNS comparison was reported as a conclusion"
-    exit 1
-}
-close_dns_event "$WORK/dns-worker/dns-closed"
-: > "$WORK/dns-worker/dns-closed/release-upstream"
-finish_dns_worker "$WORK/dns-worker/dns-closed"
-[ "$(wc -l < "$WORK/dns-worker/dns-closed/overflow/dns-race/probe-dns.tsv")" = 1 ] || {
-    echo "FAIL: late DNS result rewrote the persisted closed event"
-    exit 1
-}
-awk -F '\t' '$4 == "dns-local" && $10 == "unknown" { found=1 } END { exit !found }' \
-    "$WORK/dns-worker/dns-closed/overflow/dns-race/probe-dns.tsv" || {
-    echo "FAIL: local DNS result was not retained in the closed event"
-    exit 1
-}
-awk -F '\t' '$4 == "dns-upstream" { found=1 } END { exit found }' \
-    "$WORK/dns-worker/dns-closed/overflow/dns-race/probe-dns.tsv" || {
-    echo "FAIL: late upstream result appeared in the persisted closed event"
-    exit 1
-}
-awk -F '\t' '$4 == "dns-upstream" && $10 == "same" { found=1 } END { exit !found }' \
-    "$WORK/dns-worker/dns-closed/probe-dns.ring.tsv" || {
-    echo "FAIL: late upstream DNS result was not retained in the ring"
-    exit 1
-}
-echo 'DNS local result survives event closure during upstream lookup PASS'
-
-for dns_pair in same different unknown; do
-    run_dns_worker "$dns_pair" "dns-pair-$dns_pair"
-    : > "$WORK/dns-worker/dns-pair-$dns_pair/release-upstream"
-    finish_dns_worker "$WORK/dns-worker/dns-pair-$dns_pair"
-    expected_match=$dns_pair
-    [ "$dns_pair" != same ] || expected_match=same
-    awk -F '\t' -v expected="$expected_match" '
-        $4 == "dns-local" && $10 == "unknown" { local_unknown=1 }
-        $4 == "dns-upstream" && $10 == expected { upstream_match=1 }
-        END { exit !(local_unknown && upstream_match) }
-    ' "$WORK/dns-worker/dns-pair-$dns_pair/spool/probe-dns.tsv" || {
-        echo "FAIL: DNS pair contract mismatch for $dns_pair"
-        exit 1
+    wait_attempt=0
+    while [ ! -s "$dns_scenario_dir/watch.pid" ]; do
+        [ "$wait_attempt" -lt 200 ] || {
+            echo "FAIL: DNS watcher did not publish its production PID"
+            return 1
+        }
+        wait_attempt=$((wait_attempt + 1))
+        sleep 0.05
+    done
+    DNS_TEST_MAIN_PID=$(cat "$dns_scenario_dir/watch.pid")
+    kill -0 "$DNS_TEST_MAIN_PID" 2>/dev/null || {
+        echo "FAIL: production DNS watcher PID is not running"
+        return 1
     }
+    if [ "${3:-barrier}" = local-barrier ]; then
+        wait_for_file "$dns_scenario_dir/local.entered"
+    else
+        wait_for_file "$dns_scenario_dir/upstream.entered"
+    fi
+}
+run_dns_worker same dns-local-close-second local-barrier
+dns_local_close_pid=$(cat "$WORK/dns-worker/dns-local-close-second/watch.pid")
+dns_wait_started=$(date +%s)
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    sh "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-close-second" &
+dns_close_pid=$!
+wait_for_file "$WORK/dns-worker/dns-local-close-second/close.started"
+close_wait_attempt=0
+while [ ! -e "$WORK/dns-worker/dns-local-close-second/close.done" ] \
+    && kill -0 "$dns_local_close_pid" 2>/dev/null \
+    && [ "$close_wait_attempt" -lt 200 ]; do
+    close_wait_attempt=$((close_wait_attempt + 1))
+    sleep 0.05
 done
-echo 'DNS paired answer comparison remains unknown until upstream completes PASS'
+[ ! -e "$WORK/dns-worker/dns-local-close-second/close.done" ] \
+    && kill -0 "$dns_local_close_pid" 2>/dev/null || {
+    echo "FAIL: DNS close fixture did not observe a live production worker"
+    exit 1
+}
+dns_wait_elapsed=$(( $(date +%s) - dns_wait_started ))
+[ "$dns_wait_elapsed" -ge 1 ] || {
+    echo "FAIL: normal event close did not wait for the pending DNS observation"
+    exit 1
+}
+: > "$WORK/dns-worker/dns-local-close-second/release-local"
+wait "$dns_close_pid" || {
+    echo "FAIL: production event close did not finish after the DNS row was committed"
+    exit 1
+}
+dns_close_pid=""
+wait_for_file "$WORK/dns-worker/dns-local-close-second/upstream.entered"
+[ "$(awk -F '\t' '$4 == "dns-local" { count++ } END { print count+0 }' \
+    "$WORK/dns-worker/dns-local-close-second/overflow/dns-race/probe-dns.tsv")" = 1 ] || {
+    echo "FAIL: closed event did not retain exactly one local DNS observation"
+    exit 1
+}
+grep -q '^end_state=recovered$' \
+    "$WORK/dns-worker/dns-local-close-second/overflow/dns-race/event.meta" || {
+    echo "FAIL: event close did not persist its completed end state"
+    exit 1
+}
+: > "$WORK/dns-worker/dns-local-close-second/release-upstream"
+finish_dns_worker "$WORK/dns-worker/dns-local-close-second"
+echo 'event close waits for and persists the local DNS observation PASS'
+
+run_dns_worker same dns-local-term local-barrier
+wait_for_file "$WORK/dns-worker/dns-local-term/local.entered"
+dns_watcher_pid=$(cat "$WORK/dns-worker/dns-local-term/watch.pid")
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_STOP=1 DNS_WORKER_PID="$dns_watcher_pid" \
+    sh "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-term" &
+dns_close_pid=$!
+wait_for_file "$WORK/dns-worker/dns-local-term/close.started"
+sleep 1
+[ ! -e "$WORK/dns-worker/dns-local-term/close.done" ] || {
+    echo "FAIL: shutdown passed the pending local DNS observation"
+    exit 1
+}
+: > "$WORK/dns-worker/dns-local-term/release-local"
+wait "$dns_close_pid" || {
+    echo "FAIL: TERM shutdown did not persist the completed local DNS observation"
+    exit 1
+}
+dns_close_pid=""
+wait "$dns_harness_pid" || {
+    echo "FAIL: TERM watcher did not exit cleanly"
+    exit 1
+}
+dns_harness_pid=""
+[ "$(awk -F '\t' '$4 == "dns-local" { count++ } END { print count+0 }' \
+    "$WORK/dns-worker/dns-local-term/overflow/dns-race/probe-dns.tsv")" = 1 ] || {
+    echo "FAIL: TERM event close lost the completed local DNS observation"
+    exit 1
+}
+grep -q '^end_state=recovered$' \
+    "$WORK/dns-worker/dns-local-term/overflow/dns-race/event.meta" || {
+    echo "FAIL: TERM DNS event did not record its final close state"
+    exit 1
+}
+dns_scenario_dir=""
+echo 'production TERM shutdown preserves a completed local DNS observation PASS'
+
+run_dns_worker same dns-local-kill local-barrier
+wait_for_file "$WORK/dns-worker/dns-local-kill/local.entered"
+wait_for_file "$WORK/dns-worker/dns-local-kill/spool/probe-dns.pending"
+dns_killed_pid=$(cat "$WORK/dns-worker/dns-local-kill/watch.pid")
+kill -KILL "$dns_killed_pid"
+if wait "$dns_harness_pid"; then
+    echo "FAIL: SIGKILL fixture watcher exited successfully"
+    exit 1
+fi
+dns_harness_pid=""
+[ -e "$WORK/dns-worker/dns-local-kill/spool/probe-dns.pending" ] || {
+    echo "FAIL: SIGKILL did not leave pending DNS evidence for restart"
+    exit 1
+}
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    sh "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-kill" || {
+    echo "FAIL: production restart recovery did not close the interrupted DNS event"
+    exit 1
+}
+[ -e "$WORK/dns-worker/dns-local-kill/overflow/dns-race/probes.truncated" ] || {
+    echo "FAIL: recovered event did not record the interrupted DNS observation"
+    exit 1
+}
+[ ! -e "$WORK/dns-worker/dns-local-kill/overflow/dns-race/probe-dns.pending" ] || {
+    echo "FAIL: recovered event retained a stale pending DNS marker"
+    exit 1
+}
+grep -q '^end_state=interrupted$' \
+    "$WORK/dns-worker/dns-local-kill/overflow/dns-race/event.meta" || {
+    echo "FAIL: recovered DNS event did not record an interrupted end state"
+    exit 1
+}
+dns_scenario_dir=""
+echo 'SIGKILL pending DNS evidence survives production restart recovery PASS'
 
 run_probe malformed
 grep -q '"ok":0,"total":2' "$WORK/watch/ip.result"

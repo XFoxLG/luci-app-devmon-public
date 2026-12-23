@@ -196,6 +196,8 @@ bounded_run() {
 
 probe_record() {
     # Keep recent samples in /tmp, then copy that bounded window into each event.
+    probe_record_saved=0
+    probe_lock_owned=0
     case "$4" in
         dns-local|dns-upstream)
             probe_file="$SPOOL/probe-dns.tsv"
@@ -207,22 +209,27 @@ probe_record() {
             ;;
         *) return 0 ;;
     esac
-    [ "${DEVMON_WATCH_MAIN_PID:-}" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
-        || return 0
-    kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || return 0
+    if [ "${18:-}" = lock-held ]; then
+        probe_lock_owned=1
+    else
+        [ "${DEVMON_WATCH_MAIN_PID:-}" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            || return 0
+        kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || return 0
+        probe_lock_acquire || {
+            [ -f "$SPOOL/event.meta" ] && : > "$SPOOL/probes.truncated"
+            : > "$WDIR/probe-ring.truncated"
+            return 0
+        }
+    fi
     probe_ring_row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tpre' \
         "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
         "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}")
-    probe_lock_acquire || {
-        [ -f "$SPOOL/event.meta" ] && : > "$SPOOL/probes.truncated"
-        : > "$WDIR/probe-ring.truncated"
-        return 0
-    }
     if ! printf '%s\n' "$probe_ring_row" >> "$probe_ring" 2>/dev/null; then
         : > "$WDIR/probe-ring.truncated"
     else
         chmod 600 "$probe_ring" 2>/dev/null || :
         probe_trim_file "$probe_ring" "$WDIR/probe-ring.truncated" || :
+        probe_record_saved=1
     fi
     if [ -f "$SPOOL/event.meta" ] && [ ! -e "$SPOOL/probes.closed" ]; then
         probe_phase_for_start "$2"
@@ -231,12 +238,15 @@ probe_record() {
             "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "$probe_phase")
         if ! printf '%s\n' "$probe_row" >> "$probe_file" 2>/dev/null; then
             : > "$SPOOL/probes.truncated"
+            probe_record_saved=0
         else
             chmod 600 "$probe_file" 2>/dev/null || :
             probe_trim_file "$probe_file" "$SPOOL/probes.truncated" || :
+            probe_record_saved=1
         fi
     fi
-    probe_lock_release
+    [ "$probe_lock_owned" = 1 ] || probe_lock_release
+    return 0
 }
 
 probe_trim_file() {
@@ -1317,6 +1327,35 @@ dns_worker_loop() {
         dns_started_mono=$(now_mono)
         dns_start_ts=$(date +%s)
         dns_local_started_mono=$(now_mono)
+        probe_lock_acquire || {
+            : > "$WDIR/probe-ring.truncated"
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            echo 'devmon-watch: could not lock probe files before local DNS query' >&2
+            return 1
+        }
+        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
+            probe_lock_release
+            exit 0
+        }
+        if ! printf '%s\n' "$dns_seq" > "$WDIR/probe-dns.pending"; then
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            probe_lock_release
+            echo 'devmon-watch: could not record a pending local DNS query' >&2
+            return 1
+        fi
+        if [ -f "$SPOOL/event.meta" ] && [ ! -e "$SPOOL/probes.closed" ]; then
+            if ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
+                rm -f "$WDIR/probe-dns.pending"
+                : > "$SPOOL/probes.truncated" || :
+                probe_lock_release
+                echo 'devmon-watch: could not associate the pending DNS query with its event' >&2
+                return 1
+            fi
+        else
+            rm -f "$WDIR/probe-dns.pending"
+        fi
+        probe_lock_release
         bounded_run "$dns_timeout" "$WDIR/dns.local.out" "$NSLOOKUP_CMD" "$DNS_HOST" 127.0.0.1
         dns_local_rc=$?
         dns_local_probe_mono=$(now_mono)
@@ -1326,12 +1365,58 @@ dns_worker_loop() {
         dns_local_tokens=$(dns_answer_tokens "$WDIR/dns.local.out")
         dns_local_category=$(dns_error_category "$WDIR/dns.local.out" "$dns_local_rc" "$dns_local_answers")
         rm -f "$WDIR/dns.local.out"
-        [ "$watch_stopping" = 0 ] || return 0
         # Preserve the completed local observation before starting the slower
         # upstream lookup. Its answer-set comparison is not known yet.
+        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
+            exit 0
+        }
+        probe_lock_acquire || {
+            : > "$WDIR/probe-ring.truncated"
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            echo 'devmon-watch: could not lock probe files to commit local DNS result' >&2
+            return 1
+        }
+        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
+            probe_lock_release
+            exit 0
+        }
         probe_record "$dns_local_probe_ts" "$dns_local_started_mono" \
             "$dns_local_probe_elapsed" dns-local 1 "$dns_local_rc" - \
-            "$dns_local_category" "$dns_local_answers" unknown - - - - - "$dns_seq"
+            "$dns_local_category" "$dns_local_answers" unknown - - - - - "$dns_seq" - lock-held
+        if [ "$probe_record_saved" != 1 ]; then
+            if [ -f "$SPOOL/event.meta" ] \
+                && ! : > "$SPOOL/probes.truncated"; then
+                probe_lock_release
+                echo 'devmon-watch: could not record a failed local DNS evidence write' >&2
+                return 1
+            fi
+            : > "$WDIR/probe-ring.truncated"
+        fi
+        probe_event_pending_seq=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+        if [ "$probe_event_pending_seq" = "$dns_seq" ]; then
+            if ! rm -f "$SPOOL/probe-dns.pending"; then
+                probe_lock_release
+                echo 'devmon-watch: could not clear the completed local DNS marker' >&2
+                return 1
+            fi
+        fi
+        if [ -n "$probe_event_pending_seq" ] \
+            && [ "$probe_event_pending_seq" != "$dns_seq" ] \
+            && ! : > "$SPOOL/probes.truncated"; then
+            probe_lock_release
+            echo 'devmon-watch: could not record a superseded local DNS probe' >&2
+            return 1
+        fi
+        if ! rm -f "$WDIR/probe-dns.pending"; then
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            probe_lock_release
+            echo 'devmon-watch: could not clear the completed local DNS marker' >&2
+            return 1
+        fi
+        probe_lock_release
+        [ "$watch_stopping" = 0 ] || return 0
         dns_upstream_started_mono=$(now_mono)
         bounded_run "$dns_timeout" "$WDIR/dns.upstream.out" "$NSLOOKUP_CMD" "$DNS_HOST" "$DNS_SERVER"
         dns_upstream_rc=$?
@@ -1654,7 +1739,7 @@ if [ "${DEVMON_HTTP_TEST_ONCE:-0}" = "1" ]; then
 fi
 if [ "${DEVMON_DNS_TEST_ONCE:-0}" = "1" ]; then
     DEVMON_WATCH_MAIN_PID=$$
-    printf '%s\n' "$$" > "$WDIR/watch.pid"
+    printf '%s\n' "$DEVMON_WATCH_MAIN_PID" > "$WDIR/watch.pid"
     dns_configured=1
     dns_worker_loop
     exit 0
@@ -3533,6 +3618,7 @@ event_start() {
         "$SPOOL/activity-wifi.truncated" "$SPOOL/activity-wifi.cursor" \
         "$SPOOL/activity-wifi.cursor.tmp" "$SPOOL/activity-wifi.gap"
     rm -f "$SPOOL/probes.truncated" "$SPOOL/probes.closed" \
+        "$SPOOL/probe-dns.pending" \
         "$SPOOL/activity.missing" "$SPOOL/activity.stale" "$SPOOL/activity.truncated" \
         "$SPOOL/activity-devices.missing" "$SPOOL/activity-devices.stale" \
         "$SPOOL/activity-devices.truncated" "$SPOOL/activity-phases.tsv" \
@@ -3560,6 +3646,10 @@ event_start() {
             "$probe_interval" "$confirm_fail" "$recover_ok_n" "$tail_seconds"
     } > "$SPOOL/event.meta"
     chmod 600 "$SPOOL/event.meta" 2>/dev/null || :
+    if [ -s "$WDIR/probe-dns.pending" ] \
+        && ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
+        : > "$SPOOL/probes.truncated"
+    fi
     if ! printf '%s\tduring\n' "$event_started_mono" > "$SPOOL/activity-phases.tsv" \
         || ! chmod 600 "$SPOOL/activity-phases.tsv" 2>/dev/null; then
         : > "$SPOOL/activity-phase-history.missing"
@@ -3678,6 +3768,73 @@ event_close() {
         echo 'devmon-watch: worker stop timed out; active spool retained for retry' >&2
         return 1
     fi
+    if { [ -e "$SPOOL/probe-dns.pending" ] || [ -e "$WDIR/probe-dns.pending" ]; } \
+        && [ "$close_state" != interrupted ] && [ "${3:-}" != nonblocking ]; then
+        probe_lock_release
+        pending_dns_wait=0
+        pending_dns_limit=$((dns_timeout + 1))
+        closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+        running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+        while [ -n "$closed_dns_marker" ] \
+            && [ "$running_dns_marker" = "$closed_dns_marker" ] \
+            && [ "$pending_dns_wait" -lt "$pending_dns_limit" ]; do
+            sleep 1
+            pending_dns_wait=$((pending_dns_wait + 1))
+            closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+            running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+        done
+        probe_lock_acquire || {
+            degr_add "probe-record-lock-timeout"
+            return 1
+        }
+        closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+        running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+        if [ -n "$running_dns_marker" ] \
+            && [ "$running_dns_marker" != "$closed_dns_marker" ]; then
+            probe_lock_release
+            pending_dns_wait=0
+            continue
+        fi
+        if [ "${watch_worker_stop_failed:-0}" = 1 ]; then
+            probe_lock_release
+            echo 'devmon-watch: worker stop timed out; active spool retained for retry' >&2
+            return 1
+        fi
+    fi
+    if [ -n "$closed_dns_marker" ] || [ -n "$running_dns_marker" ]; then
+        pending_dns_seq=$closed_dns_marker
+        [ -n "$pending_dns_seq" ] || pending_dns_seq=$running_dns_marker
+        pending_dns_saved=0
+        case "$pending_dns_seq" in
+            ''|*[!0-9]*) : ;;
+            *)
+                if awk -F '\t' -v seq="$pending_dns_seq" \
+                    '$4 == "dns-local" && $16 == seq { found=1 } END { exit !found }' \
+                    "$SPOOL/probe-dns.tsv" 2>/dev/null; then
+                    pending_dns_saved=1
+                fi
+                ;;
+        esac
+        if [ "$pending_dns_saved" = 0 ] \
+            && ! : > "$SPOOL/probes.truncated"; then
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not record an interrupted DNS probe; evidence retained in spool' >&2
+            return 1
+        fi
+        if ! rm -f "$SPOOL/probe-dns.pending"; then
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not clear the interrupted DNS probe marker; evidence retained in spool' >&2
+            return 1
+        fi
+        rm -f "$WDIR/probe-dns.pending" || {
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not clear the interrupted DNS worker marker; evidence retained in spool' >&2
+            return 1
+        }
+    fi
     existing_end_state=$(sed -n 's/^end_state=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
     if [ -z "$existing_end_state" ]; then
         event_meta_tmp="$SPOOL/event.meta.tmp.$$"
@@ -3781,7 +3938,13 @@ event_close() {
 }
 
 recover_unclosed_event() {
-    [ -f "$SPOOL/event.meta" ] || return 0
+    if [ ! -f "$SPOOL/event.meta" ]; then
+        rm -f "$WDIR/probe-dns.pending" || {
+            echo 'devmon-watch: could not clear a stale DNS probe marker' >&2
+            return 1
+        }
+        return 0
+    fi
     recover_event_id=$(sed -n 's/^id=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
     case "$recover_event_id" in
         ''|*[!A-Za-z0-9-]*)
@@ -3792,6 +3955,10 @@ recover_unclosed_event() {
     recover_end_state=$(sed -n 's/^end_state=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
     if [ -n "$recover_end_state" ] \
         && { [ -s "$EVDIR/$recover_event_id.json" ] || [ -f "$OVERFLOW/$recover_event_id/event.meta" ]; }; then
+        rm -f "$WDIR/probe-dns.pending" || {
+            echo 'devmon-watch: could not clear a stale DNS probe marker' >&2
+            return 1
+        }
         return 0
     fi
     active_event="$recover_event_id"
@@ -3800,7 +3967,13 @@ recover_unclosed_event() {
     event_layers=$(sed -n 's/^layers=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
     event_marks=$(sed -n 's/^marks=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
     # Persist the recorded window before a new event can reuse this spool.
-    event_close "${recover_end_state:-interrupted}" "tick-complete" nonblocking
+    if ! event_close "${recover_end_state:-interrupted}" "tick-complete" nonblocking; then
+        return 1
+    fi
+    rm -f "$WDIR/probe-dns.pending" || {
+        echo 'devmon-watch: could not clear a recovered DNS probe marker' >&2
+        return 1
+    }
 }
 
 marks_process() {
