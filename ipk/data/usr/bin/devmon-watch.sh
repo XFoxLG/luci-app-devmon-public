@@ -1652,6 +1652,13 @@ if [ "${DEVMON_HTTP_TEST_ONCE:-0}" = "1" ]; then
     http_worker_loop
     exit 0
 fi
+if [ "${DEVMON_DNS_TEST_ONCE:-0}" = "1" ]; then
+    DEVMON_WATCH_MAIN_PID=$$
+    printf '%s\n' "$$" > "$WDIR/watch.pid"
+    dns_configured=1
+    dns_worker_loop
+    exit 0
+fi
 
 degraded=""
 degr_add() {

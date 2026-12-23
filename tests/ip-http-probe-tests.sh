@@ -6,7 +6,8 @@ WORK="$(mktemp -d)"
 dns_worker_cleanup() {
     [ -n "${dns_scenario_dir:-}" ] || return 0
     : > "$dns_scenario_dir/release-upstream" 2>/dev/null || :
-    dns_cleanup_worker=$(cat "$dns_scenario_dir/worker.pid" 2>/dev/null || true)
+    dns_cleanup_worker=$(cat "$dns_scenario_dir/watch.pid" 2>/dev/null \
+        || printf '%s' "${dns_harness_pid:-}")
     [ -z "$dns_cleanup_worker" ] || kill "$dns_cleanup_worker" 2>/dev/null || :
     [ -z "${dns_harness_pid:-}" ] || wait "$dns_harness_pid" 2>/dev/null || :
 }
@@ -28,7 +29,7 @@ case "$3" in
     devmon.main.http_target) printf '%s\n' "${TEST_HTTP_TARGETS:-http://domain.test/a http://domain.test/b}" ;;
     devmon.main.dns_host) printf '%s\n' "${TEST_DNS_HOST:-probe.test}" ;;
     devmon.main.dns_server) printf '%s\n' "${TEST_DNS_SERVER:-192.0.2.53}" ;;
-    devmon.main.dns_timeout) printf '%s\n' 1 ;;
+    devmon.main.dns_timeout) printf '%s\n' "${TEST_DNS_TIMEOUT:-1}" ;;
     devmon.main.portal_probe_url) printf '%s\n' "${TEST_PORTAL_PROBE_URL:-http://192.0.2.1/}" ;;
     devmon.main.portal_success_url) printf '%s\n' "${TEST_PORTAL_SUCCESS_URL:-http://192.0.2.1/eportal/redirectortosuccess.jsp}" ;;
     devmon.main.ip_probe_interval) printf '%s\n' 30 ;;
@@ -66,6 +67,18 @@ case "$TEST_DNS_MODE:$2" in
         exit 0 ;;
     answers-same:192.0.2.53)
         printf 'Name: %s\nAddress: 192.0.2.10\nAddress: 192.0.2.11\n' "$1"
+        exit 0 ;;
+    barrier:127.0.0.1)
+        printf 'Name: %s\nAddress: 192.0.2.10\n' "$1"
+        exit 0 ;;
+    barrier:192.0.2.53)
+        printf '%s\n' entered > "$TEST_DNS_BARRIER_DIR/upstream.entered"
+        while [ ! -e "$TEST_DNS_BARRIER_DIR/release-upstream" ]; do sleep 0.05; done
+        case "$TEST_DNS_PAIR" in
+            same) printf 'Name: %s\nAddress: 192.0.2.10\n' "$1" ;;
+            different) printf 'Name: %s\nAddress: 192.0.2.20\n' "$1" ;;
+            unknown) printf 'resolver failure\n'; exit 2 ;;
+        esac
         exit 0 ;;
     resolver-error:*)
         printf 'resolver failure\n'
@@ -300,55 +313,6 @@ same_tokens=$(dns_answer_tokens "$WORK/dns.same.out")
 # The local resolver returns first while the upstream resolver stays in flight,
 # so event closure can be placed exactly between the two observations.
 mkdir -p "$WORK/dns-worker"
-for dns_function in bounded_run probe_record probe_trim_file probe_phase_for_start \
-    probe_lock_acquire probe_lock_release publish_result dns_answer_tokens \
-    dns_answer_count dns_answers_match dns_error_category dns_worker_loop; do
-    sed -n "/^${dns_function}()/,/^}/p" \
-        "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" >> "$WORK/dns-worker/functions.sh"
-done
-cat > "$WORK/bin/nslookup-barrier" <<'EOF'
-#!/bin/sh
-if [ "$2" = 127.0.0.1 ]; then
-    printf 'Name: %s\nAddress: 192.0.2.10\n' "$1"
-    exit 0
-fi
-printf '%s\n' entered > "$DNS_BARRIER_DIR/upstream.entered"
-while [ ! -e "$DNS_BARRIER_DIR/release-upstream" ]; do sleep 0.05; done
-case "$DNS_PAIR_MODE" in
-    same) printf 'Name: %s\nAddress: 192.0.2.10\n' "$1" ;;
-    different) printf 'Name: %s\nAddress: 192.0.2.20\n' "$1" ;;
-    unknown) printf 'resolver failure\n'; exit 2 ;;
-esac
-EOF
-chmod +x "$WORK/bin/nslookup-barrier"
-cat > "$WORK/dns-worker/run.sh" <<'EOF'
-#!/bin/sh
-set -eu
-scenario=$1
-WORK=$2
-. "$WORK/dns-worker/functions.sh"
-WDIR="$WORK/dns-worker/$scenario"
-SPOOL="$WDIR/spool"
-WSTATUS="$WDIR/status.json"
-mkdir -p "$SPOOL"
-printf '%s\n' "$$" > "$WDIR/watch.pid"
-printf 'id=dns-race\nstarted_mono=1.000\n' > "$SPOOL/event.meta"
-printf '{"state":"outage"}\n' > "$WSTATUS"
-DEVMON_WATCH_MAIN_PID=$$
-NSLOOKUP_CMD="$WORK/bin/nslookup-barrier"
-DNS_HOST=probe.test
-DNS_SERVER=192.0.2.53
-DNS_BARRIER_DIR="$WDIR"
-dns_timeout=15
-dns_configured=1
-http_interval=120
-now_mono() { printf '10.000\n'; }
-export DNS_BARRIER_DIR DNS_PAIR_MODE
-dns_worker_loop & worker=$!
-printf '%s\n' "$worker" > "$WDIR/worker.pid"
-wait "$worker"
-EOF
-chmod +x "$WORK/dns-worker/run.sh"
 wait_for_file() {
     wait_path=$1
     wait_attempt=0
@@ -363,19 +327,18 @@ wait_for_file() {
 }
 finish_dns_worker() {
     finish_dir=$1
-    finish_pid=$(cat "$finish_dir/worker.pid")
     wait_attempt=0
     while [ "$(wc -l < "$finish_dir/probe-dns.ring.tsv")" -lt 2 ]; do
         [ "$wait_attempt" -lt 200 ] || {
             echo "FAIL: DNS worker did not record both ring rows"
-            kill "$finish_pid" 2>/dev/null || :
+            kill "$(cat "$finish_dir/watch.pid")" 2>/dev/null || :
             wait "$dns_harness_pid" 2>/dev/null || :
             return 1
         }
         wait_attempt=$((wait_attempt + 1))
         sleep 0.05
     done
-    kill "$finish_pid"
+    kill "$(cat "$finish_dir/watch.pid")"
     wait "$dns_harness_pid" || {
         echo "FAIL: DNS worker did not stop after TERM"
         return 1
@@ -385,12 +348,22 @@ finish_dns_worker() {
 }
 run_dns_worker() {
     rm -rf "$WORK/dns-worker/$2"
-    DNS_PAIR_MODE=$1
-    export DNS_PAIR_MODE
     dns_scenario=$2
-    sh "$WORK/dns-worker/run.sh" "$dns_scenario" "$WORK" &
-    dns_harness_pid=$!
     dns_scenario_dir="$WORK/dns-worker/$dns_scenario"
+    mkdir -p "$dns_scenario_dir/spool"
+    printf 'id=dns-race\nstarted_mono=1.000\n' \
+        > "$dns_scenario_dir/spool/event.meta"
+    : > "$dns_scenario_dir/spool/probe-dns.tsv"
+    : > "$dns_scenario_dir/probe-dns.ring.tsv"
+    TEST_DNS_PAIR=$1
+    export TEST_DNS_PAIR
+    env DEVMON_DNS_TEST_ONCE=1 DEVMON_WATCH_DIR="$dns_scenario_dir" \
+        DEVMON_UCI_CMD="$WORK/bin/uci" DEVMON_NSLOOKUP_CMD="$WORK/bin/nslookup" \
+        DEVMON_WATCH_SWEEP=0 TEST_DNS_MODE=barrier TEST_DNS_TIMEOUT=15 \
+        TEST_DNS_BARRIER_DIR="$dns_scenario_dir" \
+        TEST_EVIDENCE="$dns_scenario_dir/evidence" \
+        sh "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" &
+    dns_harness_pid=$!
     wait_for_file "$dns_scenario_dir/upstream.entered"
 }
 run_dns_worker same dns-closed
