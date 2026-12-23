@@ -1327,6 +1327,11 @@ dns_worker_loop() {
         dns_local_category=$(dns_error_category "$WDIR/dns.local.out" "$dns_local_rc" "$dns_local_answers")
         rm -f "$WDIR/dns.local.out"
         [ "$watch_stopping" = 0 ] || return 0
+        # Preserve the completed local observation before starting the slower
+        # upstream lookup. Its answer-set comparison is not known yet.
+        probe_record "$dns_local_probe_ts" "$dns_local_started_mono" \
+            "$dns_local_probe_elapsed" dns-local 1 "$dns_local_rc" - \
+            "$dns_local_category" "$dns_local_answers" unknown - - - - - "$dns_seq"
         dns_upstream_started_mono=$(now_mono)
         bounded_run "$dns_timeout" "$WDIR/dns.upstream.out" "$NSLOOKUP_CMD" "$DNS_HOST" "$DNS_SERVER"
         dns_upstream_rc=$?
@@ -1344,9 +1349,6 @@ dns_worker_loop() {
         dns_upstream_state_rc=$dns_upstream_rc
         [ "$dns_local_category" = success ] || dns_local_state_rc=1
         [ "$dns_upstream_category" = success ] || dns_upstream_state_rc=1
-        probe_record "$dns_local_probe_ts" "$dns_local_started_mono" \
-            "$dns_local_probe_elapsed" dns-local 1 "$dns_local_rc" - \
-            "$dns_local_category" "$dns_local_answers" "$dns_record_match" - - - - - "$dns_seq"
         probe_record "$dns_upstream_probe_ts" "$dns_upstream_started_mono" \
             "$dns_upstream_probe_elapsed" dns-upstream 1 "$dns_upstream_rc" - \
             "$dns_upstream_category" "$dns_upstream_answers" "$dns_record_match" - - - - - "$dns_seq"

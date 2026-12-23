@@ -767,7 +767,7 @@ write("portal.tsv", "")
 write("upstream.tsv", "")
 write("probe-dns.tsv",
     probe(100, "10.100", 4, "dns-local", 1, 0, "-", "success", 2,
-        "-", "-", "-", "-", "-", 1, "pre", "same") ..
+        "-", "-", "-", "-", "-", 1, "pre", "unknown") ..
     probe(100, "10.105", 5, "dns-upstream", 1, 0, "-", "success", 1,
         "-", "-", "-", "-", "-", 1, "pre", "different") ..
     probe(101, "11.100", 1000, "dns-local", 1, 124, "-", "timeout", "-",
@@ -775,6 +775,8 @@ write("probe-dns.tsv",
     probe(101, "11.105", 6, "dns-upstream", 1, 0, "-", "no-answer", 0,
         "-", "-", "-", "-", "-", 2, "during", "unknown") ..
     probe(102, "12.100", 4, "dns-local", 1, 0, "-", "success", 2,
+        "-", "-", "-", "-", "-", 3, "recovering", "unknown") ..
+    probe(102, "12.105", 4, "dns-upstream", 1, 0, "-", "success", 2,
         "-", "-", "-", "-", "-", 3, "recovering", "same"))
 write("probe-http.tsv",
     probe(100, "10.200", 35, "http", 1, 0, 204, "http-response", "-",
@@ -790,8 +792,9 @@ assert(json:find('"type":"dns-local"', 1, true)
 assert(json:find('"answers":2', 1, true) and json:find('"answers":1', 1, true),
     "DNS answer counts did not distinguish the local and upstream results")
 assert(json:find('"answers_match":"same"', 1, true)
-    and json:find('"answers_match":"different"', 1, true),
-    "DNS answer-set comparison was not exported from the valid probe schema")
+    and json:find('"answers_match":"different"', 1, true)
+    and json:find('"answers_match":"unknown"', 1, true),
+    "DNS answer comparison completion state was not exported from the valid probe schema")
 assert(json:find('"phase":"recovering"', 1, true),
     "valid DNS probe rows lost the recovery phase")
 assert(json:find('"category":"timeout"', 1, true)

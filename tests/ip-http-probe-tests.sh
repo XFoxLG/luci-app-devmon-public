@@ -3,7 +3,14 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+dns_worker_cleanup() {
+    [ -n "${dns_scenario_dir:-}" ] || return 0
+    : > "$dns_scenario_dir/release-upstream" 2>/dev/null || :
+    dns_cleanup_worker=$(cat "$dns_scenario_dir/worker.pid" 2>/dev/null || true)
+    [ -z "$dns_cleanup_worker" ] || kill "$dns_cleanup_worker" 2>/dev/null || :
+    [ -z "${dns_harness_pid:-}" ] || wait "$dns_harness_pid" 2>/dev/null || :
+}
+trap 'dns_worker_cleanup; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/watch"
 if ! command -v flock >/dev/null 2>&1; then
     cat > "$WORK/bin/flock" <<'EOF'
@@ -288,6 +295,158 @@ same_tokens=$(dns_answer_tokens "$WORK/dns.same.out")
 [ "$(dns_error_category "$WORK/dns.nxdomain.out" 1 -)" = nxdomain ] || exit 1
 [ "$(dns_error_category "$WORK/dns.timeout.out" 1 -)" = timeout ] || exit 1
 [ "$(dns_error_category "$WORK/dns.error.out" 2 -)" = resolver-error ] || exit 1
+
+# Exercise the production DNS worker and spool writer with a resolver barrier.
+# The local resolver returns first while the upstream resolver stays in flight,
+# so event closure can be placed exactly between the two observations.
+mkdir -p "$WORK/dns-worker"
+for dns_function in bounded_run probe_record probe_trim_file probe_phase_for_start \
+    probe_lock_acquire probe_lock_release publish_result dns_answer_tokens \
+    dns_answer_count dns_answers_match dns_error_category dns_worker_loop; do
+    sed -n "/^${dns_function}()/,/^}/p" \
+        "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" >> "$WORK/dns-worker/functions.sh"
+done
+cat > "$WORK/bin/nslookup-barrier" <<'EOF'
+#!/bin/sh
+if [ "$2" = 127.0.0.1 ]; then
+    printf 'Name: %s\nAddress: 192.0.2.10\n' "$1"
+    exit 0
+fi
+printf '%s\n' entered > "$DNS_BARRIER_DIR/upstream.entered"
+while [ ! -e "$DNS_BARRIER_DIR/release-upstream" ]; do sleep 0.05; done
+case "$DNS_PAIR_MODE" in
+    same) printf 'Name: %s\nAddress: 192.0.2.10\n' "$1" ;;
+    different) printf 'Name: %s\nAddress: 192.0.2.20\n' "$1" ;;
+    unknown) printf 'resolver failure\n'; exit 2 ;;
+esac
+EOF
+chmod +x "$WORK/bin/nslookup-barrier"
+cat > "$WORK/dns-worker/run.sh" <<'EOF'
+#!/bin/sh
+set -eu
+scenario=$1
+WORK=$2
+. "$WORK/dns-worker/functions.sh"
+WDIR="$WORK/dns-worker/$scenario"
+SPOOL="$WDIR/spool"
+WSTATUS="$WDIR/status.json"
+mkdir -p "$SPOOL"
+printf '%s\n' "$$" > "$WDIR/watch.pid"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$SPOOL/event.meta"
+printf '{"state":"outage"}\n' > "$WSTATUS"
+DEVMON_WATCH_MAIN_PID=$$
+NSLOOKUP_CMD="$WORK/bin/nslookup-barrier"
+DNS_HOST=probe.test
+DNS_SERVER=192.0.2.53
+DNS_BARRIER_DIR="$WDIR"
+dns_timeout=15
+dns_configured=1
+http_interval=120
+now_mono() { printf '10.000\n'; }
+export DNS_BARRIER_DIR DNS_PAIR_MODE
+dns_worker_loop & worker=$!
+printf '%s\n' "$worker" > "$WDIR/worker.pid"
+wait "$worker"
+EOF
+chmod +x "$WORK/dns-worker/run.sh"
+wait_for_file() {
+    wait_path=$1
+    wait_attempt=0
+    while [ ! -e "$wait_path" ]; do
+        [ "$wait_attempt" -lt 200 ] || {
+            echo "FAIL: DNS worker did not create $wait_path"
+            return 1
+        }
+        wait_attempt=$((wait_attempt + 1))
+        sleep 0.05
+    done
+}
+finish_dns_worker() {
+    finish_dir=$1
+    finish_pid=$(cat "$finish_dir/worker.pid")
+    wait_attempt=0
+    while [ "$(wc -l < "$finish_dir/probe-dns.ring.tsv")" -lt 2 ]; do
+        [ "$wait_attempt" -lt 200 ] || {
+            echo "FAIL: DNS worker did not record both ring rows"
+            kill "$finish_pid" 2>/dev/null || :
+            wait "$dns_harness_pid" 2>/dev/null || :
+            return 1
+        }
+        wait_attempt=$((wait_attempt + 1))
+        sleep 0.05
+    done
+    kill "$finish_pid"
+    wait "$dns_harness_pid" || {
+        echo "FAIL: DNS worker did not stop after TERM"
+        return 1
+    }
+    dns_harness_pid=""
+    dns_scenario_dir=""
+}
+run_dns_worker() {
+    rm -rf "$WORK/dns-worker/$2"
+    DNS_PAIR_MODE=$1
+    export DNS_PAIR_MODE
+    dns_scenario=$2
+    sh "$WORK/dns-worker/run.sh" "$dns_scenario" "$WORK" &
+    dns_harness_pid=$!
+    dns_scenario_dir="$WORK/dns-worker/$dns_scenario"
+    wait_for_file "$dns_scenario_dir/upstream.entered"
+}
+run_dns_worker same dns-closed
+[ "$(awk -F '\t' '$4 == "dns-local" { count++ } END { print count+0 }' \
+    "$WORK/dns-worker/dns-closed/spool/probe-dns.tsv")" = 1 ] || {
+    echo "FAIL: completed local DNS result was not spooled before upstream completion"
+    exit 1
+}
+awk -F '\t' '$4 == "dns-local" && $10 == "unknown" { found=1 } END { exit !found }' \
+    "$WORK/dns-worker/dns-closed/spool/probe-dns.tsv" || {
+    echo "FAIL: pending local DNS comparison was reported as a conclusion"
+    exit 1
+}
+if command -v flock >/dev/null 2>&1; then
+    (
+        exec 9>>"$WORK/dns-worker/dns-closed/probe-record.lock"
+        flock -x 9
+        : > "$WORK/dns-worker/dns-closed/spool/probes.closed"
+    ) || { echo "FAIL: could not seal DNS event under probe lock"; exit 1; }
+else
+    : > "$WORK/dns-worker/dns-closed/spool/probes.closed"
+fi
+: > "$WORK/dns-worker/dns-closed/release-upstream"
+finish_dns_worker "$WORK/dns-worker/dns-closed"
+[ "$(wc -l < "$WORK/dns-worker/dns-closed/spool/probe-dns.tsv")" = 1 ] || {
+    echo "FAIL: late DNS result rewrote the closed event"
+    exit 1
+}
+awk -F '\t' '$4 == "dns-local" && $10 == "unknown" { found=1 } END { exit !found }' \
+    "$WORK/dns-worker/dns-closed/probe-dns.ring.tsv" || {
+    echo "FAIL: local DNS ring row was lost when the event closed"
+    exit 1
+}
+awk -F '\t' '$4 == "dns-upstream" && $10 == "same" { found=1 } END { exit !found }' \
+    "$WORK/dns-worker/dns-closed/probe-dns.ring.tsv" || {
+    echo "FAIL: late upstream DNS result was not retained in the ring"
+    exit 1
+}
+echo 'DNS local result survives event closure during upstream lookup PASS'
+
+for dns_pair in same different unknown; do
+    run_dns_worker "$dns_pair" "dns-pair-$dns_pair"
+    : > "$WORK/dns-worker/dns-pair-$dns_pair/release-upstream"
+    finish_dns_worker "$WORK/dns-worker/dns-pair-$dns_pair"
+    expected_match=$dns_pair
+    [ "$dns_pair" != same ] || expected_match=same
+    awk -F '\t' -v expected="$expected_match" '
+        $4 == "dns-local" && $10 == "unknown" { local_unknown=1 }
+        $4 == "dns-upstream" && $10 == expected { upstream_match=1 }
+        END { exit !(local_unknown && upstream_match) }
+    ' "$WORK/dns-worker/dns-pair-$dns_pair/spool/probe-dns.tsv" || {
+        echo "FAIL: DNS pair contract mismatch for $dns_pair"
+        exit 1
+    }
+done
+echo 'DNS paired answer comparison remains unknown until upstream completes PASS'
 
 run_probe malformed
 grep -q '"ok":0,"total":2' "$WORK/watch/ip.result"
