@@ -313,6 +313,35 @@ same_tokens=$(dns_answer_tokens "$WORK/dns.same.out")
 # The local resolver returns first while the upstream resolver stays in flight,
 # so event closure can be placed exactly between the two observations.
 mkdir -p "$WORK/dns-worker"
+sed -n \
+    -e '/^probe_lock_acquire()/,/^}/p' \
+    -e '/^probe_lock_release()/,/^}/p' \
+    -e '/^event_final_bytes()/,/^}/p' \
+    -e '/^event_close()/,/^}/p' \
+    "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" \
+    > "$WORK/dns-worker/close-functions.sh"
+cat > "$WORK/dns-worker/close-event.sh" <<'EOF'
+#!/bin/sh
+WDIR=$1
+SPOOL="$WDIR/spool"
+OVERFLOW="$WDIR/overflow"
+EVDIR="$WDIR/evidence"
+MARKS="$WDIR/marks"
+mkdir -p "$OVERFLOW" "$EVDIR" "$MARKS"
+active_event=dns-race
+event_marks=""
+event_layers=outage
+wan_capture_pid=""
+CAP_LUA=0
+event_max_count=48
+degraded=""
+degr_add() {
+    degraded="${degraded:+$degraded,}$1"
+}
+. "$DNS_CLOSE_FUNCTIONS"
+event_close recovered tick-complete
+EOF
+chmod +x "$WORK/dns-worker/close-event.sh"
 wait_for_file() {
     wait_path=$1
     wait_attempt=0
@@ -346,6 +375,14 @@ finish_dns_worker() {
     dns_harness_pid=""
     dns_scenario_dir=""
 }
+close_dns_event() {
+    close_dir=$1
+    DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+        sh "$WORK/dns-worker/close-event.sh" "$close_dir" || {
+        echo "FAIL: production event_close did not persist the DNS event"
+        return 1
+    }
+}
 run_dns_worker() {
     rm -rf "$WORK/dns-worker/$2"
     dns_scenario=$2
@@ -377,24 +414,21 @@ awk -F '\t' '$4 == "dns-local" && $10 == "unknown" { found=1 } END { exit !found
     echo "FAIL: pending local DNS comparison was reported as a conclusion"
     exit 1
 }
-if command -v flock >/dev/null 2>&1; then
-    (
-        exec 9>>"$WORK/dns-worker/dns-closed/probe-record.lock"
-        flock -x 9
-        : > "$WORK/dns-worker/dns-closed/spool/probes.closed"
-    ) || { echo "FAIL: could not seal DNS event under probe lock"; exit 1; }
-else
-    : > "$WORK/dns-worker/dns-closed/spool/probes.closed"
-fi
+close_dns_event "$WORK/dns-worker/dns-closed"
 : > "$WORK/dns-worker/dns-closed/release-upstream"
 finish_dns_worker "$WORK/dns-worker/dns-closed"
-[ "$(wc -l < "$WORK/dns-worker/dns-closed/spool/probe-dns.tsv")" = 1 ] || {
-    echo "FAIL: late DNS result rewrote the closed event"
+[ "$(wc -l < "$WORK/dns-worker/dns-closed/overflow/dns-race/probe-dns.tsv")" = 1 ] || {
+    echo "FAIL: late DNS result rewrote the persisted closed event"
     exit 1
 }
 awk -F '\t' '$4 == "dns-local" && $10 == "unknown" { found=1 } END { exit !found }' \
-    "$WORK/dns-worker/dns-closed/probe-dns.ring.tsv" || {
-    echo "FAIL: local DNS ring row was lost when the event closed"
+    "$WORK/dns-worker/dns-closed/overflow/dns-race/probe-dns.tsv" || {
+    echo "FAIL: local DNS result was not retained in the closed event"
+    exit 1
+}
+awk -F '\t' '$4 == "dns-upstream" { found=1 } END { exit found }' \
+    "$WORK/dns-worker/dns-closed/overflow/dns-race/probe-dns.tsv" || {
+    echo "FAIL: late upstream result appeared in the persisted closed event"
     exit 1
 }
 awk -F '\t' '$4 == "dns-upstream" && $10 == "same" { found=1 } END { exit !found }' \
