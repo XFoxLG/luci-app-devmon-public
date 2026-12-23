@@ -47,6 +47,7 @@ EOF
 : > "$SOURCE"
 
 run_poll() {
+    printf 'dpi-router-smoke: main poll\n' >&2
     DEVMON_DPI_DIR="$STATE" \
     DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$CT" \
@@ -116,6 +117,7 @@ printf '%s\n' "$status" | grep -q '"exact_ebpf":false'
 printf '%s\n' "$status" | grep -q '"detail_history_budget":16777216'
 printf '%s\n' "$status" | grep -q '"domain_history_budget":8388608'
 
+printf 'dpi-router-smoke: main archive flush\n' >&2
 DEVMON_DPI_DIR="$STATE" DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$CT" DEVMON_DNS_MAP="$MAP" DEVMON_DOMAIN_SOURCE="$SOURCE" \
     DEVMON_DETAIL_DIR="$DETAIL" DEVMON_DOMAIN_DIR="$DOMAIN" \
@@ -131,6 +133,7 @@ awk -F '\t' '
 # Router-side month carry recovery uses only BusyBox and Lua.
 printf '192.0.2.1\tipv4\tHTTP\t10\t20\tobserved\n' > "$DETAIL/2026-11-01.tsv"
 printf '192.0.2.1\tipv4\tHTTP\t30\t40\tobserved\n' > "$DETAIL/2026-11-02.tsv"
+printf 'dpi-router-smoke: retention flush\n' >&2
 DEVMON_DPI_DIR="$STATE" DEVMON_DETAIL_DIR="$DETAIL" DEVMON_DOMAIN_DIR="$DOMAIN" \
 DEVMON_SUMMARY_DIR="$SUMMARY" DEVMON_DOMAIN_SUMMARY_DIR="$DOMAIN_SUMMARY" \
 DEVMON_DPI_RETENTION_DAYS=1 DEVMON_DPI_MIN_FREE_KB=0 DEVMON_DPI_BUDGET_FILE="$BUDGET" \
@@ -204,6 +207,7 @@ shift
 . "$product"
 EOF
 run_day() {
+    printf 'dpi-router-smoke: day poll/flush %s\n' "$*" >&2
     DEVMON_DPI_DIR="$DAY_STATE" DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$DAY_CT" DEVMON_DNS_MAP="$MAP" \
     DEVMON_DOMAIN_SOURCE="$WORK/day-source" \
@@ -213,6 +217,7 @@ run_day() {
         sh "$WORK/day-runner.sh" "$SCRIPT" "$@"
 }
 seed_old_day() {
+    : > "$WORK/day-budget"
     printf '%s\n' "$DAY_OLD" > "$DAY_STATE/today.day"
     printf '192.0.2.10|down|ipv4|tcp|443|example.test|observed|100|0\n' > "$DAY_STATE/services.tsv"
     printf '192.0.2.10|old-day.test 300 400\n' > "$DAY_STATE/domains.tsv"
@@ -245,8 +250,8 @@ grep -qx '192.0.2.10	ipv4	example.test	11	7	observed' "$DAY_STATE/protocols.tsv"
 # Failed withdrawal, release, seed, aggregate and final date publication
 # cannot leave a misleading valid date. Retry seeds the new carry once, leaves
 # the old archive intact and preserves the conntrack baseline throughout.
-printf 'D\t%s\nR\t%s\t198.51.100.10\tipv4\tcarry-app\t13\t17\tobserved\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_SUMMARY/$DAY_NEW.carry.tsv"
-printf 'D\t%s\nR\t%s\t198.51.100.10\tcarry-day.test\t19\t23\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_DOMAIN_SUMMARY/$DAY_NEW.carry.tsv"
+printf 'D\t%s\nR\t%s\t192.0.2.10\tipv4\tcarry-app\t13\t17\tobserved\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_SUMMARY/$DAY_NEW.carry.tsv"
+printf 'D\t%s\nR\t%s\t192.0.2.10\tcarry-day.test\t19\t23\n' "$DAY_NEW" "$DAY_NEW" > "$DAY_DOMAIN_SUMMARY/$DAY_NEW.carry.tsv"
 for stage in withdraw release seed generate protocols classes meta datewrite date receipt; do
     seed_old_day
     run_day status > /dev/null
@@ -269,6 +274,7 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
     esac
     export DEVMON_TEST_DAY_FAIL_MOVE DEVMON_TEST_DAY_FAIL_DELETE
     if run_day poll "$WANTED" 2>"$WORK/day-$stage.err"; then exit 1; fi
+    printf 'dpi-router-smoke: day failure stage=%s\n' "$stage" >&2
     case "$stage" in
         seed) rmdir "$DAY_STATE/domains.tsv.tmp" ;;
         generate)
@@ -277,13 +283,35 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
         datewrite)
             grep -q day-target-conflict "$WORK/day-$stage.err"
             rmdir "$DAY_STATE/today.day.tmp" ;;
-        *) grep -q 'injected day' "$WORK/day-$stage.err" ;;
+        *)
+            if ! grep -q 'injected day' "$WORK/day-$stage.err"; then
+                cat "$WORK/day-$stage.err" >&2
+                exit 1
+            fi ;;
     esac
-    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv"
+    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" || {
+        echo "FAIL: day $stage changed the conntrack baseline" >&2
+        diff -u "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" >&2 || :
+        exit 1
+    }
     case "$stage" in
         withdraw)
-            [ "$(cat "$DAY_STATE/today.day")" = "$DAY_OLD" ]
-            grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_STATE/protocols.tsv" ;;
+            [ -f "$DAY_STATE/today.day" ] || {
+                echo "FAIL: withdraw left the published day marker missing" >&2
+                ls -la "$DAY_STATE" >&2
+                exit 1
+            }
+            actual_day=$(cat "$DAY_STATE/today.day")
+            [ "$actual_day" = "$DAY_OLD" ] || {
+                echo "FAIL: withdraw changed the published day to $actual_day" >&2
+                ls -la "$DAY_STATE" >&2
+                exit 1
+            }
+            grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_STATE/protocols.tsv" || {
+                echo "FAIL: withdraw did not preserve the old protocol aggregate" >&2
+                cat "$DAY_STATE/protocols.tsv" >&2
+                exit 1
+            } ;;
         receipt)
             [ "$(cat "$DAY_STATE/today.day")" = "$DAY_NEW" ]
             grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv" ;;
@@ -293,18 +321,56 @@ for stage in withdraw release seed generate protocols classes meta datewrite dat
             grep -q day-publication-pending "$WORK/day-pending-flush.err" ;;
     esac
     unset DEVMON_TEST_DAY_FAIL_MOVE DEVMON_TEST_DAY_FAIL_DELETE
+    printf 'dpi-router-smoke: day %s retry without conntrack snapshot\n' "$stage" >&2
     mv "$DAY_CT" "$WORK/day-ct.saved"
-    if run_day poll "$WANTED" 2>"$WORK/day-retry.err"; then exit 1; fi
-    grep -q snapshot-failed "$WORK/day-retry.err"
-    [ "$(cat "$DAY_STATE/today.day")" = "$DAY_NEW" ]
-    [ ! -f "$DAY_STATE/today.day.pending" ]
-    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv"
-    grep -qx '192.0.2.10|carry-day.test 19 23' "$DAY_STATE/domains.tsv"
-    grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_DETAIL/$DAY_OLD.tsv"
-    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv"
+    if run_day poll "$WANTED" 2>"$WORK/day-retry.err"; then
+        echo "FAIL: day $stage retry unexpectedly succeeded without conntrack snapshot" >&2
+        exit 1
+    fi
+    grep -q snapshot-failed "$WORK/day-retry.err" || {
+        echo "FAIL: day $stage retry did not report snapshot-failed" >&2
+        cat "$WORK/day-retry.err" >&2
+        exit 1
+    }
+    actual_day=$(cat "$DAY_STATE/today.day" 2>/dev/null || true)
+    [ "$actual_day" = "$DAY_NEW" ] || {
+        echo "FAIL: day $stage retry published '$actual_day', expected '$DAY_NEW'" >&2
+        ls -la "$DAY_STATE" >&2
+        exit 1
+    }
+    [ ! -f "$DAY_STATE/today.day.pending" ] || {
+        echo "FAIL: day $stage retry left the pending receipt" >&2
+        ls -la "$DAY_STATE" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv" || {
+        echo "FAIL: day $stage retry lost the protocol carry" >&2
+        cat "$DAY_STATE/protocols.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10|carry-day.test 19 23' "$DAY_STATE/domains.tsv" || {
+        echo "FAIL: day $stage retry lost the domain carry" >&2
+        cat "$DAY_STATE/domains.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10	ipv4	example.test	100	0	observed' "$DAY_DETAIL/$DAY_OLD.tsv" || {
+        echo "FAIL: day $stage retry changed the old-day archive" >&2
+        cat "$DAY_DETAIL/$DAY_OLD.tsv" >&2
+        exit 1
+    }
+    cmp -s "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" || {
+        echo "FAIL: day $stage retry changed the conntrack baseline" >&2
+        diff -u "$WORK/day-prev.before" "$DAY_STATE/flows.prev.tsv" >&2 || :
+        exit 1
+    }
+    printf 'dpi-router-smoke: day %s retry with recovered conntrack snapshot\n' "$stage" >&2
     mv "$WORK/day-ct.saved" "$DAY_CT"
     run_day poll "$WANTED"
-    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv"
+    grep -qx '192.0.2.10	ipv4	carry-app	13	17	observed' "$DAY_STATE/protocols.tsv" || {
+        printf "FAIL: day %s repeated snapshot changed the protocol carry\n" "$stage" >&2
+        cat "$DAY_STATE/protocols.tsv" >&2
+        exit 1
+    }
 done
 
 # Healthy delta polls sort only their delta apps. Every generated aggregate is
@@ -357,6 +423,7 @@ shift
 . "$product"
 EOF
 run_increment() {
+    printf 'dpi-router-smoke: increment poll/flush %s\n' "$*" >&2
     DEVMON_DPI_DIR="$INC_STATE" DEVMON_STATS_TODAY="$TODAY" \
     DEVMON_CONNTRACK="$INC_CT" DEVMON_DNS_MAP="$MAP" DEVMON_DOMAIN_SOURCE="$INC_SOURCE" \
     DEVMON_DETAIL_DIR="$WORK/inc-detail" DEVMON_DOMAIN_DIR="$WORK/inc-domain" \
@@ -378,6 +445,7 @@ cp "$INC_STATE/flows.prev.tsv" "$WORK/inc-prev.seed"
 cp "$INC_STATE/domains.tsv" "$WORK/inc-domains.seed"
 for name in protocols.tsv classification.tsv aggregate.meta; do cp "$INC_STATE/$name" "$WORK/inc-$name.seed"; done
 reset_increment() {
+    : > "$WORK/inc-budget"
     cp "$WORK/inc-services.seed" "$INC_STATE/services.tsv"
     cp "$WORK/inc-prev.seed" "$INC_STATE/flows.prev.tsv"
     cp "$WORK/inc-domains.seed" "$INC_STATE/domains.tsv"
@@ -388,13 +456,41 @@ reset_increment() {
     increment_ct 24 42
 }
 check_increment() {
-    grep -qx '192.0.2.10|down|ipv4|tcp|443|example.test|observed|22|0' "$INC_STATE/services.tsv"
-    grep -qx '192.0.2.10|up|ipv4|tcp|443|example.test|observed|0|14' "$INC_STATE/services.tsv"
-    grep -qx '192.0.2.10	ipv4	example.test	22	14	observed' "$INC_STATE/protocols.tsv"
-    grep -qx 'observed	2	36' "$INC_STATE/classification.tsv"
-    grep -qx '36 2 1 0' "$INC_STATE/aggregate.meta"
-    cmp -s "$INC_STATE/flows.now.tsv" "$INC_STATE/flows.prev.tsv"
-    [ ! -d "$INC_STATE/poll.commit" ] && [ ! -f "$INC_STATE/aggregate.dirty" ]
+    grep -qx '192.0.2.10|down|ipv4|tcp|443|example.test|observed|22|0' "$INC_STATE/services.tsv" || {
+        echo "FAIL: incremental down-service total" >&2
+        cat "$INC_STATE/services.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10|up|ipv4|tcp|443|example.test|observed|0|14' "$INC_STATE/services.tsv" || {
+        echo "FAIL: incremental up-service total" >&2
+        cat "$INC_STATE/services.tsv" >&2
+        exit 1
+    }
+    grep -qx '192.0.2.10	ipv4	example.test	22	14	observed' "$INC_STATE/protocols.tsv" || {
+        echo "FAIL: incremental protocol aggregate" >&2
+        cat "$INC_STATE/protocols.tsv" >&2
+        exit 1
+    }
+    grep -qx 'observed	2	36' "$INC_STATE/classification.tsv" || {
+        echo "FAIL: incremental classification aggregate" >&2
+        cat "$INC_STATE/classification.tsv" >&2
+        exit 1
+    }
+    grep -qx '36 2 1 0' "$INC_STATE/aggregate.meta" || {
+        echo "FAIL: incremental aggregate metadata" >&2
+        cat "$INC_STATE/aggregate.meta" >&2
+        exit 1
+    }
+    cmp -s "$INC_STATE/flows.now.tsv" "$INC_STATE/flows.prev.tsv" || {
+        echo "FAIL: incremental conntrack baseline" >&2
+        diff -u "$INC_STATE/flows.now.tsv" "$INC_STATE/flows.prev.tsv" >&2 || :
+        exit 1
+    }
+    [ ! -d "$INC_STATE/poll.commit" ] && [ ! -f "$INC_STATE/aggregate.dirty" ] || {
+        echo "FAIL: incremental commit or dirty marker remains" >&2
+        ls -la "$INC_STATE" "$INC_STATE/poll.commit" >&2
+        exit 1
+    }
 }
 reset_increment
 run_increment poll "$WANTED"
@@ -428,7 +524,7 @@ for invalid in columns confidence duplicate order; do
     cmp -s "$WORK/inc-prev.seed" "$INC_STATE/flows.prev.tsv"
     [ ! -f "$INC_STATE/poll.commit/ready" ]
 done
-for stage in generate-protocols generate-classes generate-meta stage-protocols stage-classes stage-meta syntheticservice-1 syntheticservice-1 syntheticservice-1 dirty-delete stage-delete temp-delete uncommitted-delete; do
+for stage in generate-protocols generate-classes generate-meta stage-protocols stage-classes stage-meta live-protocols live-classes live-meta dirty-delete stage-delete temp-delete uncommitted-delete; do
     reset_increment
     printf '192.0.2.10 down once.test 19\n' > "$INC_SOURCE"
     DEVMON_TEST_INC_MOVE= DEVMON_TEST_INC_DELETE= DEVMON_TEST_INC_RMDIR= DEVMON_TEST_INC_GENERATE=
@@ -439,9 +535,9 @@ for stage in generate-protocols generate-classes generate-meta stage-protocols s
         stage-protocols) DEVMON_TEST_INC_MOVE="$INC_STATE/poll.commit/protocols.tsv" ;;
         stage-classes) DEVMON_TEST_INC_MOVE="$INC_STATE/poll.commit/classification.tsv" ;;
         stage-meta) DEVMON_TEST_INC_MOVE="$INC_STATE/poll.commit/aggregate.meta" ;;
-        syntheticservice-1) DEVMON_TEST_INC_MOVE="$INC_STATE/protocols.tsv" ;;
-        syntheticservice-1) DEVMON_TEST_INC_MOVE="$INC_STATE/classification.tsv" ;;
-        syntheticservice-1) DEVMON_TEST_INC_MOVE="$INC_STATE/aggregate.meta" ;;
+        live-protocols) DEVMON_TEST_INC_MOVE="$INC_STATE/protocols.tsv" ;;
+        live-classes) DEVMON_TEST_INC_MOVE="$INC_STATE/classification.tsv" ;;
+        live-meta) DEVMON_TEST_INC_MOVE="$INC_STATE/aggregate.meta" ;;
         dirty-delete) DEVMON_TEST_INC_DELETE="$INC_STATE/aggregate.dirty" ;;
         stage-delete) DEVMON_TEST_INC_RMDIR="$INC_STATE/poll.commit" ;;
         temp-delete) DEVMON_TEST_INC_DELETE="$INC_STATE/classification.tsv.tmp" ;;

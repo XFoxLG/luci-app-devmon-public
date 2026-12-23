@@ -10,22 +10,25 @@ WORK="$(mktemp -d)"
 BIN="$WORK/bin"
 CFG="$WORK/uci.cfg"
 COMMITS="$WORK/commits"
+DHCP_SHOW="$WORK/dhcp-show"
 mkdir -p "$BIN"
 : > "$CFG"
 : > "$COMMITS"
+: > "$DHCP_SHOW"
 
 cat > "$BIN/uci" <<'STUB'
 #!/bin/sh
 case "$1 $2" in
+    "-q show")
+        cat "$DEVMON_TEST_POSTINST_DHCP_SHOW"
+        exit $?
+        ;;
     "-q get")
         key="${3#devmon.main.}"
         key="${key#devmon.policy.}"
         case "$3" in
             devmon.main|devmon.policy|devmon.block)
                 printf 'section\n'
-                exit 0 ;;
-            dhcp.@dnsmasq\[0\].dhcpscript)
-                printf '/usr/bin/devmon-identity.sh\n'
                 exit 0 ;;
         esac
         value=$(sed -n "s/^$key=//p" "$DEVMON_TEST_POSTINST_CFG" | tail -n1)
@@ -106,7 +109,8 @@ chmod +x "$POSTINST_RUNNER"
 
 run_postinst() {
     env PATH="$BIN:$PATH" DEVMON_TEST_POSTINST_CFG="$CFG" \
-        DEVMON_TEST_POSTINST_COMMITS="$COMMITS" IPKG_INSTROOT= \
+        DEVMON_TEST_POSTINST_COMMITS="$COMMITS" \
+        DEVMON_TEST_POSTINST_DHCP_SHOW="$DHCP_SHOW" IPKG_INSTROOT= \
         sh "$POSTINST_RUNNER"
 }
 
@@ -213,9 +217,46 @@ autorate_max_kbit=120000
 autorate_rtt_threshold_ms=20
 autorate_refractory_s=90
 EOF
+printf "dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'\n" > "$DHCP_SHOW"
 run_postinst
 [ ! -s "$COMMITS" ] || fail "complete custom set was rewritten or committed: $(cat "$COMMITS")"
 [ "$(value_of portal_probe_timeout)" = "3" ] || fail "complete custom timeout changed"
+
+echo "=== DHCP hook migration scans every dnsmasq section ==="
+: > "$COMMITS"
+cat > "$CFG" <<'EOF'
+event_max_count=48
+persist_quota_bytes=8388608
+main=section
+policy=section
+policy.enabled=0
+policy.lan_device=br-lan
+policy.wan_device=
+policy.interval=20
+policy.total_down_kbit=0
+policy.total_up_kbit=0
+block=section
+block.enabled=0
+block.interval=20
+EOF
+cat > "$DHCP_SHOW" <<'EOF'
+dhcp.@dnsmasq[0]=cfg0123
+dhcp.@dnsmasq[1].dhcpscript='/usr/bin/other-hook.sh'
+EOF
+dhcp_before=$(cat "$DHCP_SHOW")
+run_postinst
+[ "$(cat "$DHCP_SHOW")" = "$dhcp_before" ] || fail "postinst rewrote an existing non-devmon DHCP hook"
+[ -z "$(grep '^dhcp\..*dhcpscript=' "$CFG" || true)" ] \
+    || fail "postinst wrote a DHCP hook despite a conflicting section"
+
+: > "$COMMITS"
+cat > "$DHCP_SHOW" <<'EOF'
+dhcp.@dnsmasq[1].dhcpscript='/usr/bin/devmon-identity.sh'
+dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'
+EOF
+run_postinst
+[ -z "$(grep '^dhcp\..*dhcpscript=' "$CFG" || true)" ] \
+    || fail "duplicate devmon hooks caused an unnecessary DHCP write"
 
 rm -rf "$WORK"
 if [ "$failures" -eq 0 ]; then

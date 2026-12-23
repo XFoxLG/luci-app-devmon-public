@@ -499,7 +499,7 @@ cat > "$WORK/policy-source-retry.sh" <<'EOF'
 #!/bin/sh
 . "$DEVMON_TEST_POLICY_FUNCTIONS"
 compute_plan() {
-    printf 'S\t2\t2\nB\t0\t198.51.100.64/26\t-\nB\t1\t198.51.100.64/26\t-\n' > "$PLAN_FILE"
+    printf 'S\t2\t2\nB\t0\t192.0.2.64/26\t-\nB\t1\t192.0.2.64/26\t-\n' > "$PLAN_FILE"
 }
 apply_blocks || exit 1
 apply_errors=""; apply_error_count=0

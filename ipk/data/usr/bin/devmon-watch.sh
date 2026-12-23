@@ -42,6 +42,8 @@ WSTATUS_TMP="$WDIR/status.json.tmp"
 ACTIVITY_SOURCE="${DEVMON_ACTIVITY_HISTORY_PATH:-/tmp/devmon/activity.tsv}"
 ACTIVITY_DEVICE_SOURCE="${DEVMON_ACTIVITY_DEVICE_HISTORY_PATH:-/tmp/devmon/activity-devices.tsv}"
 ACTIVITY_DEVICE_PREVIOUS="${DEVMON_ACTIVITY_DEVICE_PREVIOUS_PATH:-/tmp/devmon/activity-devices.previous.tsv}"
+ACTIVITY_LEASE_SOURCE="${DEVMON_ACTIVITY_LEASE_PATH:-/tmp/devmon/activity-leases.tsv}"
+ACTIVITY_WIFI_SOURCE="${DEVMON_ACTIVITY_WIFI_HISTORY_PATH:-/tmp/devmon/activity-wifi.tsv}"
 MARKS="$WDIR/marks"
 SPOOL="$WDIR/spool"
 OVERFLOW="$WDIR/overflow"
@@ -57,6 +59,7 @@ case "$CLOCK_RECOVER_ROUNDS" in ''|*[!0-9]*) CLOCK_RECOVER_ROUNDS=10 ;; esac
 UCI_CMD="${DEVMON_UCI_CMD:-uci}"
 IP_CMD="${DEVMON_IP_CMD:-ip}"
 UBUS_CMD="${DEVMON_UBUS_CMD:-ubus}"
+JSONFILTER_CMD="${DEVMON_JSONFILTER_CMD:-jsonfilter}"
 PING_CMD="${DEVMON_PING_CMD:-ping}"
 NSLOOKUP_CMD="${DEVMON_NSLOOKUP_CMD:-nslookup}"
 CURL_CMD="${DEVMON_CURL_CMD:-curl}"
@@ -193,6 +196,8 @@ bounded_run() {
 
 probe_record() {
     # Keep recent samples in /tmp, then copy that bounded window into each event.
+    probe_record_saved=0
+    probe_lock_owned=0
     case "$4" in
         dns-local|dns-upstream)
             probe_file="$SPOOL/probe-dns.tsv"
@@ -204,22 +209,27 @@ probe_record() {
             ;;
         *) return 0 ;;
     esac
-    [ "${DEVMON_WATCH_MAIN_PID:-}" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
-        || return 0
-    kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || return 0
+    if [ "${18:-}" = lock-held ]; then
+        probe_lock_owned=1
+    else
+        [ "${DEVMON_WATCH_MAIN_PID:-}" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            || return 0
+        kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || return 0
+        probe_lock_acquire || {
+            [ -f "$SPOOL/event.meta" ] && : > "$SPOOL/probes.truncated"
+            : > "$WDIR/probe-ring.truncated"
+            return 0
+        }
+    fi
     probe_ring_row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tpre' \
         "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
         "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}")
-    probe_lock_acquire || {
-        [ -f "$SPOOL/event.meta" ] && : > "$SPOOL/probes.truncated"
-        : > "$WDIR/probe-ring.truncated"
-        return 0
-    }
     if ! printf '%s\n' "$probe_ring_row" >> "$probe_ring" 2>/dev/null; then
         : > "$WDIR/probe-ring.truncated"
     else
         chmod 600 "$probe_ring" 2>/dev/null || :
         probe_trim_file "$probe_ring" "$WDIR/probe-ring.truncated" || :
+        probe_record_saved=1
     fi
     if [ -f "$SPOOL/event.meta" ] && [ ! -e "$SPOOL/probes.closed" ]; then
         probe_phase_for_start "$2"
@@ -228,12 +238,15 @@ probe_record() {
             "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "$probe_phase")
         if ! printf '%s\n' "$probe_row" >> "$probe_file" 2>/dev/null; then
             : > "$SPOOL/probes.truncated"
+            probe_record_saved=0
         else
             chmod 600 "$probe_file" 2>/dev/null || :
             probe_trim_file "$probe_file" "$SPOOL/probes.truncated" || :
+            probe_record_saved=1
         fi
     fi
-    probe_lock_release
+    [ "$probe_lock_owned" = 1 ] || probe_lock_release
+    return 0
 }
 
 probe_trim_file() {
@@ -270,7 +283,14 @@ probe_phase_for_start() {
 
 probe_lock_acquire() {
     exec 9>>"$WDIR/probe-record.lock" || return 1
-    flock -x 9 2>/dev/null
+    if [ "${1:-}" = nonblocking ]; then
+        flock -n -x 9 2>/dev/null
+    else
+        flock -x 9 2>/dev/null
+    fi
+    lock_rc=$?
+    [ "$lock_rc" = 0 ] || exec 9>&-
+    return "$lock_rc"
 }
 
 probe_lock_release() {
@@ -730,26 +750,57 @@ upstream_ping_one() {
     return 0
 }
 
+upstream_build_expected_set() {
+    upstream_expected_targets=""
+    upstream_expected_target_count=0
+    upstream_expected_probe_total=0
+    [ -n "$UPSTREAM_TARGETS" ] || return 0
+    if [ "$gw_ip" != "-" ]; then
+        upstream_expected_targets="$gw_ip"
+        upstream_expected_target_count=1
+        upstream_expected_probe_total=1
+    fi
+    upstream_expected_seen=""
+    for upstream_expected_target in $UPSTREAM_TARGETS; do
+        [ "$upstream_expected_target" = "$gw_ip" ] && continue
+        case ",$upstream_expected_seen," in
+            *",$upstream_expected_target,"*) continue ;;
+        esac
+        upstream_expected_seen="${upstream_expected_seen:+$upstream_expected_seen,}$upstream_expected_target"
+        [ "$upstream_expected_probe_total" -lt 4 ] || break
+        upstream_expected_targets="${upstream_expected_targets:+$upstream_expected_targets }$upstream_expected_target"
+        upstream_expected_target_count=$((upstream_expected_target_count + 1))
+        upstream_expected_probe_total=$((upstream_expected_probe_total + 1))
+    done
+}
+
 upstream_probe_once() {
     # Probe the live gateway plus at most four fixed upstream targets. These
-    # reads happen only at event boundaries and event rechecks, never in the
-    # normal heartbeat, and stay bounded by ping's own timeout.
+    # reads happen at event boundaries, event rechecks, and while refreshing a
+    # healthy baseline. They stay bounded by ping's own timeout.
     up_stage="$1"
     if [ -z "$UPSTREAM_TARGETS" ]; then
         upstream_ok=0; upstream_total=0; upstream_elapsed=0
         upstream_state="unconfigured"; upstream_detail=""
         last_upstream_probe_mono=0
+        upstream_expected_targets=""
+        upstream_expected_target_count=0
+        upstream_expected_probe_total=0
         return 0
     fi
+    upstream_build_expected_set
     up_start_mono=$(now_mono)
     # One round token for every target: a probe that crosses a second boundary
     # must still group as one round in the exported timeline.
-    UPSTREAM_ROUND_TS=$(date +%s)
+    UPSTREAM_ROUND_TS=$("$CLOCK_DATE_CMD" +%s)
     last_upstream_probe_mono="$up_start_mono"
     upstream_ok=0; upstream_total=0; upstream_detail=""
 
     if [ "$gw_ip" = "-" ]; then
-        upstream_record "$up_stage" "-" -1 0 "no-gateway" 0
+        # Keep this diagnostic in event timelines. It is not an ICMP target,
+        # so it must not become a baseline row or target in completeness checks.
+        [ "$up_stage" = "baseline" ] \
+            || upstream_record "$up_stage" "-" -1 0 "no-gateway" 0
     else
         upstream_ping_one "$gw_ip"
         upstream_record "$up_stage" "$gw_ip" "$up_rc" "${up_elapsed_ms:-0}" "$up_state" "${up_rtt:-0}"
@@ -794,6 +845,87 @@ upstream_probe_once() {
         upstream_state="no-reply"
     fi
     return 0
+}
+
+upstream_baseline_snapshot_valid() {
+    # The reserved metadata row has an empty second field, which the existing
+    # Lua event reader skips. Probe rows retain their existing seven columns.
+    # A supplied target list additionally verifies the complete requested set.
+    [ "$#" -ge 1 ] || return 1
+    [ -f "$1" ] || return 1
+    awk -F '\t' -v required_count="${2:-0}" -v required_targets="${3:-}" '
+        NR == 1 {
+            if (NF != 4 || $1 != "meta" || $2 != "" ||
+                $3 !~ /^[0-9]+$/ || $4 !~ /^[0-9]+$/ || $4 < 1) {
+                invalid = 1
+                next
+            }
+            saved_mono = $3 + 0
+            expected_count = $4 + 0
+            if (expected_count != required_count) invalid = 1
+            if (required_targets != "") {
+                required_target_count = split(required_targets, required_target, " ")
+                if (required_target_count != expected_count) invalid = 1
+                for (i = 1; i <= required_target_count; i++) wanted[required_target[i]] = 1
+            }
+            next
+        }
+        {
+            if (NF != 7 || $1 !~ /^[0-9]+$/ || $2 != "baseline" ||
+                $3 == "" || $4 !~ /^-?[0-9]+$/ || $5 !~ /^[0-9]+$/ ||
+                $6 !~ /^(ok|no-reply|unavailable|no-gateway)$/ ||
+                $7 !~ /^[0-9]+$/ || seen[$3]++) {
+                invalid = 1
+                next
+            }
+            rows++
+            if (required_targets != "" && !wanted[$3]) invalid = 1
+            present[$3] = 1
+        }
+        END {
+            if (NR < 2 || invalid || rows != expected_count) exit 1
+            if (required_targets != "") {
+                for (target in wanted) if (!present[target]) exit 1
+            }
+            exit 0
+        }
+    ' "$1" 2>/dev/null
+}
+
+upstream_probe_capture_complete() {
+    [ "$#" -ge 2 ] || return 1
+    upstream_probe_capture_rows=$(awk 'END { print NR + 0 }' "$1" 2>/dev/null)
+    [ "$upstream_probe_capture_rows" -eq "$2" ] || return 1
+    upstream_probe_capture_targets=$(awk -F '\t' '
+        NF == 7 && $2 == "baseline" { print $3 }
+    ' "$1" 2>/dev/null | sort | tr '\n' ' ')
+    upstream_probe_expected_targets=$(printf '%s\n' "$3" | awk '{
+        count = split($0, targets, /[[:space:]]+/)
+        for (i = 1; i <= count; i++) if (targets[i] != "") print targets[i]
+    }' | sort | tr '\n' ' ')
+    [ "$upstream_probe_capture_targets" = "$upstream_probe_expected_targets" ] || return 1
+    upstream_baseline_snapshot_valid "$4" "$2" "$3"
+}
+
+upstream_baseline_is_fresh() {
+    [ -s "$WDIR/upstream.baseline.tsv" ] || return 1
+    upstream_build_expected_set
+    upstream_baseline_snapshot_valid "$WDIR/upstream.baseline.tsv" \
+        "$upstream_expected_target_count" "$upstream_expected_targets" || return 1
+    upstream_baseline_saved_mono=$(awk -F '\t' \
+        'NR == 1 && NF == 4 && $1 == "meta" && $2 == "" { print $3; exit }' \
+        "$WDIR/upstream.baseline.tsv" 2>/dev/null)
+    case "$upstream_baseline_saved_mono" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    upstream_baseline_now_mono=$(now_mono_int)
+    case "$upstream_baseline_now_mono" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    awk -v now="$upstream_baseline_now_mono" \
+        -v saved="$upstream_baseline_saved_mono" \
+        -v max_age="$UPSTREAM_BASELINE_MAX_AGE" \
+        'BEGIN { age = now - saved; exit !(age >= 0 && age <= max_age) }'
 }
 
 # Network-portal evidence is deliberately a low-frequency, read-only probe.
@@ -1195,6 +1327,35 @@ dns_worker_loop() {
         dns_started_mono=$(now_mono)
         dns_start_ts=$(date +%s)
         dns_local_started_mono=$(now_mono)
+        probe_lock_acquire || {
+            : > "$WDIR/probe-ring.truncated"
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            echo 'devmon-watch: could not lock probe files before local DNS query' >&2
+            return 1
+        }
+        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
+            probe_lock_release
+            exit 0
+        }
+        if ! printf '%s\n' "$dns_seq" > "$WDIR/probe-dns.pending"; then
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            probe_lock_release
+            echo 'devmon-watch: could not record a pending local DNS query' >&2
+            return 1
+        fi
+        if [ -f "$SPOOL/event.meta" ] && [ ! -e "$SPOOL/probes.closed" ]; then
+            if ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
+                rm -f "$WDIR/probe-dns.pending"
+                : > "$SPOOL/probes.truncated" || :
+                probe_lock_release
+                echo 'devmon-watch: could not associate the pending DNS query with its event' >&2
+                return 1
+            fi
+        else
+            rm -f "$WDIR/probe-dns.pending"
+        fi
+        probe_lock_release
         bounded_run "$dns_timeout" "$WDIR/dns.local.out" "$NSLOOKUP_CMD" "$DNS_HOST" 127.0.0.1
         dns_local_rc=$?
         dns_local_probe_mono=$(now_mono)
@@ -1204,6 +1365,57 @@ dns_worker_loop() {
         dns_local_tokens=$(dns_answer_tokens "$WDIR/dns.local.out")
         dns_local_category=$(dns_error_category "$WDIR/dns.local.out" "$dns_local_rc" "$dns_local_answers")
         rm -f "$WDIR/dns.local.out"
+        # Preserve the completed local observation before starting the slower
+        # upstream lookup. Its answer-set comparison is not known yet.
+        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
+            exit 0
+        }
+        probe_lock_acquire || {
+            : > "$WDIR/probe-ring.truncated"
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            echo 'devmon-watch: could not lock probe files to commit local DNS result' >&2
+            return 1
+        }
+        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
+            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
+            probe_lock_release
+            exit 0
+        }
+        probe_record "$dns_local_probe_ts" "$dns_local_started_mono" \
+            "$dns_local_probe_elapsed" dns-local 1 "$dns_local_rc" - \
+            "$dns_local_category" "$dns_local_answers" unknown - - - - - "$dns_seq" - lock-held
+        if [ "$probe_record_saved" != 1 ]; then
+            if [ -f "$SPOOL/event.meta" ] \
+                && ! : > "$SPOOL/probes.truncated"; then
+                probe_lock_release
+                echo 'devmon-watch: could not record a failed local DNS evidence write' >&2
+                return 1
+            fi
+            : > "$WDIR/probe-ring.truncated"
+        fi
+        probe_event_pending_seq=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+        if [ "$probe_event_pending_seq" = "$dns_seq" ]; then
+            if ! rm -f "$SPOOL/probe-dns.pending"; then
+                probe_lock_release
+                echo 'devmon-watch: could not clear the completed local DNS marker' >&2
+                return 1
+            fi
+        fi
+        if [ -n "$probe_event_pending_seq" ] \
+            && [ "$probe_event_pending_seq" != "$dns_seq" ] \
+            && ! : > "$SPOOL/probes.truncated"; then
+            probe_lock_release
+            echo 'devmon-watch: could not record a superseded local DNS probe' >&2
+            return 1
+        fi
+        if ! rm -f "$WDIR/probe-dns.pending"; then
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            probe_lock_release
+            echo 'devmon-watch: could not clear the completed local DNS marker' >&2
+            return 1
+        fi
+        probe_lock_release
         [ "$watch_stopping" = 0 ] || return 0
         dns_upstream_started_mono=$(now_mono)
         bounded_run "$dns_timeout" "$WDIR/dns.upstream.out" "$NSLOOKUP_CMD" "$DNS_HOST" "$DNS_SERVER"
@@ -1222,9 +1434,6 @@ dns_worker_loop() {
         dns_upstream_state_rc=$dns_upstream_rc
         [ "$dns_local_category" = success ] || dns_local_state_rc=1
         [ "$dns_upstream_category" = success ] || dns_upstream_state_rc=1
-        probe_record "$dns_local_probe_ts" "$dns_local_started_mono" \
-            "$dns_local_probe_elapsed" dns-local 1 "$dns_local_rc" - \
-            "$dns_local_category" "$dns_local_answers" "$dns_record_match" - - - - - "$dns_seq"
         probe_record "$dns_upstream_probe_ts" "$dns_upstream_started_mono" \
             "$dns_upstream_probe_elapsed" dns-upstream 1 "$dns_upstream_rc" - \
             "$dns_upstream_category" "$dns_upstream_answers" "$dns_record_match" - - - - - "$dns_seq"
@@ -1439,6 +1648,7 @@ dns_timeout=$(clamp_int "$(cfg_get dns_timeout 5)" 1 15)
 portal_timeout=$(clamp_int "$(cfg_get portal_probe_timeout 2)" 1 8)
 portal_recheck_seconds=$(clamp_int "$(cfg_get portal_recheck_seconds 60)" 30 600)
 upstream_probe_timeout=$(clamp_int "$(cfg_get upstream_probe_timeout 1)" 1 3)
+UPSTREAM_BASELINE_MAX_AGE=300
 ram_bytes=$(clamp_int "$(cfg_get ram_history_bytes 524288)" 65536 2097152)
 ram_seconds=$(clamp_int "$(cfg_get ram_history_seconds 600)" 60 3600)
 event_max=$(clamp_int "$(cfg_get event_max_bytes 262144)" 32768 1048576)
@@ -1527,6 +1737,13 @@ if [ "${DEVMON_HTTP_TEST_ONCE:-0}" = "1" ]; then
     http_worker_loop
     exit 0
 fi
+if [ "${DEVMON_DNS_TEST_ONCE:-0}" = "1" ]; then
+    DEVMON_WATCH_MAIN_PID=$$
+    printf '%s\n' "$DEVMON_WATCH_MAIN_PID" > "$WDIR/watch.pid"
+    dns_configured=1
+    dns_worker_loop
+    exit 0
+fi
 
 degraded=""
 degr_add() {
@@ -1571,7 +1788,7 @@ ip_configured=0; list_configured "$IP_TARGETS" && ip_configured=1
     upstream_configured=0; list_configured "$UPSTREAM_TARGETS" && upstream_configured=1
 state="unknown"
 state_since_mono=0
-wan_up=0; wan_ip="-"; wan_route=0
+wan_up=-1; wan_ip="-"; wan_route=-1
 pub_ok=0; pub_total=0; pub_detail=""
 dns_local=3; dns_upstream=3
 http_ok=0; http_total=0; http_codes="pending"
@@ -1614,6 +1831,8 @@ last_portal_probe_mono=0
 upstream_ok=0; upstream_total=0; upstream_elapsed=0
 upstream_state="unknown"; upstream_detail=""
 last_upstream_probe_mono=0
+upstream_expected_targets=""; upstream_expected_target_count=0
+upstream_expected_probe_total=0
 upstream_baseline_ready=0
 if [ -z "$PORTAL_PROBE_URL" ] || [ -z "$PORTAL_SUCCESS_URL" ]; then
     portal_state="unconfigured"; portal_kind="not-configured"
@@ -1651,36 +1870,50 @@ ring_append() {
 }
 
 wan_probe() {
-    wan_up=0; wan_ip="-"; wan_route=0
+    wan_up=-1; wan_ip="-"; wan_route=-1
     old_gw_ip=$gw_ip
-    j=$("$UBUS_CMD" call network.interface.wan status 2>/dev/null | tr -d '\n\r\t')
-    wan_fields=$(printf '%s\n' "$j" | awk '
-        {
-            if ($0 ~ /"up"[[:space:]]*:[[:space:]]*true/) up=1
-            if (ip == "" && match($0, /"address"[[:space:]]*:[[:space:]]*"[0-9.]+"/)) {
-                value=substr($0, RSTART, RLENGTH)
-                sub(/^.*:[[:space:]]*"/, "", value)
-                sub(/"$/, "", value)
-                ip=value
-            }
-        }
-        END { printf "%d %s", up+0, (ip == "" ? "-" : ip) }
-    ')
-    read -r wan_up wan_ip <<EOF
-$wan_fields
-EOF
-    case "$wan_up" in 0|1) : ;; *) wan_up=0 ;; esac
+    wan_status=$("$UBUS_CMD" call network.interface.wan status 2>/dev/null)
+    wan_status_rc=$?
+    if [ "$wan_status_rc" -eq 0 ]; then
+        wan_root_type=$(printf '%s\n' "$wan_status" \
+            | "$JSONFILTER_CMD" -t '@' 2>/dev/null) || wan_root_type=""
+        wan_up_type=$(printf '%s\n' "$wan_status" \
+            | "$JSONFILTER_CMD" -t '@.up' 2>/dev/null) || wan_up_type=""
+        if [ "$wan_root_type" = object ] && [ "$wan_up_type" = boolean ]; then
+            wan_up_value=$(printf '%s\n' "$wan_status" \
+                | "$JSONFILTER_CMD" -e '@.up' 2>/dev/null) || wan_up_value=""
+            case "$wan_up_value" in
+                1|true) wan_up=1 ;;
+                0|false) wan_up=0 ;;
+            esac
+            wan_ip=$(printf '%s\n' "$wan_status" \
+                | "$JSONFILTER_CMD" -e '@["ipv4-address"][0].address' 2>/dev/null) \
+                || wan_ip="-"
+            case "$wan_ip" in ''|*[!0-9.]*) wan_ip="-" ;; esac
+        fi
+    fi
+    case "$wan_up" in -1|0|1) : ;; *) wan_up=-1 ;; esac
     [ -n "$wan_ip" ] || wan_ip="-"
-    default_route=$("$IP_CMD" -4 route show default 2>/dev/null | head -n1)
+    route_output=$("$IP_CMD" -4 route show default 2>/dev/null)
+    route_rc=$?
+    route_has_output=$(printf '%s\n' "$route_output" | awk 'NF { print 1; exit }')
+    default_route=$(printf '%s\n' "$route_output" | head -n1)
+    if [ "$route_rc" -ne 0 ]; then
+        wan_route=-1
+    elif [ -z "$route_has_output" ]; then
+        wan_route=0
+    elif [ "${default_route%% *}" = default ]; then
+        wan_route=1
+    else
+        wan_route=-1
+    fi
+    [ "$wan_route" = "1" ] || default_route=""
     wan_capture_dev=""
     set -- $default_route
     while [ "$#" -gt 1 ]; do
         if [ "$1" = dev ]; then wan_capture_dev=$2; break; fi
         shift
     done
-    if [ -n "$default_route" ]; then
-        wan_route=1
-    fi
     # Gateway reachability is a layer-separation signal, never part of the
     # pub vote: when the break is beyond the ISP gateway the gateway still
     # answers, and counting it in pub_ok would hide exactly those outages.
@@ -2220,7 +2453,7 @@ network_snapshot_delta() {
                 old_wifi[key, 2] = $5
                 old_wifi[key, 3] = $6
                 old_wifi[key, 4] = $7
-                old_wifi[key, 5] = ($11 == "" ? "0" : $11)
+                old_wifi[key, 5] = (NF >= 11 && $11 == "complete")
                 seen_wifi[key] = 1
             } else if ($1 == "wifistation" && NF >= 5) {
                 key = $2 " " $3
@@ -2252,50 +2485,81 @@ network_snapshot_delta() {
                 if (d != 0) printf "delta\tfdb\t%s\t%s\t%s\t%.0f\n", $2, $3, $4, d
             } else if ($1 == "wifi" && NF >= 9 && seen_wifi[$2]) {
                 new_wifi[$2] = 1
-                split("tx_retries tx_failed rx_bytes tx_bytes", wn, " ")
-                current_sig = ($11 == "" ? "0" : $11)
-                if (($3 + 0) != (old_wifi[$2, 0] + 0) ||
-                    current_sig != old_wifi[$2, 5]) {
-                    printf "wifi-set\t%s\t%.0f\t%.0f\n", $2,
-                        old_wifi[$2, 0] + 0, $3 + 0
-                } else {
-                    for (i = 1; i <= 4; i++) {
-                        d = ($(i + 3) + 0) - (old_wifi[$2, i] + 0)
-                        if (d < 0)
-                            printf "wifi-counter-reset\t%s\t%s\n", $2, wn[i]
-                        else if (d > 0)
-                            printf "delta\twifi\t%s\t%s\t%.0f\n", $2, wn[i], d
-                    }
-                }
+                current_wifi[$2, 0] = $3
+                for (i = 1; i <= 4; i++) current_wifi[$2, i] = $(i + 3)
+                current_wifi[$2, 5] = (NF >= 11 && $11 == "complete")
+                current_wifi_seen[$2] = 1
             } else if ($1 == "wifistation" && NF >= 5) {
                 key = $2 " " $3
-                new_station[key] = 1
-                if (!(key in old_station)) {
-                    printf "station-join\t%s\t%s\n", $2, $3
-                } else {
-                    split(old_station[key], previous_station, " ")
-                    inactive_delta = ($4 + 0) - (previous_station[1] + 0)
-                    signal_delta = ($5 + 0) - (previous_station[2] + 0)
-                    if (inactive_delta < 0)
-                        printf "station-counter-reset\t%s\t%s\tinactive\n",
-                            $2, $3
-                    else if (inactive_delta > 0)
-                        printf "station-delta\t%s\t%s\tinactive\t%.0f\n",
-                            $2, $3, inactive_delta
-                    if (signal_delta != 0)
-                        printf "station-delta\t%s\t%s\tsignal\t%.0f\n",
-                            $2, $3, signal_delta
-                }
+                new_station[key] = $4 " " $5
+                seen_station[key] = 1
             }
         }
         END {
+            split("tx_retries tx_failed rx_bytes tx_bytes", wn, " ")
+            for (iface in current_wifi_seen) {
+                set_changed = (current_wifi[iface, 0] + 0) != (old_wifi[iface, 0] + 0)
+                for (key in old_station) {
+                    split(key, station_key, " ")
+                    if (station_key[1] == iface && !(key in new_station))
+                        set_changed = 1
+                }
+                for (key in new_station) {
+                    split(key, station_key, " ")
+                    if (station_key[1] == iface && !(key in old_station))
+                        set_changed = 1
+                }
+                if (old_wifi[iface, 5] && current_wifi[iface, 5] && set_changed) {
+                    printf "wifi-set\t%s\t%.0f\t%.0f\n", iface,
+                        old_wifi[iface, 0] + 0, current_wifi[iface, 0] + 0
+                } else if (old_wifi[iface, 5] && current_wifi[iface, 5]) {
+                    for (i = 1; i <= 4; i++) {
+                        d = (current_wifi[iface, i] + 0) -
+                            (old_wifi[iface, i] + 0)
+                        if (d < 0)
+                            printf "wifi-counter-reset\t%s\t%s\n", iface, wn[i]
+                        else if (d > 0)
+                            printf "delta\twifi\t%s\t%s\t%.0f\n", iface, wn[i], d
+                    }
+                    for (key in seen_station) {
+                        split(key, station_key, " ")
+                        if (station_key[1] != iface || !(key in old_station))
+                            continue
+                        split(old_station[key], previous_station, " ")
+                        split(new_station[key], current_station, " ")
+                        inactive_delta = (current_station[1] + 0) -
+                            (previous_station[1] + 0)
+                        signal_delta = (current_station[2] + 0) -
+                            (previous_station[2] + 0)
+                        if (inactive_delta < 0)
+                            printf "station-counter-reset\t%s\t%s\tinactive\n",
+                                station_key[1], station_key[2]
+                        else if (inactive_delta > 0)
+                            printf "station-delta\t%s\t%s\tinactive\t%.0f\n",
+                                station_key[1], station_key[2], inactive_delta
+                        if (signal_delta != 0)
+                            printf "station-delta\t%s\t%s\tsignal\t%.0f\n",
+                                station_key[1], station_key[2], signal_delta
+                    }
+                }
+            }
+            for (key in seen_station) {
+                split(key, station_key, " ")
+                if (old_wifi[station_key[1], 5] &&
+                    current_wifi[station_key[1], 5] &&
+                    !(key in old_station)) {
+                    printf "station-join\t%s\t%s\n", station_key[1], station_key[2]
+                }
+            }
             for (key in old_station) {
                 if (key in new_station) continue
                 split(key, station_key, " ")
                 # An unreadable station list is missing evidence, not an empty
                 # station set. Only report departures for interfaces whose
                 # current numeric aggregate was actually collected.
-                if (!(station_key[1] in new_wifi)) continue
+                if (!(station_key[1] in new_wifi) ||
+                    !old_wifi[station_key[1], 5] ||
+                    !current_wifi[station_key[1], 5]) continue
                 printf "station-leave\t%s\t%s\n",
                     station_key[1], station_key[2]
             }
@@ -2467,7 +2731,7 @@ network_snapshot_take() {
                         stations = 0; retries = 0; failed = 0
                         rx_bytes = 0; tx_bytes = 0
                         signal_sum = 0; signal_n = 0; signal_min = 0
-                        inactive_max = 0
+                        inactive_max = 0; complete = 1
                     }
                     function hex_value(c) {
                         c = tolower(c)
@@ -2475,6 +2739,8 @@ network_snapshot_take() {
                     }
                     $1 == "Station" {
                         current = $2
+                        if (tolower($2) !~ /^([[:xdigit:]][[:xdigit:]]:){5}[[:xdigit:]][[:xdigit:]]$/)
+                            complete = 0
                         stations++
                         station_order[stations] = current
                         station_inactive[current] = 0
@@ -2496,16 +2762,16 @@ network_snapshot_take() {
                     }
                     END {
                         signal_avg = signal_n > 0 ? signal_sum / signal_n : 0
-                        signature = 0
                         for (i = 1; i <= stations; i++) {
                             mac = station_order[i]
                             printf "wifistation\t%s\t%s\t%.0f\t%.0f\n",
                                 ifname, tolower(mac),
                                 station_inactive[mac], station_signal[mac]
                         }
-                        printf "wifi\t%s\t%d\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t%d\t%d\n",
+                        printf "wifi\t%s\t%d\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t%d\t%s\n",
                             ifname, stations, retries, failed, rx_bytes, tx_bytes,
-                            signal_avg, signal_min, inactive_max, signature
+                            signal_avg, signal_min, inactive_max,
+                            (complete ? "complete" : "incomplete")
                     }
                 ' "$net_snap_cmd_tmp" 2>/dev/null
             else
@@ -2535,6 +2801,9 @@ activity_snapshot_take() {
     activity_now_mono=$(now_mono)
     activity_now=$(awk -v value="$activity_now_mono" 'BEGIN { printf "%.0f", value }')
     activity_device_snapshot_take "$activity_now_mono" "$activity_now"
+    activity_lease_capture_snapshot || :
+    activity_lease_snapshot_take "$activity_now_mono"
+    activity_wifi_snapshot_take "$activity_now_mono"
     activity_source_available=1
     if [ ! -r "$ACTIVITY_SOURCE" ]; then
         : > "$SPOOL/activity.missing"
@@ -2585,13 +2854,24 @@ EOF
         rm -f "$SPOOL/activity.stale"
     fi
     activity_last_seq=0
+    activity_previous_online=""
     if [ -s "$activity_file" ]; then
-        activity_last_seq=$(tail -n 1 "$activity_file" | awk -F '\t' 'NF == 10 { print $10 }')
+        activity_cursor=$(tail -n 1 "$activity_file" | awk -F '\t' '
+            NF == 10 && $5 ~ /^[0-9]+$/ && $10 ~ /^[0-9]+$/ {
+                print $5 "\t" $10
+            }')
+        IFS="$(printf '\t')" read -r activity_previous_online activity_last_seq <<EOF
+$activity_cursor
+EOF
         case "$activity_last_seq" in ''|*[!0-9]*) activity_last_seq=0 ;; esac
     fi
     activity_rows=$(awk -F '\t' -v last_seq="$activity_last_seq" \
+        -v previous_online="$activity_previous_online" \
         -v event_started_mono="$event_started_mono" \
         -v recovery_started_mono="${state_since_mono:-0}" -v state="$state" '
+        BEGIN {
+            if (previous_online ~ /^[0-9]+$/) have_previous = 1
+        }
         NF == 7 && $1 ~ /^[0-9]+([.][0-9]+)?$/ \
             && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ \
             && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ \
@@ -2649,6 +2929,468 @@ EOF
             }
     fi
     return 0
+}
+
+activity_lease_snapshot_take() {
+    activity_lease_now="$1"
+    activity_lease_file="$SPOOL/activity-leases.tsv"
+    [ -d "$SPOOL" ] || return 0
+    if [ -e "$SPOOL/activity-leases.capture.missing" ]; then
+        printf '1\n' > "$SPOOL/activity-leases.missing"
+    else
+        activity_lease_capture_state=$(cat "$SPOOL/activity-leases.capture" 2>/dev/null)
+        case "$activity_lease_capture_state" in
+            configured)
+                ;;
+            absent|unavailable|conflict|unknown|'')
+                printf '1\n' > "$SPOOL/activity-leases.missing"
+                ;;
+            *)
+                printf '1\n' > "$SPOOL/activity-leases.missing"
+                printf '1\n' > "$SPOOL/activity-leases.truncated"
+                ;;
+        esac
+    fi
+    for activity_lease_flag in missing truncated; do
+        if [ -r "$ACTIVITY_LEASE_SOURCE.$activity_lease_flag" ]; then
+            activity_lease_loss=$(cat "$ACTIVITY_LEASE_SOURCE.$activity_lease_flag")
+            if awk -v loss="$activity_lease_loss" -v now="$activity_lease_now" \
+                -v started="$event_started_mono" 'BEGIN {
+                    exit !(loss ~ /^[0-9]+([.][0-9]+)?$/ && loss >= started-600 && loss <= now)
+                }'; then
+                printf '1\n' > "$SPOOL/activity-leases.$activity_lease_flag"
+            fi
+        fi
+    done
+    # Absence is normal for old installs or a boot with no DHCP notifications.
+    [ -r "$ACTIVITY_LEASE_SOURCE" ] || return 0
+    activity_lease_input="$activity_lease_file.input"
+    head -n 129 "$ACTIVITY_LEASE_SOURCE" > "$activity_lease_input" || {
+        printf '1\n' > "$SPOOL/activity-leases.missing"
+        rm -f "$activity_lease_input"
+        return 1
+    }
+    if [ ! -f "$activity_lease_file" ]; then
+        (umask 077; : > "$activity_lease_file") || {
+            printf '1\n' > "$SPOOL/activity-leases.missing"
+            rm -f "$activity_lease_input"
+            return 1
+        }
+    fi
+    awk -F '\t' -v now="$activity_lease_now" -v started="$event_started_mono" \
+        -v recovery="${state_since_mono:-0}" -v state="$state" \
+        -v marker="$SPOOL/activity-leases.truncated" '
+        function ipv4(value, parts, i) {
+            if (split(value, parts, ".") != 4) return 0
+            for (i=1; i<=4; i++)
+                if (parts[i] !~ /^[0-9]+$/ || length(parts[i])>3 || parts[i]+0>255) return 0
+            return 1
+        }
+        function valid_mac(value, parts, i) {
+            if (length(value)!=17 || split(value, parts, ":")!=6) return 0
+            for (i=1; i<=6; i++)
+                if (parts[i] !~ /^[[:xdigit:]][[:xdigit:]]$/) return 0
+            return 1
+        }
+        FILENAME == ARGV[1] {
+            if (NF != 13 || $1 != "lease" || $2 != "1" ||
+                $11 !~ /^[0-9a-fA-F-]+$/ || $12 !~ /^[0-9]+$/ ||
+                $13 !~ /^(pre|during|recovering)$/) {
+                print "1" > marker
+                next
+            }
+            old_boots[$11]=1
+            if ($12+0 > old_max[$11]) old_max[$11]=$12+0
+            old_rows[++old_count]=$0
+            next
+        }
+        FILENAME == ARGV[2] && FNR == 1 {
+            if (NF != 4 || $1 != "queue" || $2 != "1" ||
+                $3 !~ /^[0-9a-fA-F-]+$/ || $4 !~ /^[0-9]+$/) {
+                print "1" > marker
+                invalid_queue=1
+                next
+            }
+            boot=$3
+            cursor=old_max[boot]+0
+            next
+        }
+        FILENAME == ARGV[2] && $1 == "queue" {
+            print "1" > marker
+            invalid_queue=1
+            next
+        }
+        {
+            if (invalid_queue) next
+            if (NF!=12 || $1!="lease" || $2!="1" || $11 != boot ||
+                $12 !~ /^[0-9]+$/ ||
+                $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
+                $5 !~ /^(add|old|del)$/ || !ipv4($6) || !valid_mac(tolower($7)) ||
+                length($8)>64 || $8 !~ /^[[:print:]]+$/ || index($8, "\"") || index($8, "\\") ||
+                ($9!="-" && !ipv4($9)) || ($10!="-" && !valid_mac(tolower($10)))) {
+                print "1" > marker; next
+            }
+            if ($3+0 < started-600 || $3+0 > now) next
+            if ($12+0 <= cursor) next
+            offset=sprintf("%.0f", ($3-started)*1000)
+            phase=$3+0 < started ? "pre" : "during"
+            if (state=="recovering" && $3+0 >= recovery && $3+0 >= started) phase="recovering"
+            new_rows[++new_count]="lease" FS "1" FS offset FS $4 FS $5 FS $6 FS \
+                tolower($7) FS $8 FS $9 FS tolower($10) FS boot FS $12 FS phase
+            cursor=$12+0
+        }
+        END {
+            for (i=1; i<=old_count; i++) rows[++count]=old_rows[i]
+            for (i=1; i<=new_count; i++) rows[++count]=new_rows[i]
+            if (count>128) print "1" > marker
+            first=count>128 ? count-127 : 1
+            for (i=first; i<=count; i++) print rows[i]
+        }
+    ' "$activity_lease_file" "$activity_lease_input" > "$activity_lease_file.tmp" \
+        && chmod 600 "$activity_lease_file.tmp" \
+        && mv "$activity_lease_file.tmp" "$activity_lease_file" \
+        || {
+            printf '1\n' > "$SPOOL/activity-leases.missing"
+            rm -f "$activity_lease_input" "$activity_lease_file.tmp"
+            return 1
+        }
+    rm -f "$activity_lease_input"
+}
+
+activity_lease_capture_snapshot() {
+    if ! activity_lease_config=$("$UCI_CMD" -q show dhcp 2>/dev/null); then
+        activity_lease_capture_state="unknown"
+    else
+        activity_lease_capture_state=$(printf '%s\n' "$activity_lease_config" |
+            awk -F= -v identity="/usr/bin/devmon-identity.sh" '
+                $1 ~ /\.dhcpscript$/ {
+                    value = substr($0, index($0, "=") + 1)
+                    if (value ~ /^'\''.*'\''$/) value = substr(value, 2, length(value) - 2)
+                    if (value == "") next
+                    if (value == identity) devmon = 1
+                    else other = 1
+                }
+                END {
+                    if (other) print "conflict"
+                    else if (devmon) print "configured"
+                    else print "absent"
+                }
+            ')
+    fi
+    unset activity_lease_config
+    activity_lease_capture_tmp="$SPOOL/activity-leases.capture.tmp.$$"
+    if ! printf '%s\n' "$activity_lease_capture_state" \
+        > "$activity_lease_capture_tmp" \
+        || ! chmod 600 "$activity_lease_capture_tmp" \
+        || ! mv "$activity_lease_capture_tmp" "$SPOOL/activity-leases.capture"; then
+        rm -f "$activity_lease_capture_tmp"
+        : > "$SPOOL/activity-leases.capture.missing"
+        return 1
+    fi
+}
+
+activity_wifi_snapshot_take() {
+    activity_wifi_now="$1"
+    activity_wifi_file="$SPOOL/activity-wifi.tsv"
+    activity_wifi_cursor_file="$SPOOL/activity-wifi.cursor"
+    [ -d "$SPOOL" ] || return 0
+    [ -r "$ACTIVITY_WIFI_SOURCE" ] || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        return 0
+    }
+    activity_wifi_input="$activity_wifi_file.input"
+    activity_wifi_old="$activity_wifi_file.old"
+    head -n 1301 "$ACTIVITY_WIFI_SOURCE" > "$activity_wifi_input" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input"
+        return 0
+    }
+    if [ -e "$ACTIVITY_WIFI_SOURCE.missing" ] \
+        || [ -e "$ACTIVITY_WIFI_SOURCE.truncated" ]; then
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+    fi
+    if [ -f "$activity_wifi_file" ]; then
+        cp "$activity_wifi_file" "$activity_wifi_old" 2>/dev/null || {
+            : > "$SPOOL/activity-wifi.missing"
+            : > "$SPOOL/activity-wifi.gap"
+            rm -f "$activity_wifi_input" "$activity_wifi_old"
+            return 0
+        }
+    else
+        (umask 077; : > "$activity_wifi_old") || {
+            : > "$SPOOL/activity-wifi.missing"
+            : > "$SPOOL/activity-wifi.gap"
+            rm -f "$activity_wifi_input" "$activity_wifi_old"
+            return 0
+        }
+    fi
+    activity_wifi_cursor=$(cat "$activity_wifi_cursor_file" 2>/dev/null || :)
+    if [ -n "$activity_wifi_cursor" ]; then
+        case "$activity_wifi_cursor" in
+            *[!0-9.]*|*.*.*|.)
+                : > "$SPOOL/activity-wifi.missing"
+                : > "$SPOOL/activity-wifi.gap"
+                rm -f "$activity_wifi_input" "$activity_wifi_old"
+                return 0
+                ;;
+        esac
+    else
+        activity_wifi_cursor=0
+    fi
+    activity_wifi_gap=0
+    [ -e "$SPOOL/activity-wifi.gap" ] && activity_wifi_gap=1
+    activity_wifi_gap_tmp="$activity_wifi_file.gap.$$"
+    activity_wifi_cursor_tmp="$activity_wifi_cursor_file.tmp.$$"
+    (umask 077; : > "$activity_wifi_cursor_tmp") || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp"
+        return 0
+    }
+    awk -F '\t' -v now="$activity_wifi_now" -v started="$event_started_mono" \
+        -v cursor="$activity_wifi_cursor" \
+        -v recovery="${state_since_mono:-0}" -v state="$state" \
+        -v gap="$activity_wifi_gap" \
+        -v gap_out="$activity_wifi_gap_tmp" \
+        -v marker="$SPOOL/activity-wifi.truncated" \
+        -v cursor_out="$activity_wifi_cursor_tmp" '
+        function valid_mac(value, parts, i) {
+            if (length(value) != 17 || split(value, parts, ":") != 6) return 0
+            for (i=1; i<=6; i++)
+                if (parts[i] !~ /^[[:xdigit:]][[:xdigit:]]$/) return 0
+            return 1
+        }
+        function mark_truncated() {
+            print "1" > marker
+        }
+        function finish_sample(    i, phase) {
+            if (!have_sample) return
+            if (source_dropped != 0) gap=1
+            if (!sample_valid || station_count != expected_stations) {
+                mark_truncated()
+                if (sample_mono > cursor) gap=1
+                have_sample=0
+                return
+            }
+            if (sample_mono <= now && sample_mono > newest)
+                newest=sample_mono
+            if (sample_mono > cursor && sample_mono >= started-600 &&
+                sample_mono <= now) {
+                phase=sample_mono < started ? "pre" : "during"
+                if (state == "recovering" && recovery > 0 &&
+                    sample_mono >= started && sample_mono >= recovery)
+                    phase="recovering"
+                printf "sample\t1\t%.0f\t%s\t%s\t%d\t%d\n",
+                    (sample_mono-started)*1000, sample_epoch, phase,
+                    station_count, gap
+                for (i=1; i<=station_count; i++)
+                    printf "station\t1\t%.0f\t%s\t%s\t%s\t%s\t%s\n",
+                        (sample_mono-started)*1000, sample_epoch, phase,
+                        station_if[i], station_mac[i], station_inactive[i]
+                gap=0
+            }
+            have_sample=0
+        }
+        FILENAME == ARGV[1] {
+            if ($1 == "sample") {
+                finish_sample()
+                if (NF != 7 || $2 != "1" ||
+                    $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
+                    $5 != "1" || $6 !~ /^[0-9]+$/ || $6+0 > 64 ||
+                    ($7 != "0" && $7 != "1")) {
+                    mark_truncated()
+                    gap=1
+                    next
+                }
+                sample_mono=$3+0
+                sample_epoch=$4
+                expected_stations=$6+0
+                source_dropped=$7+0
+                station_count=0
+                sample_valid=1
+                delete station_seen
+                if (previous_sample_mono != "" &&
+                    sample_mono < previous_sample_mono) {
+                    sample_valid=0
+                    mark_truncated()
+                    gap=1
+                }
+                previous_sample_mono=sample_mono
+                have_sample=1
+                next
+            }
+            if (!have_sample || $1 != "station" || NF != 7 ||
+                $2 != "1" ||
+                $3 !~ /^[0-9]+([.][0-9]+)?$/ || $4 !~ /^[0-9]+$/ ||
+                ($3+0) != sample_mono || $4 != sample_epoch ||
+                length($5) > 32 || $5 !~ /^[a-zA-Z0-9.@_-]+$/ ||
+                !valid_mac(tolower($6)) || $7 !~ /^[0-9]+$/ ||
+                $7+0 > 86400000 || station_count >= 64 ||
+                station_seen[$5 SUBSEP tolower($6)]++) {
+                mark_truncated()
+                sample_valid=0
+                gap=1
+                next
+            }
+            station_count++
+            station_if[station_count]=$5
+            station_mac[station_count]=tolower($6)
+            station_inactive[station_count]=$7
+            next
+        }
+        END {
+            finish_sample()
+            if (newest > cursor) printf "%.3f\n", newest > cursor_out
+            print gap > gap_out
+        }
+    ' "$activity_wifi_input" > "$activity_wifi_file.tmp.new" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_file.tmp.append" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    activity_wifi_rows="$activity_wifi_file.tmp.append"
+    cat "$activity_wifi_old" "$activity_wifi_file.tmp.new" > "$activity_wifi_rows" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_rows" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    awk -F '\t' -v marker="$SPOOL/activity-wifi.truncated" '
+        function valid_mac(value, parts, i) {
+            if (length(value) != 17 || split(value, parts, ":") != 6) return 0
+            for (i=1; i<=6; i++)
+                if (parts[i] !~ /^[[:xdigit:]][[:xdigit:]]$/) return 0
+            return 1
+        }
+        function mark_truncated() { print "1" > marker }
+        function finish_group(    i, key) {
+            if (!have_group) return
+            if (group_valid && station_count == expected_count &&
+                station_count <= 64) {
+                group_count++
+                headers[group_count]=group_header
+                counts[group_count]=station_count
+                for (i=1; i<=station_count; i++) {
+                    key=group_count SUBSEP i
+                    stations[key]=group_station[i]
+                }
+            } else {
+                mark_truncated()
+            }
+            have_group=0
+        }
+        $1 == "sample" {
+            finish_group()
+            if (NF != 7 || $2 != "1" || $3 !~ /^-?[0-9]+$/ ||
+                $4 !~ /^[0-9]+$/ ||
+                length($5) > 10 ||
+                ($5 != "pre" && $5 != "during" && $5 != "recovering") ||
+                $6 !~ /^[0-9]+$/ || $6+0 > 64 ||
+                ($7 != "0" && $7 != "1")) {
+                mark_truncated()
+                next
+            }
+            group_header=$0
+            group_offset=$3
+            group_epoch=$4
+            group_phase=$5
+            expected_count=$6+0
+            group_valid=1
+            station_count=0
+            have_group=1
+            next
+        }
+        {
+            if (!have_group || $1 != "station" || NF != 8 ||
+                $2 != "1" || $3 != group_offset || $4 != group_epoch ||
+                $5 != group_phase || $6 !~ /^[a-zA-Z0-9.@_-]+$/ ||
+                length($6) > 32 || !valid_mac(tolower($7)) || $7 == "-" ||
+                $8 !~ /^[0-9]+$/ || $8+0 > 86400000 ||
+                station_count >= 64) {
+                mark_truncated()
+                group_valid=0
+                next
+            }
+            station_count++
+            group_station[station_count]=$0
+            next
+        }
+        END {
+            finish_group()
+            selected_groups=0
+            selected_stations=0
+            stopped=0
+            for (group=group_count; group>=1; group--) {
+                if (stopped) continue
+                if (selected_groups >= 256 ||
+                    selected_stations + counts[group] > 256) {
+                    mark_truncated()
+                    stopped=1
+                    continue
+                }
+                keep[group]=1
+                selected_groups++
+                selected_stations+=counts[group]
+            }
+            for (group=1; group<=group_count; group++) {
+                if (!keep[group]) continue
+                print headers[group]
+                for (i=1; i<=counts[group]; i++)
+                    print stations[group SUBSEP i]
+            }
+        }
+    ' "$activity_wifi_rows" > "$activity_wifi_file.tmp" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_rows" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    chmod 600 "$activity_wifi_file.tmp" \
+        && mv "$activity_wifi_file.tmp" "$activity_wifi_file" || {
+        : > "$SPOOL/activity-wifi.missing"
+        : > "$SPOOL/activity-wifi.gap"
+        rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+            "$activity_wifi_gap_tmp" "$activity_wifi_file.tmp.new" "$activity_wifi_file.tmp.append" \
+            "$activity_wifi_file.tmp"
+        return 0
+    }
+    if [ -s "$activity_wifi_cursor_tmp" ]; then
+        chmod 600 "$activity_wifi_cursor_tmp" \
+            && mv "$activity_wifi_cursor_tmp" "$activity_wifi_cursor_file" || {
+            : > "$SPOOL/activity-wifi.missing"
+            : > "$SPOOL/activity-wifi.gap"
+            activity_wifi_rollback="$activity_wifi_file.rollback.$$"
+            if cp "$activity_wifi_old" "$activity_wifi_rollback" 2>/dev/null \
+                && mv "$activity_wifi_rollback" "$activity_wifi_file" 2>/dev/null; then
+                :
+            else
+                rm -f "$activity_wifi_rollback"
+            fi
+            rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_cursor_tmp" \
+                "$activity_wifi_file.tmp.new" "$activity_wifi_rows" \
+                "$activity_wifi_file.tmp"
+            return 0
+        }
+    else
+        rm -f "$activity_wifi_cursor_tmp"
+    fi
+    if [ "$(cat "$activity_wifi_gap_tmp" 2>/dev/null)" = "1" ]; then
+        : > "$SPOOL/activity-wifi.gap"
+    else
+        rm -f "$SPOOL/activity-wifi.gap"
+    fi
+    rm -f "$activity_wifi_input" "$activity_wifi_old" "$activity_wifi_file.tmp.new" \
+        "$activity_wifi_rows" "$activity_wifi_file.tmp" "$activity_wifi_gap_tmp"
 }
 
 activity_device_snapshot_take() {
@@ -2817,7 +3559,35 @@ activity_device_snapshot_take() {
     fi
 }
 
+activity_phase_record() {
+    [ -n "$active_event" ] || return 1
+    phase_mono=$1
+    phase_name=$2
+    case "$phase_mono" in
+        ''|*[!0-9.]*|*.*.*) return 1 ;;
+    esac
+    case "$phase_name" in during|recovering) : ;; *) return 1 ;; esac
+    last_phase_mono=$(tail -n 1 "$SPOOL/activity-phases.tsv" 2>/dev/null | cut -f1)
+    case "$last_phase_mono" in
+        ''|*[!0-9.]*|*.*.*) return 1 ;;
+    esac
+    if ! awk -v previous="$last_phase_mono" -v candidate="$phase_mono" \
+        'BEGIN { exit !(candidate + 0 > previous + 0) }'; then
+        return 1
+    fi
+    if ! {
+        printf '%s\t%s\n' "$phase_mono" "$phase_name" >> "$SPOOL/activity-phases.tsv" \
+            && chmod 600 "$SPOOL/activity-phases.tsv"
+    } 2>/dev/null; then
+        : > "$SPOOL/activity-phase-history.missing"
+        degr_add "activity-phase-history-write-failed"
+        echo 'devmon-watch: failed to record or protect activity phase history' >&2
+        return 1
+    fi
+}
+
 event_start() {
+    [ -z "$active_event" ] || return 1
     active_event=$(event_id_new)
     event_started_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     event_started_mono=$(now_mono)
@@ -2841,16 +3611,27 @@ event_start() {
     : > "$SPOOL/probe-http.tsv"
     : > "$SPOOL/activity.tsv"
     : > "$SPOOL/activity-devices.tsv"
+    rm -f "$SPOOL/activity-leases.tsv" "$SPOOL/activity-leases.missing" \
+        "$SPOOL/activity-leases.truncated" "$SPOOL/activity-leases.capture" \
+        "$SPOOL/activity-leases.capture.missing"
+    rm -f "$SPOOL/activity-wifi.tsv" "$SPOOL/activity-wifi.missing" \
+        "$SPOOL/activity-wifi.truncated" "$SPOOL/activity-wifi.cursor" \
+        "$SPOOL/activity-wifi.cursor.tmp" "$SPOOL/activity-wifi.gap"
     rm -f "$SPOOL/probes.truncated" "$SPOOL/probes.closed" \
+        "$SPOOL/probe-dns.pending" \
         "$SPOOL/activity.missing" "$SPOOL/activity.stale" "$SPOOL/activity.truncated" \
         "$SPOOL/activity-devices.missing" "$SPOOL/activity-devices.stale" \
-        "$SPOOL/activity-devices.truncated"
-    # Keep the one-time healthy baseline as the first rows, then append this
-    # event's start/during/recovering probes. If the router booted into an
-    # outage, there is no baseline and the event honestly says so.
-    if [ -s "$WDIR/upstream.baseline.tsv" ]; then
-        cp "$WDIR/upstream.baseline.tsv" "$SPOOL/upstream.tsv" 2>/dev/null
+        "$SPOOL/activity-devices.truncated" "$SPOOL/activity-phases.tsv" \
+        "$SPOOL/activity-phase-history.missing"
+    # Keep only a recent healthy comparison before this event. A baseline from
+    # an earlier normal period must not be presented as the pre-event path.
+    if [ "$upstream_baseline_ready" = "1" ] && upstream_baseline_is_fresh \
+        && cp "$WDIR/upstream.baseline.tsv" "$SPOOL/upstream.tsv.tmp.$$" 2>/dev/null \
+        && mv "$SPOOL/upstream.tsv.tmp.$$" "$SPOOL/upstream.tsv" 2>/dev/null; then
+        :
     else
+        rm -f "$SPOOL/upstream.tsv.tmp.$$"
+        upstream_baseline_ready=0
         : > "$SPOOL/upstream.tsv"
     fi
     {
@@ -2865,6 +3646,16 @@ event_start() {
             "$probe_interval" "$confirm_fail" "$recover_ok_n" "$tail_seconds"
     } > "$SPOOL/event.meta"
     chmod 600 "$SPOOL/event.meta" 2>/dev/null || :
+    if [ -s "$WDIR/probe-dns.pending" ] \
+        && ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
+        : > "$SPOOL/probes.truncated"
+    fi
+    if ! printf '%s\tduring\n' "$event_started_mono" > "$SPOOL/activity-phases.tsv" \
+        || ! chmod 600 "$SPOOL/activity-phases.tsv" 2>/dev/null; then
+        : > "$SPOOL/activity-phase-history.missing"
+        degr_add "activity-phase-history-write-failed"
+        echo 'devmon-watch: failed to initialize activity phase history' >&2
+    fi
     if [ "$probe_event_lock" = 1 ]; then
         for probe_ring_file in "$WDIR/probe-dns.ring.tsv" "$WDIR/probe-http.ring.tsv"; do
             [ -f "$probe_ring_file" ] || continue
@@ -2923,11 +3714,23 @@ event_final_bytes() {
     [ -f "$SPOOL/activity-devices.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-devices.missing")))
     [ -f "$SPOOL/activity-devices.stale" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-devices.stale")))
     [ -f "$SPOOL/activity-devices.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-devices.truncated")))
+    [ -f "$SPOOL/activity-leases.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.tsv")))
+    [ -f "$SPOOL/activity-leases.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.missing")))
+    [ -f "$SPOOL/activity-leases.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.truncated")))
+    [ -f "$SPOOL/activity-leases.capture" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.capture")))
+    [ -f "$SPOOL/activity-leases.capture.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-leases.capture.missing")))
+    [ -f "$SPOOL/activity-wifi.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.tsv")))
+    [ -f "$SPOOL/activity-wifi.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.missing")))
+    [ -f "$SPOOL/activity-wifi.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.truncated")))
+    [ -f "$SPOOL/activity-wifi.gap" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-wifi.gap")))
     [ -f "$SPOOL/probes.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/probes.truncated")))
     [ -f "$SPOOL/activity.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.tsv")))
     [ -f "$SPOOL/activity.missing" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.missing")))
     [ -f "$SPOOL/activity.stale" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.stale")))
     [ -f "$SPOOL/activity.truncated" ] && sz=$((sz + $(wc -c < "$SPOOL/activity.truncated")))
+    [ -f "$SPOOL/activity-phases.tsv" ] && sz=$((sz + $(wc -c < "$SPOOL/activity-phases.tsv")))
+    [ -f "$SPOOL/activity-phase-history.missing" ] \
+        && sz=$((sz + $(wc -c < "$SPOOL/activity-phase-history.missing")))
     [ -f "$SPOOL/event.meta" ] && sz=$((sz + $(wc -c < "$SPOOL/event.meta")))
     for final_file in "$SPOOL"/snapshots/*; do
         [ -f "$final_file" ] && sz=$((sz + $(wc -c < "$final_file")))
@@ -2943,6 +3746,7 @@ event_close() {
         wait_child_exit "$wan_capture_pid" || :
         wan_capture_pid=""
     fi
+    [ "${2:-}" = "tick-complete" ] || activity_snapshot_take
     # A window that only ever saw partial probe failures is a partial degrade,
     # not a full false alarm; the UI explains both labels explicitly.
     close_state="$1"
@@ -2951,13 +3755,106 @@ event_close() {
         case "$partial_rounds" in ''|*[!0-9]*) partial_rounds=0 ;; esac
         [ "$partial_rounds" -gt 0 ] && close_state="degraded"
     fi
-    probe_lock_acquire || {
+    if [ "$close_state" = interrupted ] || [ "${3:-}" = nonblocking ]; then
+        probe_lock_acquire nonblocking
+    else
+        probe_lock_acquire
+    fi || {
         degr_add "probe-record-lock-timeout"
-        return 0
+        return 1
     }
-    : > "$SPOOL/probes.closed"
+    if [ "${watch_worker_stop_failed:-0}" = 1 ]; then
+        probe_lock_release
+        echo 'devmon-watch: worker stop timed out; active spool retained for retry' >&2
+        return 1
+    fi
+    if { [ -e "$SPOOL/probe-dns.pending" ] || [ -e "$WDIR/probe-dns.pending" ]; } \
+        && [ "$close_state" != interrupted ] && [ "${3:-}" != nonblocking ]; then
+        probe_lock_release
+        pending_dns_wait=0
+        pending_dns_limit=$((dns_timeout + 1))
+        closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+        running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+        while [ -n "$closed_dns_marker" ] \
+            && [ "$running_dns_marker" = "$closed_dns_marker" ] \
+            && [ "$pending_dns_wait" -lt "$pending_dns_limit" ]; do
+            sleep 1
+            pending_dns_wait=$((pending_dns_wait + 1))
+            closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+            running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+        done
+        probe_lock_acquire || {
+            degr_add "probe-record-lock-timeout"
+            return 1
+        }
+        closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+        running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+        if [ -n "$running_dns_marker" ] \
+            && [ "$running_dns_marker" != "$closed_dns_marker" ]; then
+            probe_lock_release
+            pending_dns_wait=0
+            continue
+        fi
+        if [ "${watch_worker_stop_failed:-0}" = 1 ]; then
+            probe_lock_release
+            echo 'devmon-watch: worker stop timed out; active spool retained for retry' >&2
+            return 1
+        fi
+    fi
+    if [ -n "$closed_dns_marker" ] || [ -n "$running_dns_marker" ]; then
+        pending_dns_seq=$closed_dns_marker
+        [ -n "$pending_dns_seq" ] || pending_dns_seq=$running_dns_marker
+        pending_dns_saved=0
+        case "$pending_dns_seq" in
+            ''|*[!0-9]*) : ;;
+            *)
+                if awk -F '\t' -v seq="$pending_dns_seq" \
+                    '$4 == "dns-local" && $16 == seq { found=1 } END { exit !found }' \
+                    "$SPOOL/probe-dns.tsv" 2>/dev/null; then
+                    pending_dns_saved=1
+                fi
+                ;;
+        esac
+        if [ "$pending_dns_saved" = 0 ] \
+            && ! : > "$SPOOL/probes.truncated"; then
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not record an interrupted DNS probe; evidence retained in spool' >&2
+            return 1
+        fi
+        if ! rm -f "$SPOOL/probe-dns.pending"; then
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not clear the interrupted DNS probe marker; evidence retained in spool' >&2
+            return 1
+        fi
+        rm -f "$WDIR/probe-dns.pending" || {
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not clear the interrupted DNS worker marker; evidence retained in spool' >&2
+            return 1
+        }
+    fi
+    existing_end_state=$(sed -n 's/^end_state=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    if [ -z "$existing_end_state" ]; then
+        event_meta_tmp="$SPOOL/event.meta.tmp.$$"
+        if ! { cat "$SPOOL/event.meta" &&
+            printf 'closed_utc=%s\nend_state=%s\nmarks=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$close_state" "$event_marks"
+        } > "$event_meta_tmp" || ! chmod 600 "$event_meta_tmp" \
+            || ! mv "$event_meta_tmp" "$SPOOL/event.meta"; then
+            rm -f "$event_meta_tmp"
+            probe_lock_release
+            degr_add "event-close-failed"
+            echo 'devmon-watch: could not close event metadata; evidence retained in spool' >&2
+            return 1
+        fi
+    fi
+    if ! : > "$SPOOL/probes.closed"; then
+        probe_lock_release
+        return 1
+    fi
     probe_lock_release
-    printf 'closed_utc=%s\nend_state=%s\nmarks=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$close_state" "$event_marks" >> "$SPOOL/event.meta"
+    event_persisted=0
     if [ "$CAP_LUA" = "1" ]; then
         budget_epoch=$(cat "$BUDGET_FILE" 2>/dev/null | cut -d' ' -f1)
         budget_bytes=$(cat "$BUDGET_FILE" 2>/dev/null | cut -d' ' -f2)
@@ -2996,8 +3893,9 @@ event_close() {
         if [ "$persist_ok" = "1" ]; then
             out="$EVDIR/$active_event.json"
             tmpout="$EVDIR/.$active_event.tmp"
-            if "$LUA_BIN" "$LUA_SCRIPT" export-event "$SPOOL" "$event_max" > "$tmpout" 2>>"$LOG_FILE" && [ -s "$tmpout" ]; then
-                mv "$tmpout" "$out"
+            if "$LUA_BIN" "$LUA_SCRIPT" export-event "$SPOOL" "$event_max" > "$tmpout" 2>>"$LOG_FILE" \
+                && [ -s "$tmpout" ] && mv "$tmpout" "$out"; then
+                event_persisted=1
                 chmod 600 "$out" 2>/dev/null
                 printf '%s %d\n' "$budget_epoch" $((budget_bytes + sz)) > "$BUDGET_FILE"
                 n_files=$(ls -1 "$EVDIR" 2>/dev/null | grep -c '\.json$')
@@ -3008,13 +3906,15 @@ event_close() {
                 done
             else
                 degr_add "export-failed"
-                mv "$SPOOL" "$OVERFLOW/$active_event" 2>/dev/null
             fi
-        else
-            mv "$SPOOL" "$OVERFLOW/$active_event" 2>/dev/null
         fi
-    else
-        mv "$SPOOL" "$OVERFLOW/$active_event" 2>/dev/null
+    fi
+    if [ "$event_persisted" = 0 ]; then
+        if [ -e "$OVERFLOW/$active_event" ] || ! mv "$SPOOL" "$OVERFLOW/$active_event"; then
+            degr_add "event-persist-failed"
+            echo 'devmon-watch: could not persist closed event; evidence retained in spool' >&2
+            return 1
+        fi
     fi
     # Hard caps: overflow dirs and processed mark files cannot grow forever.
     ov_max=$((event_max_count + 4))
@@ -3035,6 +3935,45 @@ event_close() {
     active_event=""
     event_layers=""
     event_marks=""
+}
+
+recover_unclosed_event() {
+    if [ ! -f "$SPOOL/event.meta" ]; then
+        rm -f "$WDIR/probe-dns.pending" || {
+            echo 'devmon-watch: could not clear a stale DNS probe marker' >&2
+            return 1
+        }
+        return 0
+    fi
+    recover_event_id=$(sed -n 's/^id=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    case "$recover_event_id" in
+        ''|*[!A-Za-z0-9-]*)
+            echo 'devmon-watch: invalid event id; evidence retained in spool' >&2
+            return 1
+            ;;
+    esac
+    recover_end_state=$(sed -n 's/^end_state=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    if [ -n "$recover_end_state" ] \
+        && { [ -s "$EVDIR/$recover_event_id.json" ] || [ -f "$OVERFLOW/$recover_event_id/event.meta" ]; }; then
+        rm -f "$WDIR/probe-dns.pending" || {
+            echo 'devmon-watch: could not clear a stale DNS probe marker' >&2
+            return 1
+        }
+        return 0
+    fi
+    active_event="$recover_event_id"
+    event_started_utc=$(sed -n 's/^started_utc=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    event_started_mono=$(sed -n 's/^started_mono=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    event_layers=$(sed -n 's/^layers=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    event_marks=$(sed -n 's/^marks=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
+    # Persist the recorded window before a new event can reuse this spool.
+    if ! event_close "${recover_end_state:-interrupted}" "tick-complete" nonblocking; then
+        return 1
+    fi
+    rm -f "$WDIR/probe-dns.pending" || {
+        echo 'devmon-watch: could not clear a recovered DNS probe marker' >&2
+        return 1
+    }
 }
 
 marks_process() {
@@ -3212,18 +4151,6 @@ printf '%s\n' "$$" > "$WDIR/watch.pid"
 dns_worker_pid=""; http_worker_pid=""
 DEVMON_WATCH_MAIN_PID=$$
 export DEVMON_WATCH_MAIN_PID
-[ "$dns_configured" = "1" ] || rm -f "$WDIR/dns.result" 2>/dev/null
-    [ "$CAP_NSLOOKUP" = "1" ] && [ "$dns_configured" = "1" ] \
-        && { dns_worker_loop & dns_worker_pid=$!; }
-if [ "$CAP_CURL" = "1" ]; then
-    # A restart can retain /tmp. Previous-generation results are not this
-    # worker's first observation, even if their timestamp is recent.
-    rm -f "$WDIR/http.result" "$WDIR/ip.result"
-    if [ "$http_configured" = "1" ] || [ "$ip_configured" = "1" ]; then
-        http_worker_loop & http_worker_pid=$!
-    fi
-fi
-trap 'portal_tmp_cleanup' EXIT
 
 finish_watch_workers() {
     # Poll before wait so shutdown remains bounded. An inherited shared lock
@@ -3248,9 +4175,32 @@ finish_watch_workers() {
             wait "$worker" 2>/dev/null || :
         fi
     done
+    if [ "$worker_failed" != 0 ]; then
+        echo 'devmon-watch: worker stop timed out; forcing remaining workers down' >&2
+        for worker in $dns_worker_pid $http_worker_pid $wan_capture_pid; do
+            kill -9 "$worker" 2>/dev/null || :
+        done
+        dns_worker_pid=""
+        http_worker_pid=""
+        wan_capture_pid=""
+    fi
     [ "$worker_failed" = 0 ] || echo 'devmon-watch: worker stop timed out' >&2
     return "$worker_failed"
 }
+
+recover_unclosed_event || exit 1
+[ "$dns_configured" = "1" ] || rm -f "$WDIR/dns.result" 2>/dev/null
+    [ "$CAP_NSLOOKUP" = "1" ] && [ "$dns_configured" = "1" ] \
+        && { dns_worker_loop & dns_worker_pid=$!; }
+if [ "$CAP_CURL" = "1" ]; then
+    # A restart can retain /tmp. Previous-generation results are not this
+    # worker's first observation, even if their timestamp is recent.
+    rm -f "$WDIR/http.result" "$WDIR/ip.result"
+    if [ "$http_configured" = "1" ] || [ "$ip_configured" = "1" ]; then
+        http_worker_loop & http_worker_pid=$!
+    fi
+fi
+trap 'portal_tmp_cleanup' EXIT
 
 round=0
 last_tick_mono=0
@@ -3320,7 +4270,13 @@ while [ "$watch_stopping" = 0 ]; do
     fingerprint_refresh
     clock_guard
 
-    [ "$wan_up" = "1" ] && [ "$wan_route" = "1" ] && wan_ok=1 || wan_ok=0
+    if [ "$wan_up" = "1" ] && [ "$wan_route" = "1" ]; then
+        wan_ok=1
+    elif [ "$wan_up" = "0" ] || [ "$wan_route" = "0" ]; then
+        wan_ok=0
+    else
+        wan_ok=-1
+    fi
 
     if [ "$pub_configured" != "1" ]; then
         pub_fails=0; pub_oks=0
@@ -3336,6 +4292,23 @@ while [ "$watch_stopping" = 0 ]; do
         && [ "$dns_age" -le "$probe_result_max_age" ] \
         && [ "$dns_upstream" -ne 3 ] && dns_known=1
     [ "$ip_configured" = "1" ] && [ "$ip_result_state" = "ready" ] && ip_known=1
+    # Keep live status counters and age visible, but do not copy an unmeasured
+    # or expired worker result into durable samples. The existing sentinel 3
+    # already means "not observed" to the event classifier.
+    sample_dns_local=$dns_local
+    sample_dns_upstream=$dns_upstream
+    sample_http_ok=$http_ok
+    sample_http_total=$http_total
+    sample_http_codes=$http_codes
+    if [ "$dns_known" != "1" ]; then
+        sample_dns_local=3
+        sample_dns_upstream=3
+    fi
+    if [ "$http_known" != "1" ]; then
+        sample_http_ok=0
+        sample_http_total=0
+        sample_http_codes="pending"
+    fi
     auth_observe
     if { [ "$http_known" = "1" ] && [ "$http_ok" -gt 0 ]; } \
         || { [ "$ip_known" = "1" ] && [ "$ip_ok" -gt 0 ]; }; then
@@ -3385,10 +4358,12 @@ while [ "$watch_stopping" = 0 ]; do
     else
         endpoint_fail_streak=0
     fi
-    if [ "$wan_ok" = "0" ]; then
+    if [ "$wan_ok" = "1" ]; then
+        wan_oks=$((wan_oks + 1)); wan_fails=0
+    elif [ "$wan_ok" = "0" ]; then
         wan_fails=$((wan_fails + 1)); wan_oks=0
     else
-        wan_oks=$((wan_oks + 1)); wan_fails=0
+        wan_fails=0; wan_oks=0
     fi
 
     # Manual "mark now" requests from the UI are handled inside the state
@@ -3423,6 +4398,9 @@ while [ "$watch_stopping" = 0 ]; do
     if [ "$http_policy_pending" = 1 ] || [ "$ip_policy_pending" = 1 ]; then auth_layer_name="policy"; fi
     [ "$auth_confirmed" = 1 ] && layers_now="${layers_now:+$layers_now+}$auth_layer_name"
 
+    event_close_pending=0
+    event_close_reason=""
+    event_close_phase=""
     case "$state" in
         unknown|normal)
             if [ -n "$layers_now" ]; then
@@ -3433,7 +4411,7 @@ while [ "$watch_stopping" = 0 ]; do
                 state="suspect"
                 state_since_mono=$(now_mono_int)
                 event_start "$auth_layer_name"
-            elif [ "$wan_fails" -ge 1 ]; then
+            elif [ "$wan_ok" = "0" ] && [ "$wan_fails" -ge 1 ]; then
                 state="suspect"
                 state_since_mono=$(now_mono_int)
                 event_start "wan"
@@ -3450,56 +4428,103 @@ while [ "$watch_stopping" = 0 ]; do
                 state_since_mono=$(now_mono_int)
                 event_layers="$layers_now"
             elif [ "$wan_oks" -ge "$recover_ok_n" ] && [ "$path_oks" -ge "$recover_ok_n" ]; then
-                event_close "false-alarm"
-                state="normal"
+                event_close_pending=1
+                event_close_reason="false-alarm"
+                event_close_phase="during"
             fi
             ;;
         outage)
             if [ "$path_oks" -ge "$recover_ok_n" ] && [ "$wan_oks" -ge "$recover_ok_n" ]; then
+                activity_phase_record "$(now_mono)" recovering || :
                 state="recovering"
-                state_since_mono=$(now_mono_int)
+                state_since_mono=$(now_mono)
             fi
             ;;
         recovering)
             # Do not bounce back to outage on an ICMP-only failure. The
             # business-layer consensus is what turned this into an event.
             if [ "$pub_biz_down" = "1" ] || [ "$wan_down_confirmed" = "1" ] || [ "$auth_confirmed" = 1 ]; then
+                activity_phase_record "$(now_mono)" during || :
                 state="outage"
             else
                 elapsed=$(awk -v a="$(now_mono)" -v b="$state_since_mono" 'BEGIN{printf "%d", a - b}')
                 if [ "$elapsed" -ge "$tail_seconds" ] && [ "$path_oks" -ge "$recover_ok_n" ]; then
                     [ -n "$active_event" ] && portal_probe_once "recovering"
                     [ -n "$active_event" ] && upstream_probe_once "recovering"
-                    event_close "recovered"
-                    state="normal"
+                    event_close_pending=1
+                    event_close_reason="recovered"
+                    event_close_phase="recovering"
                 fi
             fi
             ;;
     esac
 
-    # One startup baseline after every health layer agrees. This is the only
-    # upstream request in a normal steady state; the result is copied into the
-    # next evidence event so "node silent during outage" can be compared with
-    # "node was silent/alive at a recent healthy time".
+    # Refresh a complete healthy comparison when none exists or its monotonic
+    # age exceeds five minutes. A single TSV rename keeps metadata and rows
+    # synchronized, and failed captures leave any prior snapshot untouched.
+    if [ "$upstream_baseline_ready" = "1" ] && ! upstream_baseline_is_fresh; then
+        upstream_baseline_ready=0
+    fi
     if [ "$upstream_baseline_ready" = "0" ] && [ -z "$active_event" ] \
         && [ "$state" = "normal" ] && [ "$CAP_PING" = "1" ] \
         && [ "$pub_oks" -ge "$recover_ok_n" ] && [ "$wan_oks" -ge "$recover_ok_n" ] \
         && [ "$upstream_configured" = "1" ] \
         && [ "$dns_configured" = "1" ] && [ "$dns_upstream" -eq 0 ] \
         && [ "$http_path_ok" = "1" ]; then
-        # A service restart keeps /tmp across restarts; truncate first so a
-        # fixed/rounding-changed baseline cannot mix with the old one.
-        : > "$WDIR/upstream.baseline.tsv"
-        UPSTREAM_RECORD_FILE="$WDIR/upstream.baseline.tsv"
+        upstream_baseline_rows_tmp="$WDIR/upstream.baseline.rows.tmp.$$"
+        upstream_baseline_tmp="$WDIR/upstream.baseline.tsv.tmp.$$"
+        rm -f "$upstream_baseline_rows_tmp" "$upstream_baseline_tmp"
+        saved_upstream_ok=$upstream_ok
+        saved_upstream_total=$upstream_total
+        saved_upstream_elapsed=$upstream_elapsed
+        saved_upstream_state=$upstream_state
+        saved_upstream_detail=$upstream_detail
+        saved_last_upstream_probe_mono=$last_upstream_probe_mono
+        saved_upstream_expected_targets=$upstream_expected_targets
+        saved_upstream_expected_target_count=$upstream_expected_target_count
+        saved_upstream_expected_probe_total=$upstream_expected_probe_total
+        UPSTREAM_RECORD_FILE="$upstream_baseline_rows_tmp"
         upstream_probe_once "baseline"
         UPSTREAM_RECORD_FILE=""
-        upstream_baseline_ready=1
+        upstream_baseline_expected_count=$upstream_expected_target_count
+        if [ "$upstream_baseline_expected_count" -gt 0 ] \
+            && [ -s "$upstream_baseline_rows_tmp" ] \
+            && [ "$upstream_ok" -eq "$upstream_total" ] \
+            && [ "$upstream_total" -eq "$upstream_baseline_expected_count" ]; then
+            upstream_baseline_completed_mono=$(now_mono_int)
+            if {
+                printf 'meta\t\t%s\t%s\n' "$upstream_baseline_completed_mono" \
+                    "$upstream_baseline_expected_count"
+                cat "$upstream_baseline_rows_tmp"
+            } > "$upstream_baseline_tmp" 2>/dev/null \
+                && upstream_probe_capture_complete "$upstream_baseline_rows_tmp" \
+                    "$upstream_baseline_expected_count" "$upstream_expected_targets" \
+                    "$upstream_baseline_tmp" \
+                && mv "$upstream_baseline_tmp" "$WDIR/upstream.baseline.tsv" 2>/dev/null; then
+                upstream_baseline_ready=1
+            else
+                upstream_baseline_ready=0
+            fi
+        else
+            upstream_baseline_ready=0
+        fi
+        upstream_ok=$saved_upstream_ok
+        upstream_total=$saved_upstream_total
+        upstream_elapsed=$saved_upstream_elapsed
+        upstream_state=$saved_upstream_state
+        upstream_detail=$saved_upstream_detail
+        last_upstream_probe_mono=$saved_last_upstream_probe_mono
+        upstream_expected_targets=$saved_upstream_expected_targets
+        upstream_expected_target_count=$saved_upstream_expected_target_count
+        upstream_expected_probe_total=$saved_upstream_expected_probe_total
+        rm -f "$upstream_baseline_rows_tmp" "$upstream_baseline_tmp"
     fi
 
     if [ -n "$active_event" ]; then
         portal_age_now=$(awk -v now="$(now_mono)" -v last="$last_portal_probe_mono" \
             'BEGIN{if (last > 0) printf "%d", now-last; else printf "%d", 999999}')
-        if [ "$portal_age_now" -ge "$portal_recheck_seconds" ]; then
+        if [ "$portal_age_now" -ge "$portal_recheck_seconds" ] \
+            && [ "$event_close_pending" != "1" ]; then
             if [ "$state" = "recovering" ]; then
                 portal_probe_once "recovering"
                 upstream_probe_once "recovering"
@@ -3510,15 +4535,15 @@ while [ "$watch_stopping" = 0 ]; do
         fi
         line=$(printf '%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\t%d\t%s' \
             "$(now_mono)" "$(date +%s)" "$wan_up" "$wan_ip" "$pub_ok" "$pub_total" \
-            "$dns_local" "$dns_upstream" "$http_ok" "$http_total" \
+            "$sample_dns_local" "$sample_dns_upstream" "$sample_http_ok" "$sample_http_total" \
             "$ct_cur" "$ct_max" "$st_drop" "$st_early" "$st_insf" "$load" "$mem_avail" "event" \
             "${dns_elapsed:-0}" "${http_elapsed:-0}" "${pub_rtt_ms:-0}" \
-            "$wan_route" "$gw_ip" "${gw_ping:--1}" "$http_codes")
+            "$wan_route" "$gw_ip" "${gw_ping:--1}" "$sample_http_codes")
         line=$(printf '%s\t%d\t%d' "$line" "$ip_ok" "$ip_total")
         line=$(sample_loss_fields "$line")
-        case "$state" in
-            suspect|outage) printf '%s\n' "$line" >> "$SPOOL/during.tsv" ;;
-            recovering)     printf '%s\n' "$line" >> "$SPOOL/recover.tsv" ;;
+        case "${event_close_phase:-$state}" in
+            suspect|outage|during) printf '%s\n' "$line" >> "$SPOOL/during.tsv" ;;
+            recovering)            printf '%s\n' "$line" >> "$SPOOL/recover.tsv" ;;
         esac
         activity_snapshot_take
         snap_round=$((snap_round + 1))
@@ -3528,13 +4553,17 @@ while [ "$watch_stopping" = 0 ]; do
             [ "$net_snap_wait_ticks" -le 0 ] && network_snapshot_take "after-2-heartbeats"
         fi
     fi
+    if [ "$event_close_pending" = "1" ]; then
+        event_close "$event_close_reason" "tick-complete"
+        [ -z "$active_event" ] && state="normal"
+    fi
 
     ring_line=$(printf '%s\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%s\t%d\t%d\t%d\t%d\t%s\t%d\t%s' \
         "$(now_mono)" "$(date +%s)" "$wan_up" "$wan_ip" "$pub_ok" "$pub_total" \
-        "$dns_local" "$dns_upstream" "$http_ok" "$http_total" \
+        "$sample_dns_local" "$sample_dns_upstream" "$sample_http_ok" "$sample_http_total" \
         "$ct_cur" "$ct_max" "$st_drop" "$st_early" "$st_insf" "$load" "$mem_avail" "-" \
         "${dns_elapsed:-0}" "${http_elapsed:-0}" "${pub_rtt_ms:-0}" \
-        "$wan_route" "$gw_ip" "${gw_ping:--1}" "$http_codes")
+        "$wan_route" "$gw_ip" "${gw_ping:--1}" "$sample_http_codes")
     ring_line=$(printf '%s\t%d\t%d' "$ring_line" "$ip_ok" "$ip_total")
     ring_line=$(sample_loss_fields "$ring_line")
     ring_append "$ring_line"
@@ -3578,3 +4607,12 @@ while [ "$watch_stopping" = 0 ]; do
     watch_main_sleep_pid=""
 done
 finish_watch_workers
+worker_stop_rc=$?
+if [ "$worker_stop_rc" != 0 ]; then
+    watch_worker_stop_failed=1
+else
+    watch_worker_stop_failed=0
+fi
+event_close interrupted "tick-complete"
+event_close_rc=$?
+[ "$worker_stop_rc" = 0 ] && [ "$event_close_rc" = 0 ] || exit 1

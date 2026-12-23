@@ -18,19 +18,38 @@ function M.json_escape(s)
     return s
 end
 
--- Read bounded lines of a text file. Returns list of trimmed lines.
-function M.read_lines(path, max_lines)
+local function marker_present(path)
+    local f = io.open(path, "r")
+    if not f then return false end
+    f:close()
+    return true
+end
+
+-- Read bounded lines of a text file. Returns lines and whether the source
+-- exceeded the bound. When keep_tail is true, retain the first max_lines - 1
+-- lines and the latest source line so bounded exports keep both endpoints.
+function M.read_lines(path, max_lines, keep_tail)
     local out = {}
     local f = io.open(path, "r")
-    if not f then return out end
+    if not f then return out, false end
     local n = 0
+    local limit = max_lines or 5000
+    local truncated = false
     for line in f:lines() do
         n = n + 1
-        if n > (max_lines or 5000) then break end
-        out[#out + 1] = line
+        if n <= limit then
+            out[#out + 1] = line
+        else
+            truncated = true
+            if keep_tail and limit > 0 then
+                out[limit] = line
+            else
+                break
+            end
+        end
     end
     f:close()
-    return out
+    return out, truncated
 end
 
 -- Parse a "key=value" meta file into a table.
@@ -114,6 +133,35 @@ end
 local function sample_has_policy_restriction(fields)
     return #fields >= #SAMPLE_KEYS_POLICY
         and (num_or_zero(fields[43]) > 0 or num_or_zero(fields[44]) > 0)
+end
+
+local function record_policy_sample(policy, line)
+    local fields = M.split_tsv(line)
+    if sample_has_policy_restriction(fields) then
+        policy.seen = true
+        if #fields >= 46 then
+            policy.proxy = policy.proxy
+                or num_or_zero(fields[45]) > 0 or num_or_zero(fields[46]) > 0
+            policy.shared = policy.shared
+                or num_or_zero(fields[43]) > num_or_zero(fields[45])
+                or num_or_zero(fields[44]) > num_or_zero(fields[46])
+        end
+    end
+end
+
+local function read_event_policy_samples(dir, policy)
+    -- Event rows are bounded for JSON output, but a middle row may be the only
+    -- explicit policy evidence. Stream the source for this fixed summary so
+    -- the export limit cannot rewrite the event classification.
+    for _, name in ipairs({"during.tsv", "recover.tsv"}) do
+        local file = io.open(dir .. "/" .. name, "r")
+        if file then
+            for line in file:lines() do
+                record_policy_sample(policy, line)
+            end
+            file:close()
+        end
+    end
 end
 
 local function sample_json(line)
@@ -343,6 +391,7 @@ local function sanitize_lan_snapshot(lines)
     local tcp_totals = {}
     local section = ""
     local has_net, has_softnet, has_wifi = false, false, false
+    local wifi_incomplete = false
 
     for _, line in ipairs(lines) do
         if line == "# top sources (original direction, first src= per entry)" then
@@ -353,7 +402,21 @@ local function sanitize_lan_snapshot(lines)
             section = "discard"
         else
             local fields = M.split_tsv(line)
-            if fields[1] == "meta" and fields[2] == "l2-snapshot" then
+            if fields[1] == "fast-rtt-error" and section ~= "discard" and #fields == 4
+                and fields[2]:match("^%d+$") and fields[3]:match("^%d+$")
+                and tonumber(fields[2]) <= 4102444800
+                and tonumber(fields[3]) >= 1 and tonumber(fields[3]) <= 255
+                and ({
+                    unavailable = true, socket = true, nonce = true,
+                    ["nonce-length"] = true, id = true, clock = true,
+                    ["clock-jump"] = true, ["poll-limit"] = true, poll = true,
+                    recv = true, ["packet-limit"] = true, rtt = true,
+                    uptime = true, internal = true, unknown = true
+                })[fields[4]] then
+                output[#output + 1] = string.format(
+                    "fast-rtt-error\tts=%d\trc=%d\treason=%s",
+                    tonumber(fields[2]), tonumber(fields[3]), fields[4])
+            elseif fields[1] == "meta" and fields[2] == "l2-snapshot" then
                 output[#output + 1] = "meta\tl2-snapshot\t" ..
                     safe_enum(fields[6] or "", { ["router-lan-not-upstream"] = true, unknown = true })
             elseif fields[1] == "net" and #fields >= 18 then
@@ -378,10 +441,15 @@ local function sanitize_lan_snapshot(lines)
                     master = true, fresh = true, unknown = true, empty = true
                 })
                 fdb[state_name] = (fdb[state_name] or 0) + tonumber(fields[5])
-            elseif fields[1] == "wifi" and #fields >= 9 and fields[3]:match("^%d+$") then
-                has_wifi = true
-                for index = 1, 8 do
-                    wifi[index] = wifi[index] + (tonumber(fields[index + 2]) or 0)
+            elseif fields[1] == "wifi" then
+                if fields[3] == "unavailable" or fields[3] == "no-wireless"
+                    or fields[11] == "incomplete" then
+                    wifi_incomplete = true
+                elseif #fields >= 9 and fields[3]:match("^%d+$") then
+                    has_wifi = true
+                    for index = 1, 8 do
+                        wifi[index] = wifi[index] + (tonumber(fields[index + 2]) or 0)
+                    end
                 end
             elseif fields[1] == "wifi-set" and fields[3] and fields[4]
                 and fields[3]:match("^%d+$") and fields[4]:match("^%d+$") then
@@ -474,10 +542,11 @@ local function sanitize_lan_snapshot(lines)
     for state_name, count in pairs(fdb) do
         output[#output + 1] = string.format("fdb\taggregate\t%s\t%d", state_name, count)
     end
-    if has_wifi then
+    if has_wifi or wifi_incomplete then
         output[#output + 1] = string.format(
-            "wifi\taggregate\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f",
-            wifi[1], wifi[2], wifi[3], wifi[4], wifi[5], wifi[6], wifi[7], wifi[8])
+            "wifi\taggregate\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%s",
+            wifi[1], wifi[2], wifi[3], wifi[4], wifi[5], wifi[6], wifi[7], wifi[8],
+            wifi_incomplete and "incomplete" or "complete")
     end
     if station_changes.joins + station_changes.leaves
         + station_changes.resets + station_changes.deltas > 0 then
@@ -546,7 +615,7 @@ end
 
 local function read_portal_samples(dir)
     local out, summary, last = {}, nil, nil
-    local policy = { seen = false, proxy = false, shared = false }
+    local policy = { seen = false, proxy = false, shared = false, login = false }
     local f = io.open(dir .. "/portal.tsv", "r")
     if not f then return out, nil, policy end
     for line in f:lines() do
@@ -558,6 +627,7 @@ local function read_portal_samples(dir)
                 if f[7] == "proxy-ban" then policy.proxy = true
                 elseif f[7] == "policy-restriction" then policy.shared = true end
             end
+            if f[6]:match("^login") then policy.login = true end
             -- Recovery is retained in the timeline. The list describes the
             -- outage window, otherwise every recovered event appears healthy.
             if f[2] ~= "recovering" then summary = f end
@@ -580,20 +650,24 @@ end
 
 local function upstream_group_state(rows)
     local ok_count = 0
+    local probe_count = 0
     for _, row in ipairs(rows) do
-        if row[6] == "ok" then ok_count = ok_count + 1 end
+        if row[6] ~= "no-gateway" then
+            probe_count = probe_count + 1
+            if row[6] == "ok" then ok_count = ok_count + 1 end
+        end
     end
     local state
-    if #rows == 0 then
+    if probe_count == 0 then
         state = "unavailable"
-    elseif ok_count == #rows then
+    elseif ok_count == probe_count then
         state = "ok"
     elseif ok_count > 0 then
         state = "partial"
     else
         state = "no-reply"
     end
-    return state, ok_count, #rows
+    return state, ok_count, probe_count
 end
 
 local function read_upstream_samples(dir)
@@ -690,10 +764,13 @@ local function read_recent_lines(path, max_lines)
     if #content > 16384 then return rows, true end
 
     local count = 0
-    for line in (content .. "\n"):gmatch("(.-)\n") do
-        count = count + 1
-        if #rows == max_lines then table.remove(rows, 1) end
-        rows[#rows + 1] = line
+    if #content > 0 then
+        if content:sub(-1) == "\n" then content = content:sub(1, -2) end
+        for line in (content .. "\n"):gmatch("(.-)\n") do
+            count = count + 1
+            if #rows == max_lines then table.remove(rows, 1) end
+            rows[#rows + 1] = line
+        end
     end
     return rows, count > max_lines
 end
@@ -711,7 +788,7 @@ local function read_probe_samples(path, expected_type)
             local ts = probe_integer(fields[1], 0, 4102444800)
             local mono = probe_time(fields[2])
             local elapsed = probe_integer(fields[3], 0, 86400000)
-            local slot = probe_integer(fields[5], 1, 16)
+            local slot = probe_integer(fields[5], 1, 2147483647)
             local rc = probe_integer(fields[6], -1, 255)
             local status = fields[7] == "-" and nil or probe_integer(fields[7], 0, 599)
             local answers
@@ -785,13 +862,65 @@ local function probe_rows_json(rows)
     return out
 end
 
-local function read_activity(dir)
+local function read_activity_phases(dir, started_mono)
+    if not started_mono then return nil end
+    if marker_present(dir .. "/activity-phase-history.missing") then return nil end
+
+    local history = io.open(dir .. "/activity-phases.tsv", "r")
+    if history then
+        local phases = {}
+        local previous_mono
+        local invalid_history = false
+        for line in history:lines() do
+            local fields = M.split_tsv(line)
+            local mono = tonumber(fields[1])
+            if #fields ~= 2 or not mono
+                or not (fields[1]:match("^%d+$")
+                    or fields[1]:match("^%d+[.]%d+$"))
+                or (fields[2] ~= "during" and fields[2] ~= "recovering")
+                or (previous_mono and mono <= previous_mono) then
+                invalid_history = true
+                break
+            end
+            phases[#phases + 1] = {mono = mono, phase = fields[2]}
+            previous_mono = mono
+        end
+        history:close()
+        if invalid_history then return nil end
+        if #phases > 0 and phases[1].phase == "during"
+            and phases[1].mono == started_mono then
+            return phases
+        end
+        return nil
+    end
+
+    return nil
+end
+
+local function event_activity_phase(phases, mono, fallback)
+    if not phases then return fallback end
+    local low, high = 1, #phases
+    local found
+    while low <= high do
+        local middle = math.floor((low + high) / 2)
+        if phases[middle].mono <= mono then
+            found = middle
+            low = middle + 1
+        else
+            high = middle - 1
+        end
+    end
+    if not found then return "pre" end
+    return phases[found].phase
+end
+
+local function read_activity(dir, phases, started_mono)
     local rows = {}
     local lines = M.read_lines(dir .. "/activity.tsv", 601)
     local available = #lines > 0
     local truncated = #lines > 600
-        or #M.read_lines(dir .. "/activity.truncated", 1) > 0
-    local stale = #M.read_lines(dir .. "/activity.stale", 1) > 0
+        or marker_present(dir .. "/activity.truncated")
+    local stale = marker_present(dir .. "/activity.stale")
     if #lines > 600 then table.remove(lines, 1) end
     local previous_offset = nil
 
@@ -811,6 +940,9 @@ local function read_activity(dir)
             or phase == "recovering") and observed and known and online
             and active and connections and joins and leaves and sequence
             and (not previous_offset or offset >= previous_offset) then
+            if started_mono then
+                phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+            end
             rows[#rows + 1] = {
                 offset_ms = offset, phase = phase, observed = observed,
                 known = known, online = online, active = active,
@@ -823,7 +955,7 @@ local function read_activity(dir)
         end
     end
     return rows, available, truncated, stale,
-        #M.read_lines(dir .. "/activity.missing", 1) > 0
+        marker_present(dir .. "/activity.missing")
 end
 
 local function valid_activity_ip(value)
@@ -848,7 +980,7 @@ local function activity_identity(device)
     return "ip:" .. device.ip
 end
 
-local function read_activity_devices(dir)
+local function read_activity_devices(dir, phases, started_mono)
     local path = dir .. "/activity-devices.tsv"
     local lines = M.read_lines(path, 1301)
     local rows = {}
@@ -856,9 +988,9 @@ local function read_activity_devices(dir)
     local sample_by_seq = {}
     local available = #lines > 0
     local truncated = #lines > 1300
-        or #M.read_lines(dir .. "/activity-devices.truncated", 1) > 0
-    local stale = #M.read_lines(dir .. "/activity-devices.stale", 1) > 0
-    local missing = #M.read_lines(dir .. "/activity-devices.missing", 1) > 0
+        or marker_present(dir .. "/activity-devices.truncated")
+    local stale = marker_present(dir .. "/activity-devices.stale")
+    local missing = marker_present(dir .. "/activity-devices.missing")
     local current
 
     for _, line in ipairs(lines) do
@@ -881,6 +1013,9 @@ local function read_activity_devices(dir)
                 truncated = true
                 current = nil
             else
+                if started_mono then
+                    phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+                end
                 current = {
                     offset_ms = offset, epoch = epoch, seq = sequence,
                     phase = phase, observed = observed, captured = captured,
@@ -1026,30 +1161,297 @@ local function activity_devices_json(samples)
     return out
 end
 
+local function read_activity_leases(dir, phases, started_mono)
+    local lines = M.read_lines(dir .. "/activity-leases.tsv", 129)
+    local rows = {}
+    local truncated = #lines > 128
+        or marker_present(dir .. "/activity-leases.truncated")
+    local capture_state_lines = M.read_lines(dir .. "/activity-leases.capture", 1)
+    local capture_state = capture_state_lines[1]
+    local capture_missing = marker_present(dir .. "/activity-leases.capture.missing")
+    if capture_state ~= nil and capture_state ~= "configured"
+        and capture_state ~= "unavailable" and capture_state ~= "absent"
+        and capture_state ~= "conflict"
+        and capture_state ~= "unknown" then
+        capture_state = "unknown"
+        capture_missing = true
+    end
+    for index, line in ipairs(lines) do
+        local fields = M.split_tsv(line)
+        local offset = probe_integer(fields[3], -600000, 86400000)
+        local epoch = probe_integer(fields[4], 0, 4102444800)
+        local action = fields[5]
+        local ip, mac, hostname = fields[6] or "", string.lower(fields[7] or ""), fields[8]
+        local previous_ip, previous_mac = fields[9] or "", string.lower(fields[10] or "")
+        local boot_id = fields[11]
+        local sequence = probe_integer(fields[12], 1, 2147483647)
+        local phase = fields[13]
+        if index <= 128 and #fields == 13 and fields[1] == "lease" and fields[2] == "1"
+            and boot_id and boot_id:match("^[%x%-]+$") and sequence
+            and offset and epoch and ({add = true, old = true, del = true})[action]
+            and valid_activity_ip(ip) and mac ~= "-" and valid_activity_mac(mac)
+            and valid_activity_hostname(hostname)
+            and not hostname:find('"', 1, true) and not hostname:find("\\", 1, true)
+            and (previous_ip == "-" or valid_activity_ip(previous_ip))
+            and valid_activity_mac(previous_mac)
+            and (phase == "pre" or phase == "during" or phase == "recovering") then
+            if started_mono then
+                phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+            end
+            local kind = "dhcp-" .. action
+            if action ~= "del" and previous_ip ~= "-"
+                and (previous_ip ~= ip or previous_mac ~= mac) then
+                kind = "lease-association"
+            end
+            rows[#rows + 1] = string.format(
+                '{"offset_ms":%d,"epoch":%d,"phase":"%s","source":"dhcp","action":"%s","kind":"%s","ip":"%s","mac":"%s","hostname":"%s","previous_ip":"%s","previous_mac":"%s"}',
+                offset, epoch, phase, action, kind, M.json_escape(ip), M.json_escape(mac),
+                M.json_escape(hostname), M.json_escape(previous_ip), M.json_escape(previous_mac))
+        else
+            truncated = true
+        end
+    end
+    return rows, truncated, marker_present(dir .. "/activity-leases.missing"),
+        capture_state, capture_missing
+end
+
+local function read_activity_wifi(dir, phases, started_mono)
+    local lines = M.read_lines(dir .. "/activity-wifi.tsv", 1025)
+    local samples = {}
+    local events = {}
+    local truncated = #lines > 1024
+        or marker_present(dir .. "/activity-wifi.truncated")
+        or marker_present(dir .. "/activity-wifi.gap")
+    local missing = marker_present(dir .. "/activity-wifi.missing")
+    local current
+    local previous_offset
+    local previous_epoch
+    local previous_phase
+    local pending_gap = false
+    local row_count = #lines
+    if row_count > 1024 then
+        local retained = {}
+        for index = row_count - 1023, row_count do
+            retained[#retained + 1] = lines[index]
+        end
+        lines = retained
+    end
+
+    local function finish_sample()
+        if not current then return end
+        if #current.stations ~= current.station_count then
+            current.complete = false
+            truncated = true
+        end
+        samples[#samples + 1] = current
+        current = nil
+    end
+
+    for _, line in ipairs(lines) do
+        local fields = M.split_tsv(line)
+        if fields[1] == "sample" then
+            finish_sample()
+            local offset = probe_integer(fields[3], -600000, 86400000)
+            local epoch = probe_integer(fields[4], 0, 4102444800)
+            local phase = fields[5]
+            local station_count = probe_integer(fields[6], 0, 64)
+            local gap_before = fields[7]
+            local phase_valid = (phase == "pre" and offset and offset < 0)
+                or ((phase == "during" or phase == "recovering")
+                    and offset and offset >= 0)
+            local time_valid = true
+            if previous_offset then
+                local offset_delta = offset and offset - previous_offset
+                local epoch_delta = epoch and epoch - previous_epoch
+                time_valid = offset_delta and epoch_delta
+                    and offset_delta > 0 and epoch_delta > 0
+                    and math.abs(epoch_delta - offset_delta / 1000) <= 2
+                    and (phases or not (previous_phase == "recovering" and phase ~= "recovering"))
+            end
+            if #fields ~= 7 or fields[2] ~= "1" or not offset or not epoch
+                or not phase_valid or not station_count
+                or (gap_before ~= "0" and gap_before ~= "1") or not time_valid then
+                truncated = true
+                pending_gap = true
+                current = nil
+                if offset and epoch then
+                    previous_offset = offset
+                    previous_epoch = epoch
+                    previous_phase = phase
+                end
+            else
+                local source_phase = phase
+                if started_mono then
+                    phase = event_activity_phase(phases, started_mono + offset / 1000, phase)
+                end
+                current = {
+                    offset_ms = offset, epoch = epoch, phase = phase,
+                    source_phase = source_phase,
+                    station_count = station_count, gap_before = gap_before == "1",
+                    complete = true, stations = {}
+                }
+                current.gap_before = current.gap_before or pending_gap
+                pending_gap = false
+                previous_offset = offset
+                previous_epoch = epoch
+                previous_phase = phase
+            end
+        elseif fields[1] == "station" then
+            local offset = probe_integer(fields[3], -600000, 86400000)
+            local epoch = probe_integer(fields[4], 0, 4102444800)
+            local phase = fields[5]
+            local interface = fields[6]
+            local mac = string.lower(fields[7] or "")
+            local inactive = probe_integer(fields[8], 0, 86400000)
+            if not current or #fields ~= 8 or fields[2] ~= "1"
+                or offset ~= current.offset_ms or epoch ~= current.epoch
+                or phase ~= current.source_phase
+                or not interface or #interface > 32
+                or not interface:match("^[%w%._@%-]+$")
+                or not valid_activity_mac(mac) or mac == "-" or inactive == nil then
+                truncated = true
+                pending_gap = true
+                if current then current.complete = false end
+            else
+                local duplicate = false
+                for _, station in ipairs(current.stations) do
+                    if station.mac == mac and station.interface == interface then
+                        duplicate = true
+                        break
+                    end
+                end
+                if duplicate or #current.stations >= 64 then
+                    truncated = true
+                    current.complete = false
+                    pending_gap = true
+                else
+                    current.stations[#current.stations + 1] = {
+                        interface = interface, mac = mac, inactive_ms = inactive
+                    }
+                end
+            end
+        else
+            truncated = true
+            pending_gap = true
+            if current then current.complete = false end
+        end
+    end
+    finish_sample()
+
+    local previous
+    for _, sample in ipairs(samples) do
+        if previous then
+            local delta_ms = sample.offset_ms - previous.offset_ms
+            local adjacent = previous.complete and sample.complete
+                and not previous.gap_before and not sample.gap_before
+                and delta_ms > 0 and delta_ms <= 60000
+                and sample.epoch > previous.epoch
+                and math.abs((sample.epoch - previous.epoch) - delta_ms / 1000) <= 2
+                and (phases or not (previous.phase == "recovering" and sample.phase ~= "recovering"))
+            if adjacent then
+                local previous_by_mac = {}
+                local current_by_mac = {}
+                for _, station in ipairs(previous.stations) do
+                    previous_by_mac[station.mac] = station
+                end
+                for _, station in ipairs(sample.stations) do
+                    current_by_mac[station.mac] = station
+                    local old = previous_by_mac[station.mac]
+                    if not old then
+                        events[#events + 1] = {
+                            offset_ms = sample.offset_ms, epoch = sample.epoch,
+                            phase = sample.phase, interface = station.interface,
+                            mac = station.mac, inactive_ms = station.inactive_ms,
+                            kind = "join"
+                        }
+                    elseif old.interface ~= station.interface then
+                        events[#events + 1] = {
+                            offset_ms = sample.offset_ms, epoch = sample.epoch,
+                            phase = sample.phase, interface = station.interface,
+                            mac = station.mac, inactive_ms = station.inactive_ms,
+                            kind = "changed", previous_interface = old.interface
+                        }
+                    end
+                end
+                for _, station in ipairs(previous.stations) do
+                    if not current_by_mac[station.mac] then
+                        events[#events + 1] = {
+                            offset_ms = sample.offset_ms, epoch = sample.epoch,
+                            phase = sample.phase, interface = station.interface,
+                            mac = station.mac, inactive_ms = station.inactive_ms,
+                            kind = "leave"
+                        }
+                    end
+                end
+            elseif sample.complete then
+                for _, station in ipairs(sample.stations) do
+                    events[#events + 1] = {
+                        offset_ms = sample.offset_ms, epoch = sample.epoch,
+                        phase = sample.phase, interface = station.interface,
+                        mac = station.mac, inactive_ms = station.inactive_ms,
+                        kind = "observed"
+                    }
+                end
+            end
+        else
+            if sample.complete then
+                for _, station in ipairs(sample.stations) do
+                    events[#events + 1] = {
+                        offset_ms = sample.offset_ms, epoch = sample.epoch,
+                        phase = sample.phase, interface = station.interface,
+                        mac = station.mac, inactive_ms = station.inactive_ms,
+                        kind = "observed"
+                    }
+                end
+            end
+        end
+        if sample.complete then previous = sample else previous = nil end
+    end
+
+    local function encode_sample(sample)
+        return string.format(
+            '{"offset_ms":%d,"epoch":%d,"phase":"%s","station_count":%d,"complete":%s,"gap_before":%s}',
+            sample.offset_ms, sample.epoch, sample.phase, sample.station_count,
+            sample.complete and "true" or "false",
+            sample.gap_before and "true" or "false")
+    end
+    local function encode_event(row)
+        return string.format(
+            '{"offset_ms":%d,"epoch":%d,"phase":"%s","interface":"%s","mac":"%s","inactive_ms":%d,"kind":"%s","previous_interface":"%s"}',
+            row.offset_ms, row.epoch, M.json_escape(row.phase),
+            M.json_escape(row.interface), M.json_escape(row.mac),
+            row.inactive_ms, row.kind,
+            M.json_escape(row.previous_interface or ""))
+    end
+    local encoded_samples = {}
+    for index, sample in ipairs(samples) do
+        encoded_samples[index] = encode_sample(sample)
+    end
+    local encoded_events = {}
+    for index, row in ipairs(events) do
+        encoded_events[index] = encode_event(row)
+    end
+    return encoded_events, #samples > 0, truncated, missing, encoded_samples
+end
+
 -- Build the final evidence JSON for one spool directory, capped at max_bytes.
 -- Truncation drops middle "during" samples first; flags are reported in meta.
 function M.export_event(dir, max_bytes)
     max_bytes = tonumber(max_bytes) or 262144
+    if max_bytes ~= max_bytes or max_bytes < 1 then
+        return nil, "max_bytes must be a positive number"
+    end
+    max_bytes = math.floor(max_bytes)
     local meta = M.parse_meta(dir .. "/event.meta")
     local pre = read_samples(dir .. "/pre.tsv", 1200)
-    local during_lines = M.read_lines(dir .. "/during.tsv", 2400)
+    local during_lines, during_truncated =
+        M.read_lines(dir .. "/during.tsv", 2400, true)
     local during = samples_from_lines(during_lines)
-    local recover_lines = M.read_lines(dir .. "/recover.tsv", 600)
+    local recover_lines, recover_truncated =
+        M.read_lines(dir .. "/recover.tsv", 600, true)
     local recover = samples_from_lines(recover_lines)
     local portal, portal_summary, policy = read_portal_samples(dir)
-    for _, lines in ipairs({during_lines, recover_lines}) do
-        for _, line in ipairs(lines) do
-            local f = M.split_tsv(line)
-            if sample_has_policy_restriction(f) then
-                policy.seen = true
-                if #f >= 46 then
-                    policy.proxy = policy.proxy or num_or_zero(f[45]) > 0 or num_or_zero(f[46]) > 0
-                    policy.shared = policy.shared or num_or_zero(f[43]) > num_or_zero(f[45])
-                        or num_or_zero(f[44]) > num_or_zero(f[46])
-                end
-            end
-        end
-    end
+    read_event_policy_samples(dir, policy)
     local policy_type = ""
     if policy.proxy and policy.shared then policy_type = "mixed"
     elseif policy.proxy then policy_type = "proxy-ban"
@@ -1077,11 +1479,22 @@ function M.export_event(dir, max_bytes)
     end)
     while #http_probes > 128 do table.remove(http_probes, 1) end
     local probe_truncated = dns_dropped or http_dropped
-        or #M.read_lines(dir .. "/probes.truncated", 1) > 0
+        or marker_present(dir .. "/probes.truncated")
+    local activity_started_mono = tonumber(meta.started_mono)
+    local activity_phase_history_missing =
+        marker_present(dir .. "/activity-phase-history.missing")
+    local activity_phases = read_activity_phases(dir, activity_started_mono)
     local activity, activity_available, activity_truncated,
-        activity_stale, activity_missing = read_activity(dir)
+        activity_stale, activity_missing = read_activity(dir, activity_phases, activity_started_mono)
     local activity_devices, activity_devices_available, activity_devices_truncated,
-        activity_devices_stale, activity_devices_missing = read_activity_devices(dir)
+        activity_devices_stale, activity_devices_missing =
+            read_activity_devices(dir, activity_phases, activity_started_mono)
+    local activity_leases, activity_leases_truncated, activity_leases_missing,
+        activity_lease_capture, activity_lease_capture_missing =
+            read_activity_leases(dir, activity_phases, activity_started_mono)
+    local activity_wifi, activity_wifi_available, activity_wifi_truncated,
+        activity_wifi_missing, activity_wifi_samples =
+            read_activity_wifi(dir, activity_phases, activity_started_mono)
     local portal_stage, portal_state, portal_kind, portal_code, portal_location = "", "", "", 0, ""
     if portal_summary then
         local f = portal_summary
@@ -1095,8 +1508,8 @@ function M.export_event(dir, max_bytes)
     end
     local snaps = read_snapshots(dir .. "/snapshots")
     local event_class = M.classify_event(
-        meta, during_lines, snaps, portal_summary, policy.seen)
-    local truncated = false
+        meta, during_lines, snaps, portal_summary, policy.seen, recover_lines, policy.login)
+    local truncated = during_truncated or recover_truncated
 
     local function assemble()
         local parts = {}
@@ -1152,7 +1565,27 @@ function M.export_event(dir, max_bytes)
             '","missing":' .. (activity_devices_missing and "true" or "false") ..
             ',"stale":' .. (activity_devices_stale and "true" or "false") ..
             ',"truncated":' .. (activity_devices_truncated and "true" or "false") ..
-            ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]}"
+            ',"phase_history_missing":' ..
+                (activity_phase_history_missing and "true" or "false") ..
+            ',"samples":[' .. table.concat(activity_devices_json(activity_devices), ",") .. "]" ..
+            ',"lease_events_missing":' .. (activity_leases_missing and "true" or "false") ..
+            ',"lease_events_truncated":' .. (activity_leases_truncated and "true" or "false") ..
+            ',"lease_capture_state":"' .. M.json_escape(activity_lease_capture or "") .. '"' ..
+            ',"lease_capture_state_missing":' ..
+                (activity_lease_capture_missing and "true" or "false") ..
+            ',"lease_events":[' .. table.concat(activity_leases, ",") .. "]"
+        if activity_wifi_available or activity_wifi_missing or activity_wifi_truncated
+            or #activity_wifi > 0 or #activity_wifi_samples > 0 then
+            parts[#parts + 1] = ',"wifi_station_events_missing":' ..
+                (activity_wifi_missing and "true" or "false") ..
+                ',"wifi_station_events_truncated":' ..
+                (activity_wifi_truncated and "true" or "false") ..
+                ',"wifi_station_events_available":' ..
+                (activity_wifi_available and "true" or "false") ..
+                ',"wifi_samples":[' .. table.concat(activity_wifi_samples, ",") .. ']' ..
+                ',"wifi_station_events":[' .. table.concat(activity_wifi, ",") .. ']'
+        end
+        parts[#parts + 1] = "}"
         parts[#parts + 1] = ',"snapshots":[' .. table.concat(
             (function()
                 local ss = {}
@@ -1163,11 +1596,78 @@ function M.export_event(dir, max_bytes)
         return table.concat(parts)
     end
 
+    local function minimum_export_size()
+        local saved_pre, saved_during, saved_recover = pre, during, recover
+        local saved_portal, saved_upstream = portal, upstream
+        local saved_dns_probes, saved_http_probes = dns_probes, http_probes
+        local saved_activity, saved_activity_available = activity, activity_available
+        local saved_activity_truncated, saved_activity_stale = activity_truncated, activity_stale
+        local saved_activity_missing = activity_missing
+        local saved_activity_devices = activity_devices
+        local saved_activity_devices_available = activity_devices_available
+        local saved_activity_devices_truncated = activity_devices_truncated
+        local saved_activity_devices_stale = activity_devices_stale
+        local saved_activity_devices_missing = activity_devices_missing
+        local saved_activity_leases, saved_activity_leases_truncated = activity_leases,
+            activity_leases_truncated
+        local saved_activity_leases_missing = activity_leases_missing
+        local saved_activity_wifi, saved_activity_wifi_available = activity_wifi,
+            activity_wifi_available
+        local saved_activity_wifi_truncated, saved_activity_wifi_missing =
+            activity_wifi_truncated, activity_wifi_missing
+        local saved_activity_wifi_samples, saved_snaps = activity_wifi_samples, snaps
+        local saved_truncated = truncated
+
+        pre, during, recover, portal, upstream = {}, {}, {}, {}, {}
+        dns_probes, http_probes = {}, {}
+        activity, activity_available, activity_truncated = {}, false, false
+        activity_stale, activity_missing = false, false
+        activity_devices, activity_devices_available = {}, false
+        activity_devices_truncated, activity_devices_stale = false, false
+        activity_devices_missing = false
+        activity_leases, activity_leases_truncated = {}, false
+        activity_leases_missing = false
+        activity_wifi, activity_wifi_available = {}, false
+        activity_wifi_truncated, activity_wifi_missing = false, false
+        activity_wifi_samples, snaps = {}, {}
+        truncated = false
+        local minimum = #assemble()
+
+        pre, during, recover = saved_pre, saved_during, saved_recover
+        portal, upstream = saved_portal, saved_upstream
+        dns_probes, http_probes = saved_dns_probes, saved_http_probes
+        activity, activity_available, activity_truncated = saved_activity,
+            saved_activity_available, saved_activity_truncated
+        activity_stale, activity_missing = saved_activity_stale, saved_activity_missing
+        activity_devices, activity_devices_available = saved_activity_devices,
+            saved_activity_devices_available
+        activity_devices_truncated, activity_devices_stale = saved_activity_devices_truncated,
+            saved_activity_devices_stale
+        activity_devices_missing = saved_activity_devices_missing
+        activity_leases, activity_leases_truncated = saved_activity_leases,
+            saved_activity_leases_truncated
+        activity_leases_missing = saved_activity_leases_missing
+        activity_wifi, activity_wifi_available = saved_activity_wifi,
+            saved_activity_wifi_available
+        activity_wifi_truncated, activity_wifi_missing = saved_activity_wifi_truncated,
+            saved_activity_wifi_missing
+        activity_wifi_samples, snaps = saved_activity_wifi_samples, saved_snaps
+        truncated = saved_truncated
+        return minimum
+    end
+
+    local minimum_size = minimum_export_size()
+    if max_bytes < minimum_size then
+        return nil, string.format(
+            "max_bytes %d is below the minimum export size %d",
+            max_bytes, minimum_size)
+    end
+
     local json = assemble()
     while #json > max_bytes and #during > 2 do
         -- Drop a middle chunk to shrink fastest while keeping start and end.
         local remove_n = math.max(1, math.floor(#during / 4))
-        local mid = math.floor(#during / 2)
+        local mid = math.max(2, math.floor(#during / 2))
         local kept = {}
         for i = 1, #during do
             if i < mid or i >= mid + remove_n then kept[#kept + 1] = during[i] end
@@ -1175,6 +1675,78 @@ function M.export_event(dir, max_bytes)
         during = kept
         truncated = true
         json = assemble()
+    end
+    if #json > max_bytes and #snaps > 0 then
+        local required_lines, counter_lines, station_lines = {}, {}, {}
+        local required_seen, counter_seen, station_seen = {}, {}, {}
+        local function add_snapshot_line(lines, seen, line)
+            if not seen[line] then
+                seen[line] = true
+                lines[#lines + 1] = line
+            end
+        end
+        for _, snapshot in ipairs(snaps) do
+            for line in tostring(snapshot):gmatch("[^\r\n]+") do
+                if line:match("^wan%-capture")
+                    or line:match("^scope\t")
+                    or line:match("^duration_s=")
+                    or line:match("^exit_code=")
+                    or line:match("^packets_[a-z_]+=")
+                    or line:match("^meta\tfingerprint%-summary\t")
+                    or line:match("^cache\t")
+                    or line:match("^ua2f\t")
+                    or line:match("^http\t")
+                    or line:match("^ttl\t")
+                    or line:match("^offload\t")
+                    or line:match("^conntrack%-sources\t")
+                    or line:match("^tcp%-state\t")
+                    or line:match("^wifi\taggregate\t")
+                    or line:match("^wifi%-set\taggregate\t")
+                    or line:match("^station%-changes\t") then
+                    add_snapshot_line(required_lines, required_seen, line)
+                elseif line:match("^wifi%-station\t")
+                    or line:match("^station%-join\t")
+                    or line:match("^station%-leave\t") then
+                    add_snapshot_line(station_lines, station_seen, line)
+                elseif line:match("^net%-counter\t")
+                    or line:match("^softnet\taggregate\t")
+                    or line:match("^arp\taggregate\t")
+                    or line:match("^fdb\taggregate\t")
+                    or line:match("^delta\taggregate\t") then
+                    add_snapshot_line(counter_lines, counter_seen, line)
+                end
+            end
+        end
+        local function rebuild_compact_snapshot(include_counters, station_start)
+            local compact_lines = {}
+            for _, line in ipairs(required_lines) do
+                compact_lines[#compact_lines + 1] = line
+            end
+            if include_counters then
+                for _, line in ipairs(counter_lines) do
+                    compact_lines[#compact_lines + 1] = line
+                end
+            end
+            for index = station_start, #station_lines do
+                compact_lines[#compact_lines + 1] = station_lines[index]
+            end
+            snaps = { table.concat(compact_lines, "\n") }
+            truncated = true
+            json = assemble()
+        end
+
+        if #required_lines + #counter_lines + #station_lines > 0 then
+            rebuild_compact_snapshot(true, 1)
+            if #json > max_bytes and #counter_lines > 0 then
+                rebuild_compact_snapshot(false, 1)
+            end
+            local station_start = 1
+            while #json > max_bytes and station_start <= #station_lines do
+                station_start = station_start + math.max(
+                    1, math.floor((#station_lines - station_start + 1) / 4))
+                rebuild_compact_snapshot(false, station_start)
+            end
+        end
     end
     if #json > max_bytes then
         while #pre > 2 and #json > max_bytes do
@@ -1242,6 +1814,34 @@ function M.export_event(dir, max_bytes)
         end
     end
     if #json > max_bytes then
+        while #activity_leases > 0 and #json > max_bytes do
+            local remove_index = #activity_leases > 2 and math.floor(#activity_leases / 2) + 1 or 1
+            table.remove(activity_leases, remove_index)
+            activity_leases_truncated = true
+            truncated = true
+            json = assemble()
+        end
+    end
+    if #json > max_bytes then
+        while #activity_wifi > 0 and #json > max_bytes do
+            local remove_index = #activity_wifi > 2 and math.floor(#activity_wifi / 2) + 1 or 1
+            table.remove(activity_wifi, remove_index)
+            activity_wifi_truncated = true
+            truncated = true
+            json = assemble()
+        end
+    end
+    if #json > max_bytes then
+        while #activity_wifi_samples > 0 and #json > max_bytes do
+            local remove_index = #activity_wifi_samples > 2
+                and math.floor(#activity_wifi_samples / 2) + 1 or 1
+            table.remove(activity_wifi_samples, remove_index)
+            activity_wifi_truncated = true
+            truncated = true
+            json = assemble()
+        end
+    end
+    if #json > max_bytes then
         while #activity_devices > 2 and #json > max_bytes do
             local remove_index = math.floor(#activity_devices / 2) + 1
             table.remove(activity_devices, remove_index)
@@ -1274,10 +1874,17 @@ function M.export_event(dir, max_bytes)
             json = assemble()
         end
     end
-    if #json > max_bytes then
+    if #json > max_bytes and #snaps > 0 then
+        -- Compact snapshots can be a single item, so the per-snapshot loop
+        -- above cannot reduce them further. Drop that payload before returning
+        -- an export that violates its byte budget.
+        snaps = {}
         truncated = true
-        probe_truncated = true
         json = assemble()
+    end
+    if #json > max_bytes then
+        return nil, string.format(
+            "max_bytes %d cannot contain the exported event", max_bytes)
     end
     return json
 end
@@ -1286,9 +1893,9 @@ end
 -- missing or contradictory layer stays "unknown"; this field never asserts that
 -- the upstream network network was performing multi-device detection.
 function M.classify_event(meta, during_lines, snapshots, portal_summary,
-        policy_restriction_seen)
+        policy_restriction_seen, recovery_lines, portal_login_seen)
     local stats = {
-        samples = 0, wan_down = 0, route_known = 0, route_down = 0,
+        samples = 0, wan_known = 0, wan_down = 0, route_known = 0, route_down = 0,
         gateway_known = 0, gateway_down = 0,
         pub_fail = 0, dns_fail = 0, http_fail = 0, ip_fail = 0,
         http_ok = 0, ip_ok = 0, dns_with_ip_ok = 0, memory_pressure = 0,
@@ -1304,11 +1911,18 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
             if sample_has_policy_restriction(f) then
                 policy_restriction_seen = true
             end
-            if num_or_zero(f[3]) == 0 then stats.wan_down = stats.wan_down + 1 end
-            if #f >= 25 and num_or_zero(f[22]) == 0 then
+            local wan_up = tonumber(f[3])
+            if wan_up == 0 then
+                stats.wan_down = stats.wan_down + 1
+                stats.wan_known = stats.wan_known + 1
+            elseif wan_up == 1 then
+                stats.wan_known = stats.wan_known + 1
+            end
+            local route = #f >= 25 and tonumber(f[22]) or nil
+            if route == 0 then
                 stats.route_known = stats.route_known + 1
                 stats.route_down = stats.route_down + 1
-            elseif #f >= 25 and tonumber(f[22]) == 1 then
+            elseif route == 1 then
                 stats.route_known = stats.route_known + 1
             end
             if #f >= 25 and num_or_zero(f[24]) == 0 then
@@ -1345,10 +1959,21 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
             elseif #f >= 27 and num_or_zero(f[26]) > 0 then
                 stats.ip_ok = stats.ip_ok + 1
             end
-            local flags = f[18] or ""
-            if flags:find("memory%-pressure") then
+            local mem_avail = tonumber(f[17])
+            if mem_avail and mem_avail > 0 and mem_avail < 4096 then
                 stats.memory_pressure = stats.memory_pressure + 1
             end
+        end
+    end
+    -- A portal redirect can first become visible during the recovery tail when
+    -- the dedicated portal probe is unavailable. Preserve that explicit HTTP
+    -- evidence without allowing healthy recovery rows to rewrite the core path
+    -- classification above.
+    for _, line in ipairs(recovery_lines or {}) do
+        local f = M.split_tsv(line)
+        if #f >= 42
+            and (num_or_zero(f[41]) > 0 or num_or_zero(f[42]) > 0) then
+            stats.login_redirect = stats.login_redirect + 1
         end
     end
 
@@ -1363,7 +1988,8 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
         for line in tostring(snapshot):gmatch("[^\r\n]+") do
             local f = M.split_tsv(line)
             if f[1] == "wifi" and f[2] and f[2] ~= "-"
-                and f[3] and f[3]:match("^%d+$") then
+                and f[3] and f[3]:match("^%d+$")
+                and f[11] ~= "incomplete" then
                 local count = tonumber(f[3]) or 0
                 stations_now[f[2]] = count
                 if wifi_station_first[f[2]] == nil then
@@ -1389,10 +2015,11 @@ function M.classify_event(meta, during_lines, snapshots, portal_summary,
     if portal_summary and #portal_summary >= 6 then
         portal_state = portal_summary[6] or ""
     end
-    local portal_login = portal_state:match("^login")
+    local portal_login = portal_login_seen == true or portal_state:match("^login") ~= nil
     policy_restriction_seen = policy_restriction_seen
         or portal_state == "policy-restriction"
-    local wan_known_up = stats.samples > 0 and stats.wan_down == 0
+    local wan_known_up = stats.samples > 0
+        and (stats.wan_known or 0) == stats.samples and stats.wan_down == 0
     local route_known_up = stats.samples > 0 and stats.route_known == stats.samples
         and stats.route_down == 0
     local gateway_known_up = stats.samples > 0 and stats.gateway_known == stats.samples
@@ -1499,7 +2126,12 @@ end
 -- CLI entry: export-event <dir> <max_bytes>
 if arg and arg[1] then
     if arg[1] == "export-event" then
-        io.write(M.export_event(arg[2], tonumber(arg[3])))
+        local output, err = M.export_event(arg[2], tonumber(arg[3]))
+        if not output then
+            io.stderr:write("diagnostics export failed: " .. tostring(err) .. "\n")
+            os.exit(1)
+        end
+        io.write(output)
         os.exit(0)
     end
 end

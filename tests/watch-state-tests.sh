@@ -15,8 +15,8 @@
 #   5. fractional ping RTTs: pub.rtt_max_ms stays an integer in status.json and
 #      the http worker stamps a growing seq (BusyBox printf "%d" used to abort
 #      with "invalid number" on a float / on a missing argument)
-#   6. upstream-node evidence: one baseline probe in normal state, the same
-#      targets at event start/recheck, and no new probe in pub-only loss
+#   6. upstream-node evidence: bounded healthy baseline refresh, stale baseline
+#      exclusion, event start/recheck, and no probe in pub-only loss
 #   7. an ICMP-only failure inside the recovery tail must not bounce the
 #      state back to outage (only business-layer consensus may re-open it)
 #   8. IP still reachable during DNS/domain failure; all-path loss; IP recovery
@@ -63,15 +63,125 @@ cleanup_watch_tests() {
 }
 trap cleanup_watch_tests EXIT HUP INT TERM
 
-# fake ubus: WAN interface is up with an address
+# fake ubus: WAN interface is up with an address, unless a fixture requests one
+# initial down sample to open an event without making later path checks fail.
 cat > "$BIN/ubus" <<'STUB'
 #!/bin/sh
-echo '{"up": true, "address": [{"address": "192.0.2.10"}]}'
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "down-once" ]; then
+    printf 'up\n' > "$DEVMON_TEST_UBUS_STATE_FILE"
+    echo '{"up": false, "address": []}'
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "command-failed" ]; then
+    echo 'temporary ubus failure'
+    exit 1
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "invalid-response" ]; then
+    echo '{"up": maybe}'
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "malformed-down" ]; then
+    echo '{"up": false broken}'
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "nested-down" ]; then
+    echo '{"nested": {"up": false}}'
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_UBUS_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_UBUS_STATE_FILE" 2>/dev/null)" = "down" ]; then
+    echo '{"up": false, "address": []}'
+    exit 0
+fi
+echo '{"up": true, "ipv4-address": [{"address": "192.0.2.10"}]}'
 STUB
+
+cat > "$BIN/jsonfilter" <<'STUB'
+#!/bin/sh
+script_dir=${0%/*}
+exec "$JSON_PYTHON" "$script_dir/jsonfilter.py" "$@"
+STUB
+
+cat > "$BIN/jsonfilter.py" <<'PY'
+import json
+import sys
+
+arguments = sys.argv[1:]
+operations = []
+while arguments:
+    option = arguments.pop(0)
+    if option not in ("-e", "-t") or not arguments:
+        raise SystemExit(2)
+    operations.append((option, arguments.pop(0)))
+
+try:
+    document = json.load(sys.stdin)
+except (ValueError, UnicodeDecodeError):
+    raise SystemExit(1)
+
+missing = object()
+for option, expression in operations:
+    if expression == "@":
+        value = document
+    elif expression == "@.up":
+        value = document.get("up", missing) if isinstance(document, dict) else missing
+    elif expression == '@["ipv4-address"][0].address':
+        addresses = document.get("ipv4-address", []) \
+            if isinstance(document, dict) else []
+        value = addresses[0].get("address", missing) \
+            if addresses and isinstance(addresses[0], dict) else missing
+    else:
+        raise SystemExit(2)
+    if value is missing:
+        raise SystemExit(1)
+    if option == "-t":
+        if isinstance(value, bool):
+            print("boolean")
+        elif isinstance(value, dict):
+            print("object")
+        elif isinstance(value, list):
+            print("array")
+        elif isinstance(value, str):
+            print("string")
+        elif isinstance(value, (int, float)):
+            print("int")
+        else:
+            print("null")
+    elif isinstance(value, bool):
+        # OpenWrt jsonfilter prints JSON booleans as numeric 1/0.
+        print("1" if value else "0")
+    elif isinstance(value, (dict, list)):
+        print(json.dumps(value, separators=(",", ":")))
+    else:
+        print(value)
+PY
 
 # fake ip: a default route exists, gateway 192.0.2.1
 cat > "$BIN/ip" <<'STUB'
 #!/bin/sh
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "command-failed" ]; then
+    exit 1
+fi
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "no-route" ]; then
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "no-gateway-route" ]; then
+    echo "default dev eth1"
+    exit 0
+fi
+if [ -n "${DEVMON_TEST_IP_STATE_FILE:-}" ] \
+    && [ "$(cat "$DEVMON_TEST_IP_STATE_FILE" 2>/dev/null)" = "invalid-response" ]; then
+    echo 'not a route response'
+    exit 0
+fi
 echo "default via 192.0.2.1 dev eth1"
 STUB
 
@@ -87,9 +197,13 @@ mode="$PING_MODE"
 if [ -n "${PING_STATE_FILE:-}" ] && [ -f "$PING_STATE_FILE" ]; then
     mode=$(cat "$PING_STATE_FILE" 2>/dev/null)
 fi
-[ "$mode" = "ok" ] || exit 1
 target=""
 for arg in "$@"; do target="$arg"; done
+case "$mode" in
+    ok) : ;;
+    partial) [ "$target" != "203.0.113.54" ] || exit 1 ;;
+    *) exit 1 ;;
+esac
 case "$target" in
     203.0.113.53)    rtt=41.382 ;;
     198.51.100.53) rtt=88.756 ;;
@@ -106,6 +220,10 @@ STUB
 # fake uci: fast state machine (confirm_fail=1, recover_ok=1, tail=0)
 cat > "$BIN/uci" <<'STUB'
 #!/bin/sh
+if [ "${2:-}" = show ] && [ "${3:-}" = dhcp ]; then
+    printf "dhcp.@dnsmasq[0].dhcpscript='/usr/bin/devmon-identity.sh'\n"
+    exit 0
+fi
 key="$3"
 fingerprint_file=""
 case "$key" in
@@ -131,10 +249,18 @@ case "$key" in
     devmon.main.http_interval) echo 5 ;;
     devmon.main.confirm_fail) echo 1 ;;
     devmon.main.recover_ok) echo 1 ;;
-    devmon.main.tail_seconds) echo 0 ;;
+    devmon.main.tail_seconds) echo "${WATCH_TEST_TAIL_SECONDS:-0}" ;;
     devmon.main.http_timeout) echo 2 ;;
+    devmon.main.http_target) echo 'https://example.invalid/health' ;;
     devmon.main.ping_timeout) echo 1 ;;
     devmon.main.dns_timeout) echo 2 ;;
+    devmon.main.dns_host) echo 'example.invalid' ;;
+    devmon.main.dns_server) echo '192.0.2.53' ;;
+    devmon.main.portal_probe_url) echo 'http://portal.example.invalid/probe' ;;
+    devmon.main.portal_success_url) echo 'http://portal.example.invalid/success' ;;
+    devmon.main.pub_target) echo '203.0.113.53 198.51.100.53 203.0.113.54' ;;
+    devmon.main.ip_target) echo 'http://203.0.113.54/health' ;;
+    devmon.main.ip_probe_interval) echo 5 ;;
     devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
     devmon.main.upstream_probe_timeout) echo 1 ;;
     devmon.main.event_max_count) echo 48 ;;
@@ -168,7 +294,7 @@ printf 'lsmod\n' >> "${WATCH_FP_COMMAND_LOG:-/dev/null}"
 cat "${WATCH_FP_LSMOD_FILE:-/dev/null}"
 STUB
 
-chmod +x "$BIN/ubus" "$BIN/ip" "$BIN/ping" "$BIN/uci" \
+chmod +x "$BIN/ubus" "$BIN/jsonfilter" "$BIN/ip" "$BIN/ping" "$BIN/uci" \
     "$BIN/fingerprint-ps" "$BIN/fingerprint-iptables-save" \
     "$BIN/fingerprint-lsmod"
 
@@ -212,13 +338,14 @@ seed_results() {
     dir="$1"; http_ok="$2"; dns_up="$3"; seed_ip_ok="${4:-0}"
     mkdir -p "$dir" "$WORK/evidence"
     mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
+    epoch=$("${WATCH_CLOCK_DATE_CMD:-date}" +%s 2>/dev/null || date +%s)
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"204.0,204.0","seq":1}\n' \
-        "$(date +%s)" "$mono" "$http_ok" > "$dir/http.result"
+        "$epoch" "$mono" "$http_ok" > "$dir/http.result"
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":%s,"seq":1}\n' \
-        "$(date +%s)" "$mono" "$dns_up" > "$dir/dns.result"
+        "$epoch" "$mono" "$dns_up" > "$dir/dns.result"
     if [ "$seed_ip_ok" != "pending" ]; then
         printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"404.0,000.28","seq":1}\n' \
-            "$(date +%s)" "$mono" "$seed_ip_ok" > "$dir/ip.result"
+            "$epoch" "$mono" "$seed_ip_ok" > "$dir/ip.result"
     fi
 }
 
@@ -255,14 +382,15 @@ EOF
 write_results() {
     dir="$1"; http_ok="$2"; dns_up="$3"; seq="$4"
     if [ "$http_ok" -gt 0 ]; then codes="204.0,204.0"; else codes="000.28,000.28"; fi
-    mono=$(cut -d' ' -f1 "$MONO_FILE" 2>/dev/null || echo 0)
+    mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
+    epoch=$("${WATCH_CLOCK_DATE_CMD:-date}" +%s 2>/dev/null || date +%s)
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"%s","seq":%s}\n' \
-        "$(date +%s)" "$mono" "$http_ok" "$codes" "$seq" > "$dir/http.result"
+        "$epoch" "$mono" "$http_ok" "$codes" "$seq" > "$dir/http.result"
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":%s,"seq":%s}\n' \
-        "$(date +%s)" "$mono" "$dns_up" "$seq" > "$dir/dns.result"
+        "$epoch" "$mono" "$dns_up" "$seq" > "$dir/dns.result"
     write_ip_ok="${5:-0}"
     printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":%s,"total":2,"codes":"404.0,000.28","seq":%s}\n' \
-        "$(date +%s)" "$mono" "$write_ip_ok" "$seq" > "$dir/ip.result"
+        "$epoch" "$mono" "$write_ip_ok" "$seq" > "$dir/ip.result"
 }
 
 # start_watch <dir> <ping_mode> <http_ok> <dns_upstream_rc>
@@ -280,7 +408,9 @@ start_watch() {
     wireless_root="${9:-$dir/wireless}"
     brctl_cmd="${10:-$BIN/no-brctl}"
     iwconfig_cmd="${11:-$BIN/no-iwconfig}"
-    rm -rf "$dir" "$WORK/evidence"
+    if [ "${WATCH_PRESERVE_DIR:-0}" != 1 ]; then
+        rm -rf "$dir" "$WORK/evidence"
+    fi
     rm -f "$dir/ping.state"
     mkdir -p "$dir"
     : > "$dir/nfqueue"
@@ -288,6 +418,9 @@ start_watch() {
     printf '100\n' > "$dir/ct_count"
     printf '16384\n' > "$dir/ct_max"
     seed_results "$dir" "$http_ok" "$dns_up" "${6:-0}"
+    [ "${WATCH_SKIP_SEEDED_RESULTS:-0}" = 1 ] && \
+        rm -f "$dir/http.result" "$dir/dns.result" "$dir/ip.result"
+    [ "${WATCH_SKIP_SEEDED_DNS:-0}" = 1 ] && rm -f "$dir/dns.result"
     seed_l2 "$dir"
     uptime_file="${WATCH_UPTIME_FILE:-$MONO_FILE}"
     activity_mono=$(cut -d' ' -f1 "$uptime_file" 2>/dev/null || echo 1000.00)
@@ -301,11 +434,15 @@ start_watch() {
     : > "$PING_LOG"
     : > "$WATCH_ERR_FILE"
     env DEVMON_WATCH_DIR="$dir" \
+        DEVMON_TEST_UBUS_STATE_FILE="${WATCH_TEST_UBUS_STATE_FILE:-}" \
+        DEVMON_TEST_IP_STATE_FILE="${WATCH_TEST_IP_STATE_FILE:-}" \
+        WATCH_TEST_TAIL_SECONDS="${WATCH_TAIL_SECONDS:-0}" \
         DEVMON_SERVICE_LOCK="$WORK/devmon-service.lock" \
         DEVMON_UPTIME="$uptime_file" DEVMON_BOOT_FILE="$BOOT_FILE" \
         DEVMON_ACTIVITY_HISTORY_PATH="$WATCH_ACTIVITY_FILE" \
         DEVMON_ACTIVITY_DEVICE_HISTORY_PATH="$dir/activity-devices.tsv" \
         DEVMON_UCI_CMD="$uci_cmd" DEVMON_UBUS_CMD="$BIN/ubus" \
+        DEVMON_JSONFILTER_CMD="$BIN/jsonfilter" JSON_PYTHON="$JSON_PYTHON" \
         DEVMON_IP_CMD="$BIN/ip" DEVMON_PING_CMD="$BIN/ping" \
         DEVMON_NETDEV="$dir/netdev" DEVMON_ARP="$dir/arp" \
         DEVMON_SOFTNET="$dir/softnet" \
@@ -318,6 +455,7 @@ start_watch() {
         DEVMON_BRIDGE_CMD="$bridge_cmd" DEVMON_IW_CMD="$iw_cmd" \
         DEVMON_BRCTL_CMD="$brctl_cmd" DEVMON_IWCONFIG_CMD="$iwconfig_cmd" \
         DEVMON_WIRELESS_ROOT="$wireless_root" \
+        DEVMON_TEST_IW_STATE_FILE="${WATCH_IW_STATE_FILE:-}" \
         DEVMON_WAN_CAPTURE_SCRIPT="$BIN/wan-capture" \
         DEVMON_NSLOOKUP_CMD="$BIN/no-nslookup" \
         DEVMON_CURL_CMD="$BIN/no-curl" \
@@ -346,9 +484,7 @@ start_watch() {
 }
 
 stop_watch() {
-    # Let the watcher's TERM trap release its worker children. Killing only the
-    # outer shell with -9 leaves those children behind on the Windows/BusyBox
-    # compatibility runtime and makes later timing scenarios flaky.
+    # Give TERM enough time to reap workers and persist any active evidence.
     stop_pids="$WATCH_PID"
     if [ -n "${CUR_DIR:-}" ] && [ -f "$CUR_DIR/watch.pid" ]; then
         recorded_pid=$(cat "$CUR_DIR/watch.pid" 2>/dev/null)
@@ -361,11 +497,33 @@ stop_watch() {
     for stop_pid in $stop_pids; do
         kill -TERM "$stop_pid" 2>/dev/null
     done
-    sleep 1
-    for stop_pid in $stop_pids; do
-        kill -9 "$stop_pid" 2>/dev/null
+    stop_wait=0
+    stop_running=1
+    while [ "$stop_wait" -lt 35 ]; do
+        stop_running=0
+        for stop_pid in $stop_pids; do
+            kill -0 "$stop_pid" 2>/dev/null || continue
+            if [ -r "/proc/$stop_pid/stat" ]; then
+                read -r stop_stat < "/proc/$stop_pid/stat" || continue
+                stop_stat=${stop_stat##*) }
+                case "$stop_stat" in Z\ *) continue ;; esac
+            fi
+            stop_running=1
+        done
+        [ "$stop_running" = 1 ] || break
+        sleep 1
+        stop_wait=$((stop_wait + 1))
     done
+    if [ "$stop_running" = 1 ]; then
+        fail "watcher TERM shutdown timed out after 35s"
+        for stop_pid in $stop_pids; do
+            kill -9 "$stop_pid" 2>/dev/null
+        done
+    fi
     wait "$WATCH_PID" 2>/dev/null
+    stop_rc=$?
+    [ "$stop_rc" = 0 ] || fail "watcher TERM shutdown exited with $stop_rc"
+    [ "$stop_running" = 0 ] && [ "$stop_rc" = 0 ]
 }
 
 # wait_status <dir> <max_seconds>
@@ -404,12 +562,14 @@ state_of() {
 # mono explicitly and does not call this helper.
 refresh_result_mono() {
     dir=$1
-    mono=$(cut -d' ' -f1 "$MONO_FILE" 2>/dev/null || echo 0)
+    mono=$(cut -d' ' -f1 "${WATCH_UPTIME_FILE:-$MONO_FILE}" 2>/dev/null || echo 0)
+    epoch=$("${WATCH_CLOCK_DATE_CMD:-date}" +%s 2>/dev/null || date +%s)
     for result_name in http.result dns.result ip.result; do
         result_file="$dir/$result_name"
         [ -f "$result_file" ] || continue
         result_tmp="$result_file.tmp"
-        awk -v m="$mono" '{ sub(/"mono":[^,}]*/, "\"mono\":" m); print }' \
+        awk -v m="$mono" -v t="$epoch" \
+            '{ sub(/"mono":[^,}]*/, "\"mono\":" m); sub(/"ts":[^,}]*/, "\"ts\":" t); print }' \
             "$result_file" > "$result_tmp" 2>/dev/null || continue
         mv "$result_tmp" "$result_file" 2>/dev/null
     done
@@ -439,6 +599,32 @@ degraded_of() {
 event_traces() {
     { [ -f "$1/spool/event.meta" ] || \
       ls -1 "$1/overflow" 2>/dev/null | grep -q .; } && echo yes || echo no
+}
+closed_event_dir() {
+    for closed_dir in "$1"/overflow/*; do
+        [ -d "$closed_dir" ] || continue
+        printf '%s\n' "$closed_dir"
+        return 0
+    done
+    return 1
+}
+assert_event_rows_ordered_once() {
+    event_rows_file="$1"
+    awk -F '\t' '
+        NF < 2 || $1 !~ /^[0-9]+([.][0-9]+)?$/ || $2 !~ /^[0-9]+$/ {
+            invalid = 1
+        }
+        NR > 1 && (($1 + 0) <= (previous_mono + 0) || ($2 + 0) < (previous_epoch + 0)) {
+            invalid = 1
+        }
+        { previous_mono = $1
+          previous_epoch = $2
+          count++ }
+        END {
+            if (invalid || count == 0) exit 1
+            print count
+        }
+    ' "$event_rows_file"
 }
 
 begin "pub-only loss stays normal and records degraded, no event"
@@ -471,6 +657,37 @@ stop_watch
 [ ! -e "$WD_MAN/capture.calls" ] || fail "manual mark launched a blocking capture"
 grep -q 'state=manual-no-window' "$WD_MAN"/overflow/*/snapshots/00-wan-capture.txt 2>/dev/null || fail "manual capture omission is not explicit"
 finish "manual marks do not wait for passive traffic"
+
+begin "a false-alarm degraded closing tick is recorded once in during.tsv"
+WD_CLOSE_DEGRADED="$WORK/watch.close-degraded"
+CUR_DIR="$WD_CLOSE_DEGRADED"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/close-degraded-ubus.state"
+printf 'down-once\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+start_watch "$WD_CLOSE_DEGRADED" fail 0 1
+wait_status "$WD_CLOSE_DEGRADED" 40 || { stop_watch; fail "no status.json"; }
+wait_state "$WD_CLOSE_DEGRADED" suspect 30 || \
+    { stop_watch; fail "WAN-down sample did not enter suspect"; }
+CLOSE_DEGRADED_ROWS_BEFORE=$(wc -l < "$WD_CLOSE_DEGRADED/spool/during.tsv")
+printf 'partial\n' > "$WD_CLOSE_DEGRADED/ping.state"
+write_results "$WD_CLOSE_DEGRADED" 2 0 2 1
+wait_state "$WD_CLOSE_DEGRADED" normal 40 || \
+    { stop_watch; fail "false alarm did not close (state $(state_of "$WD_CLOSE_DEGRADED"))"; }
+stop_watch
+CLOSE_DEGRADED_EVENT=$(closed_event_dir "$WD_CLOSE_DEGRADED") || \
+    fail "false-alarm event was not preserved in overflow"
+CLOSE_DEGRADED_ROWS="$CLOSE_DEGRADED_EVENT/during.tsv"
+[ -s "$CLOSE_DEGRADED_ROWS" ] || fail "degraded false-alarm has no during rows"
+CLOSE_DEGRADED_COUNT=$(assert_event_rows_ordered_once "$CLOSE_DEGRADED_ROWS") || \
+    fail "during rows are unordered, duplicated, or invalid"
+[ "$CLOSE_DEGRADED_COUNT" -ge "$CLOSE_DEGRADED_ROWS_BEFORE" ] || \
+    fail "false-alarm close lost previously sampled during rows"
+awk -F '\t' '$5 == 2 && $6 == 3 && $9 == 2 { matching++ }
+    END { if (matching != 1) exit 1 }' "$CLOSE_DEGRADED_ROWS" || \
+    fail "false-alarm closing tick was missing or recorded more than once"
+grep -q '^end_state=degraded$' "$CLOSE_DEGRADED_EVENT/event.meta" || \
+    fail "degraded closing tick changed the event end state"
+WATCH_TEST_UBUS_STATE_FILE=
+finish "degraded false-alarm closing tick is preserved once"
 
 begin "healthy HTTP overrides a direct-DNS timeout"
 WD_S1B="$WORK/watch.s1b"
@@ -512,58 +729,247 @@ stop_watch
 st=$(state_of "$WD_S2")
 [ "$st" = "suspect" ] || [ "$st" = "outage" ] || fail "expected suspect/outage, got '$st'"
 [ "$(event_traces "$WD_S2")" = "yes" ] || fail "real break created no event"
-[ -f "$WD_S2/spool/portal.tsv" ] || fail "real break did not create portal evidence"
-grep -q '^-' "$WD_S2/spool/activity.tsv" || \
+S2_EVENT_DIR=$(closed_event_dir "$WD_S2") || fail "stopped outage was not preserved in overflow"
+[ -f "$S2_EVENT_DIR/portal.tsv" ] || fail "real break did not create portal evidence"
+grep -q '^-' "$S2_EVENT_DIR/activity.tsv" || \
     fail "event omitted its aggregate pre-event activity sample"
-grep -q 'pre' "$WD_S2/spool/activity.tsv" || \
+grep -q 'pre' "$S2_EVENT_DIR/activity.tsv" || \
     fail "event omitted the available pre-event aggregate sample"
 grep -Eq '192\.0\.2\.|02:00:00|syntheticclient|br-lan|eth1' \
-    "$WD_S2/spool/activity.tsv" && \
+    "$S2_EVENT_DIR/activity.tsv" && \
     fail "aggregate activity evidence retained a device or interface identity"
-grep -q '192.0.2.10' "$WD_S2/spool/activity-devices.tsv" || \
+grep -q '192.0.2.10' "$S2_EVENT_DIR/activity-devices.tsv" || \
     fail "event omitted the observed LAN device address"
-grep -q '02:11:22:33:44:55' "$WD_S2/spool/activity-devices.tsv" || \
+grep -q '02:11:22:33:44:55' "$S2_EVENT_DIR/activity-devices.tsv" || \
     fail "event omitted the observed LAN device MAC address"
-grep -q 'syntheticclient' "$WD_S2/spool/activity-devices.tsv" || \
+grep -q 'syntheticclient' "$S2_EVENT_DIR/activity-devices.tsv" || \
     fail "event omitted the observed DHCP hostname"
 [ "$(wc -l < "$WD_S2/capture.calls" 2>/dev/null)" = 1 ] || fail "event did not capture exactly once after portal completion"
 grep -q 'eth1.*192.0.2.10.*192.0.2.1 192.0.2.2 192.0.2.3 203.0.113.53' "$WD_S2/capture.calls" || fail "capture lacks WAN identity or upstream/public target set"
-grep -q 'unavailable' "$WD_S2/spool/portal.tsv" 2>/dev/null || \
+grep -q 'unavailable' "$S2_EVENT_DIR/portal.tsv" 2>/dev/null || \
     fail "no-curl portal evidence must say unavailable"
 awk -F '\t' '$1 == "meta" && $2 == "l2-snapshot" && $3 == 1 { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "first LAN-side snapshot lacks bounded metadata"
 awk -F '\t' '$1 == "net" && $2 == "br-lan" && $3 == 1000 && $4 == 10 { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "first LAN-side snapshot lacks interface counters"
 awk -F '\t' '$1 == "arp" && $2 == "br-lan" && $3 == "0x2" && $4 == 2 { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "ARP evidence was not aggregated without addresses"
 awk -F '\t' '$1 == "fdb" && $2 == "unavailable" { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "missing bridge command did not degrade cleanly"
 awk -F '\t' '$1 == "wifi" && $2 == "-" && $3 == "no-wireless" { found=1 }
-    END { exit !found }' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || \
+    END { exit !found }' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || \
     fail "missing wireless devices did not degrade cleanly"
 awk -F '\t' '$1 == "delta" && $2 == "net" && $3 == "br-lan" &&
     $4 == "RX_bytes" && $5 == 120 { found=1 } END { exit !found }' \
-    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    "$S2_EVENT_DIR/snapshots/l2_002.txt" 2>/dev/null || \
     fail "second LAN-side snapshot did not compute the interface delta"
 awk -F '\t' '$1 == "delta" && $2 == "softnet" && $3 == 0 &&
     $4 == "dropped" && $5 == 1 { found=1 } END { exit !found }' \
-    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    "$S2_EVENT_DIR/snapshots/l2_002.txt" 2>/dev/null || \
     fail "second LAN-side snapshot did not compute the softnet delta"
 awk -F '\t' '$1 == "delta" && $2 == "softnet" && $3 == 1 &&
     $4 == "processed" && $5 == 20 { found=1 } END { exit !found }' \
-    "$WD_S2/spool/snapshots/l2_002.txt" 2>/dev/null || \
+    "$S2_EVENT_DIR/snapshots/l2_002.txt" 2>/dev/null || \
     fail "softnet hexadecimal counters were not decoded"
-grep -qF 'aa:bb:cc' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null && \
+grep -qF 'aa:bb:cc' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null && \
     fail "LAN-side evidence retained raw MAC addresses"
-grep -qF '192.0.2.10' "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null && \
+grep -qF '192.0.2.10' "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null && \
     fail "LAN-side evidence retained a raw IP address"
-[ "$(wc -c < "$WD_S2/spool/snapshots/l2_001.txt" 2>/dev/null || echo 999999)" -lt 16384 ] || \
+[ "$(wc -c < "$S2_EVENT_DIR/snapshots/l2_001.txt" 2>/dev/null || echo 999999)" -lt 16384 ] || \
     fail "LAN-side snapshot exceeded its bounded size"
 finish "real break escalated to an event"
+
+begin "TERM closes an active event as interrupted without losing evidence"
+WD_INTERRUPT="$WORK/watch.interrupted"
+CUR_DIR="$WD_INTERRUPT"
+WATCH_TAIL_SECONDS=60
+start_watch "$WD_INTERRUPT" fail 0 1
+WATCH_TAIL_SECONDS=
+wait_status "$WD_INTERRUPT" 40 || { stop_watch; fail "no status.json for interrupted-event fixture"; }
+wait_state "$WD_INTERRUPT" outage 40 || \
+    { stop_watch; fail "interrupted-event fixture did not reach outage"; }
+wait_path "$WD_INTERRUPT/spool/snapshots/l2_002.txt" 40 || \
+    { stop_watch; fail "interrupted-event fixture has no second LAN snapshot"; }
+printf 'ok\n' > "$WD_INTERRUPT/ping.state"
+write_results "$WD_INTERRUPT" 2 0 2 1
+wait_state "$WD_INTERRUPT" recovering 40 || \
+    { stop_watch; fail "interrupted-event fixture did not reach its recovery tail"; }
+cp -R "$WD_INTERRUPT/spool" "$WORK/interrupted-before"
+stop_watch
+INTERRUPTED_EVENT_DIR=$(closed_event_dir "$WD_INTERRUPT") || \
+    fail "TERM moved no active event into overflow"
+grep -q '^end_state=interrupted$' "$INTERRUPTED_EVENT_DIR/event.meta" || \
+    fail "TERM-closed event did not record end_state=interrupted"
+[ "$(grep -c '^end_state=' "$INTERRUPTED_EVENT_DIR/event.meta")" = 1 ] || \
+    fail "TERM-closed event recorded more than one end state"
+[ "$(grep -c '^closed_utc=' "$INTERRUPTED_EVENT_DIR/event.meta")" = 1 ] || \
+    fail "TERM-closed event recorded more than one closure"
+[ -s "$INTERRUPTED_EVENT_DIR/during.tsv" ] || \
+    fail "interrupted event lost during samples"
+[ -s "$INTERRUPTED_EVENT_DIR/recover.tsv" ] || \
+    fail "interrupted event lost recovery samples"
+[ -s "$INTERRUPTED_EVENT_DIR/portal.tsv" ] || \
+    fail "interrupted event lost portal evidence"
+[ -s "$INTERRUPTED_EVENT_DIR/upstream.tsv" ] || \
+    fail "interrupted event lost upstream evidence"
+[ -s "$INTERRUPTED_EVENT_DIR/snapshots/l2_001.txt" ] || \
+    fail "interrupted event lost its first LAN snapshot"
+[ -s "$INTERRUPTED_EVENT_DIR/snapshots/l2_002.txt" ] || \
+    fail "interrupted event lost its second LAN snapshot"
+for interrupted_evidence in during.tsv recover.tsv portal.tsv upstream.tsv; do
+    interrupted_bytes=$(wc -c < "$WORK/interrupted-before/$interrupted_evidence")
+    head -c "$interrupted_bytes" "$INTERRUPTED_EVENT_DIR/$interrupted_evidence" \
+        > "$WORK/interrupted-prefix.tsv"
+    cmp "$WORK/interrupted-before/$interrupted_evidence" "$WORK/interrupted-prefix.tsv" || \
+        fail "TERM shutdown changed existing $interrupted_evidence"
+done
+for interrupted_snapshot in l2_001.txt l2_002.txt; do
+    cmp "$WORK/interrupted-before/snapshots/$interrupted_snapshot" \
+        "$INTERRUPTED_EVENT_DIR/snapshots/$interrupted_snapshot" || \
+        fail "TERM shutdown changed existing $interrupted_snapshot"
+done
+WATCH_EXPORT_LUA="${DEVMON_TEST_LUA:-lua5.1}"
+if command -v "$WATCH_EXPORT_LUA" >/dev/null 2>&1; then
+    "$WATCH_EXPORT_LUA" "$ROOT/../ipk/data/usr/lib/lua/devmon/diagnostics.lua" \
+        export-event "$INTERRUPTED_EVENT_DIR" 262144 > "$WD_INTERRUPT/export.json" || \
+        fail "interrupted overflow event could not be exported"
+    "$JSON_PYTHON" - "$WD_INTERRUPT/export.json" <<'PY' || fail "interrupted event export lost its evidence or end state"
+import json, sys
+event = json.load(open(sys.argv[1]))
+assert event["meta"]["end_state"] == "interrupted", event["meta"]
+assert event["during"], event
+assert event["recover"], event
+assert event["portal"], event
+assert event["upstream"], event
+assert len(event["snapshots"]) >= 2, event
+PY
+else
+    echo "  SKIP: interrupted event Lua export ($WATCH_EXPORT_LUA missing)"
+fi
+finish "TERM preserves active event evidence with an interrupted end state"
+
+begin "restart persists an unclosed event before replacing the spool"
+WD_RESTART="$WORK/watch.restart"
+CUR_DIR="$WD_RESTART"
+rm -rf "$WD_RESTART" "$WORK/evidence"
+mkdir -p "$WD_RESTART/spool/snapshots" "$WD_RESTART/overflow"
+cat > "$WD_RESTART/spool/event.meta" <<'EOF'
+id=E20261221T000000-001
+started_utc=2026-12-21T00:00:00Z
+started_mono=1000.00
+layers=pub+wan
+probe_interval=1
+confirm_fail=1
+recover_ok=1
+tail_seconds=0
+EOF
+printf '1000.00\t1797801600\t0\t-\t0\t3\n' > "$WD_RESTART/spool/during.tsv"
+printf '1001.00\t1797801601\t1\t192.0.2.10\t3\t3\n' > "$WD_RESTART/spool/recover.tsv"
+printf 'portal\tstart\t0\t-1\t0\tunavailable\tno-curl\t-\n' > "$WD_RESTART/spool/portal.tsv"
+printf 'start\t192.0.2.1\t0\tok\t1\t3\n' > "$WD_RESTART/spool/upstream.tsv"
+printf 'snapshot-before-restart\n' > "$WD_RESTART/spool/snapshots/l2_001.txt"
+cp -R "$WD_RESTART/spool" "$WORK/restart-before"
+WATCH_PRESERVE_DIR=1
+start_watch "$WD_RESTART" ok 2 0
+wait_status "$WD_RESTART" 40 || { stop_watch; fail "no status.json for restart-recovery fixture"; }
+wait_path "$WD_RESTART/overflow/E20261221T000000-001/event.meta" 40 || \
+    { stop_watch; fail "restart did not persist the unclosed event"; }
+grep -q '^end_state=interrupted$' \
+    "$WD_RESTART/overflow/E20261221T000000-001/event.meta" || \
+    fail "restart recovery did not mark the event interrupted"
+for restart_evidence in during.tsv recover.tsv portal.tsv upstream.tsv snapshots/l2_001.txt; do
+    cmp "$WORK/restart-before/$restart_evidence" \
+        "$WD_RESTART/overflow/E20261221T000000-001/$restart_evidence" || \
+        fail "restart recovery changed recorded $restart_evidence"
+done
+stop_watch
+WATCH_PRESERVE_DIR=
+finish "restart closes an unclosed event before initializing a new spool"
+
+begin "failed restart persistence retains the spool for a successful retry"
+WD_RETRY="$WORK/watch.restart-retry"
+CUR_DIR="$WD_RETRY"
+rm -rf "$WD_RETRY" "$WORK/evidence"
+mkdir -p "$WD_RETRY/overflow"
+cp -R "$WORK/restart-before" "$WD_RETRY/spool"
+printf 'occupied\n' > "$WD_RETRY/overflow/E20261221T000000-001"
+WATCH_PRESERVE_DIR=1
+start_watch "$WD_RETRY" ok 2 0
+RETRY_WAIT=0
+RETRY_RUNNING=1
+while [ "$RETRY_WAIT" -lt 40 ]; do
+    if ! kill -0 "$WATCH_PID" 2>/dev/null; then
+        RETRY_RUNNING=0
+        break
+    fi
+    if [ -r "/proc/$WATCH_PID/stat" ]; then
+        read -r RETRY_STAT < "/proc/$WATCH_PID/stat"
+        RETRY_STAT=${RETRY_STAT##*) }
+        case "$RETRY_STAT" in Z\ *) RETRY_RUNNING=0; break ;; esac
+    fi
+    sleep 1
+    RETRY_WAIT=$((RETRY_WAIT + 1))
+done
+if [ "$RETRY_RUNNING" = 1 ]; then
+    fail "failed restart persistence did not exit within 40s"
+    stop_watch
+fi
+wait "$WATCH_PID" 2>/dev/null
+RETRY_EXIT=$?
+[ "$RETRY_EXIT" = 1 ] || fail "failed restart persistence exited with $RETRY_EXIT"
+grep -q '^end_state=interrupted$' "$WD_RETRY/spool/event.meta" || \
+    fail "failed restart persistence omitted its interrupted end state"
+cmp "$WORK/restart-before/during.tsv" "$WD_RETRY/spool/during.tsv" || \
+    fail "failed restart persistence replaced the recorded window"
+[ ! -e "$WD_RETRY/status.json" ] || fail "failed persistence started a new watcher window"
+rm -f "$WD_RETRY/overflow/E20261221T000000-001"
+start_watch "$WD_RETRY" ok 2 0
+wait_status "$WD_RETRY" 40 || { stop_watch; fail "retry did not start after preserving the event"; }
+stop_watch
+[ "$(grep -c '^end_state=' "$WD_RETRY/overflow/E20261221T000000-001/event.meta")" = 1 ] || \
+    fail "retry recorded a duplicate end state"
+[ "$(grep -c '^closed_utc=' "$WD_RETRY/overflow/E20261221T000000-001/event.meta")" = 1 ] || \
+    fail "retry recorded a duplicate closure"
+cmp "$WORK/restart-before/during.tsv" "$WD_RETRY/overflow/E20261221T000000-001/during.tsv" || \
+    fail "retry changed the recorded window"
+WATCH_PRESERVE_DIR=
+finish "failed restart persistence is explicit and retryable"
+
+begin "restart leaves an already exported event closed once"
+WD_CLOSED_RESTART="$WORK/watch.closed-restart"
+CUR_DIR="$WD_CLOSED_RESTART"
+rm -rf "$WD_CLOSED_RESTART" "$WORK/evidence"
+mkdir -p "$WD_CLOSED_RESTART/spool" "$WORK/evidence"
+cat > "$WD_CLOSED_RESTART/spool/event.meta" <<'EOF'
+id=E20261221T000000-002
+started_utc=2026-12-21T00:00:00Z
+started_mono=1000.00
+layers=pub
+closed_utc=2026-12-21T00:01:00Z
+end_state=recovered
+marks=
+EOF
+printf '{"meta":{"id":"E20261221T000000-002","end_state":"recovered"}}\n' \
+    > "$WORK/evidence/E20261221T000000-002.json"
+cp "$WORK/evidence/E20261221T000000-002.json" "$WORK/closed-restart-before.json"
+WATCH_PRESERVE_DIR=1
+start_watch "$WD_CLOSED_RESTART" ok 2 0
+wait_status "$WD_CLOSED_RESTART" 40 || { stop_watch; fail "no status.json for already-closed restart fixture"; }
+grep -q '"event":null' "$WD_CLOSED_RESTART/status.json" || \
+    fail "restart reopened an already exported event"
+stop_watch
+cmp "$WORK/closed-restart-before.json" "$WORK/evidence/E20261221T000000-002.json" || \
+    fail "restart replaced an already exported event"
+[ "$(grep -c '^end_state=' "$WD_CLOSED_RESTART/spool/event.meta")" = 1 ] || \
+    fail "restart closed an already exported event again"
+[ ! -e "$WD_CLOSED_RESTART/overflow/E20261221T000000-002" ] || \
+    fail "restart duplicated an already exported event in overflow"
+WATCH_PRESERVE_DIR=
+finish "restart preserves an already exported event without duplicate closure"
 
 begin "LAN-side parsers aggregate bridge and Wi-Fi counters without identifiers"
 WD_S2B="$WORK/watch.s2b"
@@ -605,7 +1011,8 @@ wait_status "$WD_S2B" 40 || fail "no status.json for parser fixture"
 wait_path "$WD_S2B/spool/snapshots/l2_001.txt" 40 || \
     fail "parser fixture produced no LAN-side snapshot"
 stop_watch
-L2_FIX="$WD_S2B/spool/snapshots/l2_001.txt"
+L2_EVENT_DIR=$(closed_event_dir "$WD_S2B") || fail "stopped parser fixture was not preserved in overflow"
+L2_FIX="$L2_EVENT_DIR/snapshots/l2_001.txt"
 awk -F '\t' '$1 == "fdb" && $2 == "master" && $3 == "lan1" &&
     $4 == "reachable" && $5 == 2 { found=1 } END { exit !found }' "$L2_FIX" || \
     fail "bridge FDB parser did not aggregate by scope/port/state"
@@ -615,7 +1022,7 @@ awk -F '\t' '$1 == "fdb" && $2 == "self" && $3 == "lan2" &&
 awk -F '\t' '$1 == "wifi" && $2 == "rai0" && $3 == 2 &&
     $4 == 7 && $5 == 1 && $6 == 300 && $7 == 400 &&
     $8 == -45 && $9 == -50 && $10 == 12 && NF == 11 &&
-    $11 ~ /^[0-9]+$/ { found=1 }
+    $11 == "complete" { found=1 }
     END { exit !found }' "$L2_FIX" || \
     fail "Wi-Fi station parser did not aggregate counters"
 [ "$(awk -F '\t' '$1 == "wifistation" && NF == 5 {n++} END{print n+0}' "$L2_FIX")" = 2 ] || \
@@ -632,17 +1039,17 @@ sed -n '/^network_snapshot_delta()/,/^}/p' "$WATCH" > "$DELTA_FN"
 [ -s "$DELTA_FN" ] || fail "could not extract network_snapshot_delta"
 . "$DELTA_FN"
 cat > "$WORK/l2-old.txt" <<'EOF'
-wifi	rai0	2	10	1	1000	2000	-50	-60	5	77
+wifi	rai0	2	10	1	1000	2000	-50	-60	5	complete
 wifistation	rai0	02:11:22:33:44:55	5	-50
 wifistation	rai0	02:11:22:33:44:56	10	-60
 EOF
 cat > "$WORK/l2-same.txt" <<'EOF'
-wifi	rai0	2	11	1	1200	2300	-49	-58	5	77
+wifi	rai0	2	11	1	1200	2300	-49	-58	5	complete
 wifistation	rai0	02:11:22:33:44:55	8	-49
 wifistation	rai0	02:11:22:33:44:56	15	-58
 EOF
 cat > "$WORK/l2-changed.txt" <<'EOF'
-wifi	rai0	2	20	2	2500	3000	-45	-55	2	88
+wifi	rai0	2	20	2	2500	3000	-45	-55	2	complete
 wifistation	rai0	02:11:22:33:44:56	20	-55
 wifistation	rai0	02:11:22:33:44:57	2	-45
 EOF
@@ -654,6 +1061,9 @@ printf '%s\n' "$same_delta" | grep -q '^delta	wifi	rai0	tx_retries	1$' || \
     fail "same station set did not preserve aggregate retry delta"
 printf '%s\n' "$same_delta" | grep -q '^station-delta	rai0	02:11:22:33:44:55	inactive	3$' || \
     fail "same station set did not preserve per-station inactive delta"
+unreadable_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-unavailable.txt")
+printf '%s\n' "$unreadable_delta" | grep -q 'station-leave' && \
+    fail "an unreadable station list was treated as an empty set"
 changed_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-changed.txt")
 printf '%s\n' "$changed_delta" | grep -q '^wifi-set	rai0	2	2$' || \
     fail "station-set change was not labelled"
@@ -663,10 +1073,89 @@ printf '%s\n' "$changed_delta" | grep -q '^station-leave	rai0	02:11:22:33:44:55$
     fail "station leave was not reported"
 printf '%s\n' "$changed_delta" | grep -q '^delta	wifi	' && \
     fail "station-set change produced a misleading aggregate delta"
-unavailable_delta=$(network_snapshot_delta "$WORK/l2-old.txt" "$WORK/l2-unavailable.txt")
-printf '%s\n' "$unavailable_delta" | grep -q 'station-leave' && \
-    fail "an unreadable station list was treated as an empty set"
+printf '%s\n' "$changed_delta" | grep -q '^station-delta	rai0	02:11:22:33:44:56	' && \
+    fail "station-set change produced a per-station delta"
 finish "Wi-Fi counter deltas stay scoped to an unchanged station set"
+
+begin "production Wi-Fi snapshots detect equal-count station replacement"
+WD_S2B_REPLACE="$WORK/watch.s2b-replace"
+CUR_DIR="$WD_S2B_REPLACE"
+cat > "$BIN/iw-l2-replace" <<'STUB'
+#!/bin/sh
+state=$(cat "$DEVMON_TEST_IW_STATE_FILE" 2>/dev/null)
+case "$state" in
+    initial)
+        cat <<'EOF'
+Station 02:11:22:33:44:55 (on rai0)
+	inactive time:	5 ms
+	signal:  	-50 dBm
+	rx bytes:	1000
+	tx bytes:	1000
+	tx retries:	10
+	tx failed:	1
+Station 02:11:22:33:44:56 (on rai0)
+	inactive time:	10 ms
+	signal:  	-60 dBm
+	rx bytes:	0
+	tx bytes:	1000
+	tx retries:	0
+	tx failed:	0
+EOF
+        ;;
+    replacement)
+        cat <<'EOF'
+Station 02:11:22:33:44:56 (on rai0)
+	inactive time:	20 ms
+	signal:  	-55 dBm
+	rx bytes:	1500
+	tx bytes:	1500
+	tx retries:	20
+	tx failed:	2
+Station 02:11:22:33:44:57 (on rai0)
+	inactive time:	2 ms
+	signal:  	-45 dBm
+	rx bytes:	1000
+	tx bytes:	0
+	tx retries:	0
+	tx failed:	0
+EOF
+        ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod +x "$BIN/iw-l2-replace"
+mkdir -p "$WORK/l2-replace-wireless/rai0/wireless"
+printf 'initial\n' > "$WORK/l2-replace-state"
+WATCH_IW_STATE_FILE="$WORK/l2-replace-state"
+start_watch "$WD_S2B_REPLACE" fail 0 1 "$BIN/uci" 0 \
+    "$BIN/no-bridge" "$BIN/iw-l2-replace" "$WORK/l2-replace-wireless"
+wait_status "$WD_S2B_REPLACE" 40 || \
+    { stop_watch; WATCH_IW_STATE_FILE=; fail "no status.json for Wi-Fi replacement fixture"; }
+wait_path "$WD_S2B_REPLACE/spool/snapshots/l2_001.txt" 40 || \
+    { stop_watch; WATCH_IW_STATE_FILE=; fail "first production Wi-Fi snapshot is missing"; }
+printf 'replacement\n' > "$WORK/l2-replace-state"
+wait_path "$WD_S2B_REPLACE/spool/snapshots/l2_002.txt" 40 || \
+    { stop_watch; WATCH_IW_STATE_FILE=; fail "second production Wi-Fi snapshot is missing"; }
+stop_watch
+WATCH_IW_STATE_FILE=
+L2_REPLACE_EVENT_DIR=$(closed_event_dir "$WD_S2B_REPLACE") || \
+    fail "production Wi-Fi replacement event was not preserved"
+L2_REPLACE="$L2_REPLACE_EVENT_DIR/snapshots/l2_002.txt"
+awk -F '\t' '$1 == "wifi" && $2 == "rai0" && $3 == 2 && $4 == 20 &&
+    $5 == 2 && $6 == 2500 && $7 == 1500 && $11 == "complete" { found=1 }
+    END { exit !found }' "$L2_REPLACE" || \
+    fail "production snapshot parser did not collect replacement station totals"
+grep -q '^wifi-set	rai0	2	2$' "$L2_REPLACE" || \
+    fail "equal-count station replacement was not labelled"
+grep -q '^station-join	rai0	02:11:22:33:44:57$' "$L2_REPLACE" || \
+    fail "replacement station was not reported as a join"
+grep -q '^station-leave	rai0	02:11:22:33:44:55$' "$L2_REPLACE" || \
+    fail "replaced station was not reported as a leave"
+grep -q '^delta	wifi	' "$L2_REPLACE" && \
+    fail "station replacement produced a misleading aggregate counter delta"
+grep -q '^station-delta	rai0	02:11:22:33:44:56	' "$L2_REPLACE" && \
+    fail "station replacement produced a per-station delta across changed sets"
+finish "production Wi-Fi snapshots detect equal-count station replacement"
 
 begin "phy80211 and brctl-only firmware still yield Wi-Fi and FDB evidence"
 WD_S2C="$WORK/watch.s2c"
@@ -701,9 +1190,11 @@ wait_status "$WD_S2C" 40 || fail "no status.json for phy80211 fixture"
 wait_path "$WD_S2C/spool/snapshots/l2_001.txt" 40 || \
     fail "phy80211 fixture produced no LAN-side snapshot"
 stop_watch
-L2_PHY="$WD_S2C/spool/snapshots/l2_001.txt"
+L2_PHY_EVENT_DIR=$(closed_event_dir "$WD_S2C") || fail "stopped phy80211 fixture was not preserved in overflow"
+L2_PHY="$L2_PHY_EVENT_DIR/snapshots/l2_001.txt"
 awk -F '\t' '$1 == "wifi" && $2 == "phy1-ap0" && $3 == 1 &&
-    $4 == 2 && $5 == 0 && $6 == 900 && $7 == 1200 { found=1 }
+    $4 == 2 && $5 == 0 && $6 == 900 && $7 == 1200 &&
+    $11 == "complete" { found=1 }
     END { exit !found }' "$L2_PHY" 2>/dev/null || \
     fail "phy80211 symlink was not recognised as a wireless interface"
 awk -F '\t' '$1 == "fdb" && $2 == "brctl" && $3 == "port2" &&
@@ -729,6 +1220,30 @@ stop_watch
 st=$(state_of "$WD_S3")
 [ "$st" = "normal" ] || fail "expected normal after recovery, got '$st'"
 degraded_of "$WD_S3" | grep -q 'pub-only-loss' && fail "pub-only-loss must not appear for a real break"
+S3_EVENT_DIR=$(closed_event_dir "$WD_S3") || fail "recovered event was not preserved in overflow"
+S3_RECOVER="$S3_EVENT_DIR/recover.tsv"
+[ -s "$S3_RECOVER" ] || fail "recovered event is missing its closing recover tick"
+S3_RECOVER_COUNT=$(assert_event_rows_ordered_once "$S3_RECOVER") || \
+    fail "recovered event rows are unordered, duplicated, or invalid"
+[ "$S3_RECOVER_COUNT" -eq 2 ] || \
+    fail "expected recovery transition and closing rows once each, got $S3_RECOVER_COUNT"
+S3_RECOVER_FINAL=$(tail -n 1 "$S3_RECOVER" | cut -f1)
+S3_RECOVER_BEFORE=$(tail -n 2 "$S3_RECOVER" | head -n1 | cut -f1)
+awk -v before="$S3_RECOVER_BEFORE" -v final="$S3_RECOVER_FINAL" \
+    'BEGIN { exit !(final + 0 > before + 0) }' || \
+    fail "recovered closing tick monotonic time did not advance"
+S3_PHASE_HISTORY="$S3_EVENT_DIR/activity-phases.tsv"
+[ -s "$S3_PHASE_HISTORY" ] || fail "recovered event omitted phase boundary history"
+S3_PHASE_COUNT=$(wc -l < "$S3_PHASE_HISTORY")
+[ "$S3_PHASE_COUNT" -ge 2 ] || fail "recovery boundary was not persisted"
+awk -F '\t' '
+    NR == 1 && $2 != "during" { bad = 1 }
+    NR == 2 && $2 != "recovering" { bad = 1 }
+    NR > 2 && $2 != "during" && $2 != "recovering" { exit 1 }
+    END { if (NR < 2 || bad) exit 1 }
+' "$S3_PHASE_HISTORY" || fail "phase history contains invalid transition rows"
+grep -q '^end_state=recovered$' "$S3_EVENT_DIR/event.meta" || \
+    fail "event closing tick changed the recovered end state"
 finish "recovery path works"
 
 begin "memory-pressure label clears when memory recovers"
@@ -802,8 +1317,27 @@ WD_S6="$WORK/watch.s6"
 CUR_DIR="$WD_S6"
 WATCH_ERR_FILE="$WORK/watch.s6.err"
 : > "$WATCH_ERR_FILE"
+WD_S6_UPTIME="$WORK/watch.s6.uptime"
+printf '1000.00 500.00\n' > "$WD_S6_UPTIME"
+cat > "$BIN/watch-s6-date" <<'STUB'
+#!/bin/sh
+case "$1" in
+    +%s)
+        mono=$(cut -d' ' -f1 "$WATCH_TEST_UPTIME_FILE" 2>/dev/null || echo 0)
+        mono=${mono%%.*}
+        awk -v mono="$mono" 'BEGIN { printf "%d\n", 1700000000 + mono }'
+        ;;
+    *) exec date "$@" ;;
+esac
+STUB
+chmod +x "$BIN/watch-s6-date"
+WATCH_UPTIME_FILE="$WD_S6_UPTIME"
+WATCH_CLOCK_DATE_CMD="$BIN/watch-s6-date"
+WATCH_TEST_UPTIME_FILE="$WD_S6_UPTIME"
+export WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
 start_watch "$WD_S6" ok 2 0
 wait_status "$WD_S6" 40 || { stop_watch; fail "no status.json within 40s"; }
+sleep 2
 waited=0
 while [ "$waited" -lt 30 ]; do
     [ -f "$WD_S6/upstream.baseline.tsv" ] && break
@@ -811,25 +1345,67 @@ while [ "$waited" -lt 30 ]; do
     waited=$((waited + 1))
 done
 [ -f "$WD_S6/upstream.baseline.tsv" ] || { stop_watch; fail "normal state produced no upstream baseline"; }
-base_rows=$(wc -l < "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+base_rows=$(awk -F '\t' 'NR > 1 && NF == 7 { n++ } END { print n + 0 }' \
+    "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
 [ "$base_rows" -eq 3 ] || { stop_watch; fail "baseline expected 3 targets, got '$base_rows'"; }
 grep -q 'baseline' "$WD_S6/upstream.baseline.tsv" || { stop_watch; fail "baseline stage missing"; }
+baseline_metadata=$(sed -n '1p' "$WD_S6/upstream.baseline.tsv")
+printf '%s\n' "$baseline_metadata" | awk -F '\t' \
+    '$1 == "meta" && $2 == "" && $3 ~ /^[0-9]+$/ && $4 == 3 { ok=1 } END { exit !ok }' \
+    || { stop_watch; fail "baseline metadata does not identify its monotonic sample and three expected targets"; }
+baseline_target_rows=$(awk -F '\t' 'NR > 1 { print $3 }' \
+    "$WD_S6/upstream.baseline.tsv" | sort | tr '\n' ' ')
+[ "$baseline_target_rows" = "192.0.2.1 192.0.2.2 192.0.2.3 " ] || \
+    fail "baseline target set is incomplete or unexpected: '$baseline_target_rows'"
+status_waited=0
+while [ "$status_waited" -lt 10 ]; do
+    grep -q '"baseline":1}' "$WD_S6/status.json" 2>/dev/null && break
+    sleep 1
+    status_waited=$((status_waited + 1))
+done
+grep -q '"upstream":{"ok":0,"total":0,"state":"unknown","detail":"","elapsed_ms":0,"age":-1,"baseline":1}' \
+    "$WD_S6/status.json" 2>/dev/null || \
+    fail "baseline refresh leaked its probe result into watcher status"
+[ "$(state_of "$WD_S6")" = "normal" ] || \
+    fail "healthy baseline capture changed the watcher state"
 # The RTT column must survive BusyBox printf: ping reports "time=3.2 ms", and
 # handing that float to %d used to publish 0 in the target runtime while every local
 # (gawk) run stayed green.
 baseline_rtts=$(awk -F'\t' '$6 == "ok" && $7 + 0 > 0 { n++ } END { print n + 0 }' \
     "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
-[ "${baseline_rtts:-0}" -eq "$(grep -c 'ok' "$WD_S6/upstream.baseline.tsv" 2>/dev/null)" ] || \
+baseline_ok_rows=$(awk -F '\t' 'NR > 1 && $6 == "ok" { n++ } END { print n + 0 }' \
+    "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+[ "${baseline_rtts:-0}" -eq "$baseline_ok_rows" ] || \
     fail "baseline RTT collapsed to 0 (rounded=$baseline_rtts)"
 baseline_probes=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 [ "$baseline_probes" -ge 1 ] || fail "baseline did not probe the fixed upstream target"
+baseline_saved_mono=$(printf '%s\n' "$baseline_metadata" | awk -F '\t' '{ print $3 }')
+baseline_row_ts=$(awk -F '\t' 'NR == 2 { print $1; exit }' \
+    "$WD_S6/upstream.baseline.tsv")
+baseline_epoch_delta=$((baseline_row_ts - 1700000000 - baseline_saved_mono))
+[ "$baseline_epoch_delta" -ge -2 ] && [ "$baseline_epoch_delta" -le 0 ] || \
+    fail "baseline wall clock did not follow the fake uptime within probe completion: delta $baseline_epoch_delta"
+printf '1100.00 500.00\n' > "$WD_S6_UPTIME"
+refresh_result_mono "$WD_S6"
 sleep 3
 after_baseline=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 [ "$after_baseline" -eq "$baseline_probes" ] || \
     fail "normal steady state repeated the upstream baseline ($baseline_probes -> $after_baseline)"
 # A real break requires HTTP/DNS failing too; pub-only loss stays normal.
 # Replace the worker results and flip ping, since these workers are disabled.
-write_results "$WD_S6" 0 1 2 0
+stale_event_mono=$((baseline_saved_mono + 301))
+printf '%s.00 500.00\n' "$stale_event_mono" > "$WD_S6_UPTIME"
+refresh_result_mono "$WD_S6"
+stale_epoch=$("$WATCH_CLOCK_DATE_CMD" +%s)
+cat > "$WD_S6/http.result" <<EOF
+{"ts":$stale_epoch,"mono":$stale_event_mono,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}
+EOF
+cat > "$WD_S6/dns.result" <<EOF
+{"ts":$stale_epoch,"mono":$stale_event_mono,"elapsed_ms":10,"local_rc":0,"upstream_rc":1,"seq":2}
+EOF
+cat > "$WD_S6/ip.result" <<EOF
+{"ts":$stale_epoch,"mono":$stale_event_mono,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}
+EOF
 printf 'fail\n' > "$WD_S6/ping.state"
 # Wait for the confirmed outage, not just suspect: a suspect window can close
 # as a false alarm before the recovering stage (and its probe) ever runs.
@@ -838,16 +1414,28 @@ waited=0
 while [ "$waited" -lt 30 ]; do
     if [ -s "$WD_S6/spool/upstream.tsv" ]; then break; fi
     for ov in "$WD_S6"/overflow/*; do
-        if [ -s "$ov/upstream.tsv" ]; then break 2; fi
+        if [ -s "$ov/upstream.tsv" ]; then
+            UPSTREAM_TSV="$ov/upstream.tsv"
+            break 2
+        fi
     done
     sleep 1
     waited=$((waited + 1))
 done
-UPSTREAM_TSV="$WD_S6/spool/upstream.tsv"
+if [ -z "${UPSTREAM_TSV:-}" ] || [ ! -s "$UPSTREAM_TSV" ]; then
+    UPSTREAM_TSV="$WD_S6/spool/upstream.tsv"
+fi
 if [ ! -s "$UPSTREAM_TSV" ]; then
     UPSTREAM_TSV=$(ls -1 "$WD_S6"/overflow/*/upstream.tsv 2>/dev/null | head -n1)
 fi
 [ -n "$UPSTREAM_TSV" ] && [ -s "$UPSTREAM_TSV" ] || fail "event produced no upstream rows"
+baseline_event_rows=$(awk -F '\t' '$2 == "baseline" { n++ } END { print n + 0 }' \
+    "$UPSTREAM_TSV" 2>/dev/null)
+[ "${baseline_event_rows:-0}" -eq 0 ] || \
+    fail "stale healthy upstream baseline was copied into the event"
+[ "$(awk -F '\t' '$1 == "meta" { n++ } END { print n + 0 }' \
+    "$UPSTREAM_TSV" 2>/dev/null)" -eq 0 ] || \
+    fail "stale healthy baseline metadata was copied into the event"
 grep -q 'start' "$UPSTREAM_TSV" 2>/dev/null || fail "event start stage missing"
 grep -q '192.0.2.1' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the live gateway"
 grep -q '192.0.2.2' "$UPSTREAM_TSV" 2>/dev/null || fail "event did not probe the fixed upstream target"
@@ -856,9 +1444,47 @@ positive_rtts=$(awk -F'\t' '$6 == "ok" && $7 + 0 > 0 { n++ } END { print n + 0 }
     "$UPSTREAM_TSV" 2>/dev/null)
 [ "${positive_rtts:-0}" -eq "${ok_rows:-0}" ] || \
     fail "event RTT collapsed to 0 (rounded=$positive_rtts of $ok_rows)"
+probes_before_refresh=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
 printf 'ok\n' > "$WD_S6/ping.state"
 write_results "$WD_S6" 2 0 3 1
+recovery_mono=$((stale_event_mono + 10))
+printf '%s.00 500.00\n' "$recovery_mono" > "$WD_S6_UPTIME"
+recovery_epoch=$("$WATCH_CLOCK_DATE_CMD" +%s)
+printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":2,"total":2,"codes":"204.0,204.0","seq":3}\n' \
+    "$recovery_epoch" \
+    "$recovery_mono" > "$WD_S6/http.result"
+printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"local_rc":0,"upstream_rc":0,"seq":3}\n' \
+    "$recovery_epoch" \
+    "$recovery_mono" > "$WD_S6/dns.result"
+printf '{"ts":%s,"mono":%s,"elapsed_ms":10,"ok":1,"total":2,"codes":"404.0,000.28","seq":3}\n' \
+    "$recovery_epoch" \
+    "$recovery_mono" > "$WD_S6/ip.result"
 wait_state "$WD_S6" normal 40 || fail "did not return to normal within 40s (got '$(state_of "$WD_S6")')"
+waited=0
+while [ "$waited" -lt 30 ]; do
+    refreshed_mono=$(awk -F '\t' 'NR == 1 && $1 == "meta" { print $3; exit }' \
+        "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+    [ "${refreshed_mono:-0}" -gt "$stale_event_mono" ] && break
+    sleep 1
+    waited=$((waited + 1))
+done
+[ "${refreshed_mono:-0}" -gt "$stale_event_mono" ] || \
+    fail "healthy state did not refresh the stale upstream baseline"
+refreshed_rows=$(awk -F '\t' 'NR > 1 && NF == 7 { n++ } END { print n + 0 }' \
+    "$WD_S6/upstream.baseline.tsv" 2>/dev/null)
+[ "$refreshed_rows" -eq 3 ] || \
+    fail "refreshed upstream baseline expected 3 targets, got '${refreshed_rows:-<empty>}'"
+refreshed_targets=$(awk -F '\t' 'NR > 1 { print $3 }' \
+    "$WD_S6/upstream.baseline.tsv" | sort | tr '\n' ' ')
+[ "$refreshed_targets" = "192.0.2.1 192.0.2.2 192.0.2.3 " ] || \
+    fail "refreshed baseline target set is incomplete: '$refreshed_targets'"
+refreshed_metadata=$(sed -n '1p' "$WD_S6/upstream.baseline.tsv")
+printf '%s\n' "$refreshed_metadata" | awk -F '\t' \
+    '$1 == "meta" && $2 == "" && $3 ~ /^[0-9]+$/ && $4 == 3 { ok=1 } END { exit !ok }' \
+    || fail "refreshed baseline metadata is not atomic with its complete target set"
+refreshed_probes=$(grep -c '192.0.2.2' "$PING_LOG" 2>/dev/null || echo 0)
+[ "$refreshed_probes" -gt "$probes_before_refresh" ] || \
+    fail "healthy stale-baseline refresh did not probe the configured target"
 stop_watch
 # event_close moves the whole spool into overflow when there is no Lua
 # exporter; resolve the path again instead of grepping the moved-away file.
@@ -867,7 +1493,49 @@ if [ ! -s "$UPSTREAM_TSV" ]; then
 fi
 grep -q 'recovering' "$UPSTREAM_TSV" 2>/dev/null || \
     fail "recovery did not record an upstream round before closing"
-finish "upstream evidence is bounded and event-scoped"
+UPSTREAM_EVENT_DIR=$(dirname "$UPSTREAM_TSV")
+grep -q '^end_state=recovered$' "$UPSTREAM_EVENT_DIR/event.meta" 2>/dev/null || \
+    fail "closed event was not found in overflow with its recovered end state"
+
+WD_S6_NO_GATEWAY="$WORK/watch.s6-no-gateway"
+CUR_DIR="$WD_S6_NO_GATEWAY"
+S6_NO_GATEWAY_UPTIME="$WORK/uptime.s6-no-gateway"
+printf '2000.00 500.00\n' > "$S6_NO_GATEWAY_UPTIME"
+WATCH_UPTIME_FILE="$S6_NO_GATEWAY_UPTIME"
+WATCH_TEST_UPTIME_FILE="$S6_NO_GATEWAY_UPTIME"
+WATCH_CLOCK_DATE_CMD=date
+export WATCH_UPTIME_FILE WATCH_TEST_UPTIME_FILE WATCH_CLOCK_DATE_CMD
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.s6-no-gateway"
+printf 'no-gateway-route\n' > "$WATCH_TEST_IP_STATE_FILE"
+start_watch "$WD_S6_NO_GATEWAY" ok 2 0
+waited=0
+while [ "$waited" -lt 30 ]; do
+    [ -s "$WD_S6_NO_GATEWAY/upstream.baseline.tsv" ] && break
+    sleep 1
+    waited=$((waited + 1))
+done
+[ -s "$WD_S6_NO_GATEWAY/upstream.baseline.tsv" ] || {
+    stop_watch
+    fail "no-via default route did not produce a complete fixed-target baseline"
+}
+S6_NO_GATEWAY_BASELINE="$WD_S6_NO_GATEWAY/upstream.baseline.tsv"
+awk -F '\t' '
+    NR == 1 && NF == 4 && $1 == "meta" && $2 == "" && $4 == 2 { meta=1; next }
+    NR > 1 && NF == 7 && $2 == "baseline" && $6 == "ok" \
+        && ($3 == "192.0.2.2" || $3 == "192.0.2.3") { targets[$3]=1; rows++ }
+    END { exit !(meta && rows == 2 && targets["192.0.2.2"] && targets["192.0.2.3"]) }
+' "$S6_NO_GATEWAY_BASELINE" || {
+    stop_watch
+    fail "no-via baseline included a synthetic row or omitted a configured target"
+}
+! grep -q 'baseline.*no-gateway' "$S6_NO_GATEWAY_BASELINE" || {
+    stop_watch
+    fail "synthetic no-gateway evidence was counted as a baseline target"
+}
+stop_watch
+WATCH_TEST_IP_STATE_FILE=
+unset WATCH_UPTIME_FILE WATCH_TEST_UPTIME_FILE WATCH_CLOCK_DATE_CMD
+finish "upstream baseline freshness is bounded and event-scoped"
 
 begin "recovering must not bounce back to outage on an ICMP-only failure"
 # The old `recovering` branch bounced back on `pub_fails >= 1`, so an
@@ -888,8 +1556,16 @@ case "$key" in
     devmon.main.recover_ok) echo 1 ;;
     devmon.main.tail_seconds) echo 8 ;;
     devmon.main.http_timeout) echo 2 ;;
+    devmon.main.http_target) echo 'https://example.invalid/health' ;;
     devmon.main.ping_timeout) echo 1 ;;
     devmon.main.dns_timeout) echo 2 ;;
+    devmon.main.dns_host) echo 'example.invalid' ;;
+    devmon.main.dns_server) echo '192.0.2.53' ;;
+    devmon.main.portal_probe_url) echo 'http://portal.example.invalid/probe' ;;
+    devmon.main.portal_success_url) echo 'http://portal.example.invalid/success' ;;
+    devmon.main.pub_target) echo '203.0.113.53 198.51.100.53 203.0.113.54' ;;
+    devmon.main.ip_target) echo 'http://203.0.113.54/health' ;;
+    devmon.main.ip_probe_interval) echo 5 ;;
     devmon.main.upstream_target) echo '192.0.2.2 192.0.2.3' ;;
     devmon.main.upstream_probe_timeout) echo 1 ;;
     devmon.main.event_max_count) echo 48 ;;
@@ -937,6 +1613,15 @@ done
 stop_watch
 degraded_of "$WD_S7" | grep -q 'pub-only-loss' || \
     fail "ICMP-only tail failure should surface as pub-only-loss degraded"
+S7_EVENT_DIR=$(closed_event_dir "$WD_S7") || fail "recovered event was not preserved in overflow"
+S7_RECOVER="$S7_EVENT_DIR/recover.tsv"
+[ -s "$S7_RECOVER" ] || fail "ICMP-only recovery event is missing its closing recover tick"
+S7_RECOVER_COUNT=$(assert_event_rows_ordered_once "$S7_RECOVER") || \
+    fail "ICMP-only recovery event rows are unordered, duplicated, or invalid"
+[ "$S7_RECOVER_COUNT" -ge 2 ] || \
+    fail "ICMP-only recovery event lost its closing row"
+grep -q '^end_state=recovered$' "$S7_EVENT_DIR/event.meta" || \
+    fail "ICMP-only recovery changed the recovered end state"
 finish "recovering ignores ICMP-only failures"
 
 begin "DNS and domain HTTP failing with an IP response stay degraded; TCP recovery closes outage"
@@ -978,6 +1663,167 @@ sleep 4
 grep -q '"ip":{"ok":0,"total":0' "$WD_S9/status.json" || fail "expired IP success was treated as usable"
 stop_watch
 finish "unmeasured and stale results are honest"
+
+begin "pending DNS and expired HTTP values stay unobserved in event evidence"
+WD_S9B="$WORK/watch.s9b"
+CUR_DIR="$WD_S9B"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.s9b"
+printf 'down-once\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WATCH_SKIP_SEEDED_DNS=1
+start_watch "$WD_S9B" fail 0 124 "$BIN/uci" 0
+wait_status "$WD_S9B" 40 || { stop_watch; fail "no status.json for pending-probe fixture"; }
+wait_state "$WD_S9B" suspect 20 || { stop_watch; fail "WAN failure did not open the evidence window"; }
+sleep 2
+stop_watch
+S9B_EVENT=$(closed_event_dir "$WD_S9B") || fail "pending-probe event was not preserved"
+awk -F '\t' '$7 == 3 && $8 == 3 && $9 == 0 && $10 == 2 { found=1 }
+    END { exit !found }' "$S9B_EVENT/during.tsv" || \
+    fail "pending DNS or HTTP values were exported as measured failures"
+WATCH_SKIP_SEEDED_DNS=
+
+WD_S9C="$WORK/watch.s9c"
+CUR_DIR="$WD_S9C"
+S9C_UPTIME="$WORK/uptime.s9c"
+printf '1000.00 500.00\n' > "$S9C_UPTIME"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.s9c"
+printf 'down-once\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WATCH_UPTIME_FILE="$S9C_UPTIME"
+WATCH_CLOCK_DATE_CMD=date
+WATCH_TEST_UPTIME_FILE="$S9C_UPTIME"
+export WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
+WATCH_SKIP_SEEDED_RESULTS=1
+start_watch "$WD_S9C" fail 0 124 "$BIN/uci" pending
+wait_status "$WD_S9C" 40 || { stop_watch; fail "no status.json for expired-probe fixture"; }
+wait_state "$WD_S9C" suspect 20 || { stop_watch; fail "WAN failure did not open the expired-probe window"; }
+printf '1400.00 500.00\n' > "$S9C_UPTIME"
+printf '{"ts":1700001000,"mono":1000,"elapsed_ms":10,"ok":0,"total":2,"codes":"000.28,000.28","seq":2}\n' > "$WD_S9C/http.result"
+printf '{"ts":1700001000,"mono":1000,"elapsed_ms":10,"local_rc":0,"upstream_rc":1,"seq":2}\n' > "$WD_S9C/dns.result"
+sleep 2
+stop_watch
+S9C_EVENT=$(closed_event_dir "$WD_S9C") || fail "expired-probe event was not preserved"
+awk -F '\t' '$7 == 3 && $8 == 3 && $9 == 0 && $10 == 0 && $25 == "pending" { found=1 }
+    END { exit !found }' "$S9C_EVENT/during.tsv" || \
+    fail "expired DNS or HTTP values were exported as measured failures"
+WATCH_SKIP_SEEDED_RESULTS=
+unset WATCH_TEST_UBUS_STATE_FILE
+unset WATCH_UPTIME_FILE WATCH_CLOCK_DATE_CMD WATCH_TEST_UPTIME_FILE
+finish "pending and stale probe evidence stays unobserved"
+
+begin "WAN command failures remain unknown and do not open outage events"
+WD_WAN_UNKNOWN="$WORK/watch.wan-unknown"
+CUR_DIR="$WD_WAN_UNKNOWN"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.wan-unknown"
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.wan-unknown"
+printf 'command-failed\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+printf 'command-failed\n' > "$WATCH_TEST_IP_STATE_FILE"
+start_watch "$WD_WAN_UNKNOWN" fail 2 0
+wait_status "$WD_WAN_UNKNOWN" 40 || {
+    WATCH_TEST_UBUS_STATE_FILE= WATCH_TEST_IP_STATE_FILE=
+    stop_watch
+    fail "no status.json for unavailable WAN command fixture"
+}
+sleep 3
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":-1,' "$WD_WAN_UNKNOWN/status.json" \
+    || fail "failed ubus/ip commands were presented as confirmed WAN state"
+[ "$(state_of "$WD_WAN_UNKNOWN")" = "normal" ] \
+    || fail "unavailable WAN commands opened an outage"
+[ "$(event_traces "$WD_WAN_UNKNOWN")" = "no" ] \
+    || fail "unavailable WAN commands created false event evidence"
+WATCH_TEST_UBUS_STATE_FILE= WATCH_TEST_IP_STATE_FILE=
+finish "WAN command failures stay unknown"
+
+begin "invalid WAN responses and explicit route loss are distinguished"
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.invalid-response"
+WATCH_TEST_IP_STATE_FILE=
+printf 'invalid-response\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WD_WAN_INVALID="$WORK/watch.wan-invalid"
+CUR_DIR="$WD_WAN_INVALID"
+start_watch "$WD_WAN_INVALID" ok 0 0
+wait_status "$WD_WAN_INVALID" 40 || { stop_watch; fail "no status.json for invalid ubus fixture"; }
+sleep 2
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":1,' "$WD_WAN_INVALID/status.json" \
+    || fail "invalid ubus response was treated as WAN down"
+[ "$(event_traces "$WD_WAN_INVALID")" = "no" ] \
+    || fail "invalid ubus response created false event evidence"
+
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.malformed-down"
+printf 'malformed-down\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WD_WAN_MALFORMED_DOWN="$WORK/watch.wan-malformed-down"
+CUR_DIR="$WD_WAN_MALFORMED_DOWN"
+start_watch "$WD_WAN_MALFORMED_DOWN" ok 0 0
+wait_status "$WD_WAN_MALFORMED_DOWN" 40 || {
+    WATCH_TEST_UBUS_STATE_FILE=
+    stop_watch
+    fail "no status.json for malformed WAN-down fixture"
+}
+sleep 2
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":1,' "$WD_WAN_MALFORMED_DOWN/status.json" \
+    || fail "malformed JSON containing up=false was treated as confirmed WAN-down"
+[ "$(event_traces "$WD_WAN_MALFORMED_DOWN")" = "no" ] \
+    || fail "malformed WAN-down JSON created false event evidence"
+
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.nested-down"
+printf 'nested-down\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+WD_WAN_NESTED_DOWN="$WORK/watch.wan-nested-down"
+CUR_DIR="$WD_WAN_NESTED_DOWN"
+start_watch "$WD_WAN_NESTED_DOWN" ok 0 0
+wait_status "$WD_WAN_NESTED_DOWN" 40 || {
+    WATCH_TEST_UBUS_STATE_FILE=
+    stop_watch
+    fail "no status.json for nested WAN-state fixture"
+}
+sleep 2
+stop_watch
+grep -q '"wan":{"up":-1,"ip":"-","route":1,' "$WD_WAN_NESTED_DOWN/status.json" \
+    || fail "nested up=false property was treated as WAN state"
+[ "$(event_traces "$WD_WAN_NESTED_DOWN")" = "no" ] \
+    || fail "nested WAN property created false event evidence"
+
+WATCH_TEST_UBUS_STATE_FILE=
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.invalid-response"
+printf 'invalid-response\n' > "$WATCH_TEST_IP_STATE_FILE"
+WD_WAN_ROUTE_INVALID="$WORK/watch.route-invalid"
+CUR_DIR="$WD_WAN_ROUTE_INVALID"
+start_watch "$WD_WAN_ROUTE_INVALID" ok 0 0
+wait_status "$WD_WAN_ROUTE_INVALID" 40 || { stop_watch; fail "no status.json for invalid route fixture"; }
+sleep 2
+stop_watch
+grep -q '"wan":{"up":1,"ip":"192.0.2.10","route":-1,' "$WD_WAN_ROUTE_INVALID/status.json" \
+    || fail "invalid route response was treated as route loss"
+
+WATCH_TEST_UBUS_STATE_FILE="$WORK/ubus.down-route-unknown"
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.route-failed"
+printf 'down\n' > "$WATCH_TEST_UBUS_STATE_FILE"
+printf 'command-failed\n' > "$WATCH_TEST_IP_STATE_FILE"
+WD_WAN_DOWN_ROUTE_UNKNOWN="$WORK/watch.down-route-unknown"
+CUR_DIR="$WD_WAN_DOWN_ROUTE_UNKNOWN"
+start_watch "$WD_WAN_DOWN_ROUTE_UNKNOWN" fail 2 0
+wait_state "$WD_WAN_DOWN_ROUTE_UNKNOWN" outage 40 || {
+    stop_watch
+    fail "explicit WAN-down state was erased by an unknown route query"
+}
+awk -F '\t' '$3 == 0 && $22 == -1 { found=1 } END { exit !found }' \
+    "$WD_WAN_DOWN_ROUTE_UNKNOWN/spool/during.tsv" \
+    || fail "explicit WAN-down and unknown route were not preserved together"
+stop_watch
+
+WATCH_TEST_IP_STATE_FILE="$WORK/ip.no-route"
+printf 'no-route\n' > "$WATCH_TEST_IP_STATE_FILE"
+WD_WAN_NO_ROUTE="$WORK/watch.no-route"
+CUR_DIR="$WD_WAN_NO_ROUTE"
+start_watch "$WD_WAN_NO_ROUTE" fail 2 0
+wait_state "$WD_WAN_NO_ROUTE" outage 40 || {
+    stop_watch
+    fail "a successful empty route query did not confirm route loss"
+}
+awk -F '\t' '$22 == 0 { found=1 } END { exit !found }' "$WD_WAN_NO_ROUTE/spool/during.tsv" \
+    || fail "confirmed no-route observation was not kept in event evidence"
+stop_watch
+WATCH_TEST_UBUS_STATE_FILE= WATCH_TEST_IP_STATE_FILE=
+finish "invalid WAN responses and explicit route loss are distinguished"
 
 begin "without curl, ICMP plus DNS failures retain reduced-evidence fallback"
 WD_S10="$WORK/watch.s10"
