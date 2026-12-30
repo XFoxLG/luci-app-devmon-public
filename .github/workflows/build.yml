@@ -84,7 +84,7 @@ jobs:
             archive="openwrt-toolchain-24.10.0-${target//\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
             root="$RUNNER_TEMP/devmon-toolchain-$arch"
             mkdir -p "$root"
-            curl --fail --location --retry 2 \
+            curl --fail --location --http1.1 --retry 3 --retry-all-errors --retry-delay 2 \
               "https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive" \
               --output "$root/$archive"
             printf '%s  %s\n' "$checksum" "$root/$archive" | sha256sum --check -
@@ -237,7 +237,7 @@ jobs:
             archive="openwrt-toolchain-24.10.0-${target//\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
             root="$RUNNER_TEMP/devmon-toolchain-$arch"
             mkdir -p "$root"
-            curl --fail --location --retry 2 \
+            curl --fail --location --http1.1 --retry 3 --retry-all-errors --retry-delay 2 \
               "https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive" \
               --output "$root/$archive"
             printf '%s  %s\n' "$checksum" "$root/$archive" | sha256sum --check -
