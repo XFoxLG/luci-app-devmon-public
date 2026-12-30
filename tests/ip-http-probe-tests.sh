@@ -321,6 +321,8 @@ mkdir -p "$WORK/dns-worker"
 sed -n \
     -e '/^probe_lock_acquire()/,/^}/p' \
     -e '/^probe_lock_release()/,/^}/p' \
+    -e '/^probe_dns_worker_running()/,/^}/p' \
+    -e '/^probe_dns_inherit_pending()/,/^}/p' \
     -e '/^probe_trim_file()/,/^}/p' \
     -e '/^event_final_bytes()/,/^}/p' \
     -e '/^event_close()/,/^}/p' \
@@ -450,6 +452,71 @@ run_dns_worker() {
         wait_for_file "$dns_scenario_dir/upstream.entered"
     fi
 }
+
+# event_start must not attach a marker left by a dead worker to the new event.
+# The worker PID is absent in this check, so the helper has no live producer.
+dns_inherit_dir="$WORK/dns-worker/dns-inherit-orphan"
+mkdir -p "$dns_inherit_dir/wdir" "$dns_inherit_dir/spool"
+printf '7\n' > "$dns_inherit_dir/wdir/probe-dns.pending"
+(
+    WDIR="$dns_inherit_dir/wdir"
+    SPOOL="$dns_inherit_dir/spool"
+    dns_worker_pid=""
+    . "$WORK/dns-worker/close-functions.sh"
+    probe_dns_inherit_pending
+    [ ! -e "$WDIR/probe-dns.pending" ] || exit 1
+    [ ! -e "$SPOOL/probe-dns.pending" ] || exit 1
+    [ ! -e "$SPOOL/probes.truncated" ] || exit 1
+) || {
+    echo "FAIL: event start inherited a pending DNS marker without a live worker"
+    exit 1
+}
+
+# A marker belonging to a live worker is still inherited so event close can
+# wait for the local lookup that started before the event.
+sleep 60 &
+dns_inherit_live_pid=$!
+dns_inherit_dir="$WORK/dns-worker/dns-inherit-live"
+mkdir -p "$dns_inherit_dir/wdir" "$dns_inherit_dir/spool"
+printf '8\n' > "$dns_inherit_dir/wdir/probe-dns.pending"
+(
+    WDIR="$dns_inherit_dir/wdir"
+    SPOOL="$dns_inherit_dir/spool"
+    dns_worker_pid=$dns_inherit_live_pid
+    . "$WORK/dns-worker/close-functions.sh"
+    probe_dns_inherit_pending
+    [ "$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)" = 8 ] || exit 1
+    [ "$(cat "$WDIR/probe-dns.pending" 2>/dev/null)" = 8 ] || exit 1
+) || {
+    kill "$dns_inherit_live_pid" 2>/dev/null || :
+    wait "$dns_inherit_live_pid" 2>/dev/null || :
+    echo "FAIL: event start did not inherit a pending DNS marker from a live worker"
+    exit 1
+}
+kill "$dns_inherit_live_pid" 2>/dev/null || :
+wait "$dns_inherit_live_pid" 2>/dev/null || :
+
+# A worker that already exited and was reaped is dead even if its numeric PID
+# is later reused; the marker must be discarded.
+sh -c 'exit 0' &
+dns_inherit_dead_pid=$!
+wait "$dns_inherit_dead_pid" 2>/dev/null || :
+dns_inherit_dir="$WORK/dns-worker/dns-inherit-dead"
+mkdir -p "$dns_inherit_dir/wdir" "$dns_inherit_dir/spool"
+printf '9\n' > "$dns_inherit_dir/wdir/probe-dns.pending"
+(
+    WDIR="$dns_inherit_dir/wdir"
+    SPOOL="$dns_inherit_dir/spool"
+    dns_worker_pid=$dns_inherit_dead_pid
+    . "$WORK/dns-worker/close-functions.sh"
+    probe_dns_inherit_pending
+    [ ! -e "$WDIR/probe-dns.pending" ] || exit 1
+    [ ! -e "$SPOOL/probe-dns.pending" ] || exit 1
+) || {
+    echo "FAIL: event start inherited a pending DNS marker from a dead worker"
+    exit 1
+}
+
 run_dns_worker same dns-local-close-second local-barrier
 dns_local_close_pid=$(cat "$WORK/dns-worker/dns-local-close-second/watch.pid")
 dns_wait_started=$(date +%s)

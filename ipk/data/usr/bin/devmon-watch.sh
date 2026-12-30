@@ -298,6 +298,33 @@ probe_lock_release() {
     exec 9>&-
 }
 
+probe_dns_worker_running() {
+    # A killed background child can remain a zombie until finish_watch_workers()
+    # reaps it. kill -0 alone would keep such a stale marker alive.
+    [ -n "${dns_worker_pid:-}" ] || return 1
+    kill -0 "$dns_worker_pid" 2>/dev/null || return 1
+    if [ -r "/proc/$dns_worker_pid/stat" ]; then
+        read -r probe_dns_worker_stat < "/proc/$dns_worker_pid/stat" || return 1
+        probe_dns_worker_stat=${probe_dns_worker_stat##*) }
+        case "$probe_dns_worker_stat" in Z\ *) return 1 ;; esac
+    fi
+    return 0
+}
+
+probe_dns_inherit_pending() {
+    # event_start holds the probe lock here. A pending marker is meaningful
+    # only while its worker is alive; otherwise it is a leftover from a dead
+    # generation and must not be attached to the new event.
+    [ -s "$WDIR/probe-dns.pending" ] || return 0
+    if probe_dns_worker_running; then
+        if ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
+            : > "$SPOOL/probes.truncated"
+        fi
+    else
+        rm -f "$WDIR/probe-dns.pending" 2>/dev/null || :
+    fi
+}
+
 probe_timing_value() {
     case "$1" in
         ''|*[!0-9.]*|*.*.*|.*|*.) printf '%s' "-" ;;
@@ -3646,10 +3673,7 @@ event_start() {
             "$probe_interval" "$confirm_fail" "$recover_ok_n" "$tail_seconds"
     } > "$SPOOL/event.meta"
     chmod 600 "$SPOOL/event.meta" 2>/dev/null || :
-    if [ -s "$WDIR/probe-dns.pending" ] \
-        && ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
-        : > "$SPOOL/probes.truncated"
-    fi
+    probe_dns_inherit_pending
     if ! printf '%s\tduring\n' "$event_started_mono" > "$SPOOL/activity-phases.tsv" \
         || ! chmod 600 "$SPOOL/activity-phases.tsv" 2>/dev/null; then
         : > "$SPOOL/activity-phase-history.missing"
