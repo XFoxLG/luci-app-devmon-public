@@ -524,9 +524,9 @@ dns_harness_pid=""
     echo "FAIL: TERM event close lost the completed local DNS observation"
     exit 1
 }
-grep -q '^end_state=recovered$' \
+grep -q '^end_state=interrupted$' \
     "$WORK/dns-worker/dns-local-term/overflow/dns-race/event.meta" || {
-    echo "FAIL: TERM DNS event did not record its final close state"
+    echo "FAIL: TERM DNS event did not record its interrupted close state"
     exit 1
 }
 dns_scenario_dir=""
@@ -560,6 +560,10 @@ DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
     echo "FAIL: recovered event retained a stale pending DNS marker"
     exit 1
 }
+[ ! -e "$WORK/dns-worker/dns-local-kill/probe-dns.pending" ] || {
+    echo "FAIL: restart recovery retained the worker DNS marker"
+    exit 1
+}
 grep -q '^end_state=interrupted$' \
     "$WORK/dns-worker/dns-local-kill/overflow/dns-race/event.meta" || {
     echo "FAIL: recovered DNS event did not record an interrupted end state"
@@ -568,6 +572,114 @@ grep -q '^end_state=interrupted$' \
 dns_scenario_dir=""
 echo 'SIGKILL pending DNS evidence survives production restart recovery PASS'
 
+dns_saved_local_row=$(awk -F '\t' '$4 == "dns-local" && $16 == 1 { print; exit }' \
+    "$WORK/dns-worker/dns-local-close-second/overflow/dns-race/probe-dns.tsv")
+[ -n "$dns_saved_local_row" ] || {
+    echo "FAIL: completed DNS fixture has no local row for restart recovery tests"
+    exit 1
+}
+
+# A crash after the event marker is removed but before the worker marker is
+# removed leaves the completed local row plus only the worker marker.
+dns_recovery_dir="$WORK/dns-worker/dns-local-marker-after-row"
+mkdir -p "$dns_recovery_dir/spool"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
+printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '1\n' > "$dns_recovery_dir/probe-dns.pending"
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    sh "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    echo "FAIL: restart recovery did not close the completed local DNS observation"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probes.truncated" ] || {
+    echo "FAIL: saved local DNS observation was marked truncated after marker cleanup"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probe-dns.pending" ] \
+    && [ ! -e "$dns_recovery_dir/probe-dns.pending" ] || {
+    echo "FAIL: recovery retained a stale DNS marker after the local row was saved"
+    exit 1
+}
+
+# Normal event close can observe only the worker marker after a SIGKILL between
+# removing the event marker and the worker marker. The saved local row makes
+# the worker marker stale and safe to clear without marking the event truncated.
+dns_recovery_dir="$WORK/dns-worker/dns-local-marker-after-row-normal"
+mkdir -p "$dns_recovery_dir/spool"
+printf '%s\n' 'id=dns-race' 'started_mono=1.000' > "$dns_recovery_dir/spool/event.meta"
+printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '%s\n' '1' > "$dns_recovery_dir/probe-dns.pending"
+close_dns_event "$dns_recovery_dir" || {
+    echo "FAIL: normal event close did not reconcile the completed local DNS row"
+    exit 1
+}
+[ "$(awk -F '\t' '$4 == "dns-local" { count++ } END { print count+0 }' \
+    "$dns_recovery_dir/overflow/dns-race/probe-dns.tsv")" = 1 ] || {
+    echo "FAIL: normal event close lost the saved local DNS row"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probes.truncated" ] || {
+    echo "FAIL: normal event close marked the completed local DNS row truncated"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probe-dns.pending" ] &&
+    [ ! -e "$dns_recovery_dir/probe-dns.pending" ] || {
+    echo "FAIL: normal event close retained the stale worker DNS marker"
+    exit 1
+}
+
+# A crash before either marker is removed is also complete when the local row
+# has already been committed to the event spool.
+dns_recovery_dir="$WORK/dns-worker/dns-local-markers-after-row"
+mkdir -p "$dns_recovery_dir/spool"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
+printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '1\n' > "$dns_recovery_dir/spool/probe-dns.pending"
+printf '1\n' > "$dns_recovery_dir/probe-dns.pending"
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    sh "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    echo "FAIL: restart recovery did not close matching DNS markers after the row was saved"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probes.truncated" ] || {
+    echo "FAIL: completed local DNS row was marked truncated while both markers remained"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probe-dns.pending" ] \
+    && [ ! -e "$dns_recovery_dir/probe-dns.pending" ] || {
+    echo "FAIL: recovery retained matching markers after the local row was saved"
+    exit 1
+}
+
+# Mismatched markers do not imply missing evidence when each referenced local
+# DNS row was committed before the process stopped.
+dns_recovery_dir="$WORK/dns-worker/dns-local-marker-mismatch"
+mkdir -p "$dns_recovery_dir/spool"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
+{
+    printf '%s\n' "$dns_saved_local_row"
+    printf '%s\n' "$dns_saved_local_row" | awk -F '\t' 'BEGIN { OFS="\t" } { $16=2; print }'
+} > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '1\n' > "$dns_recovery_dir/spool/probe-dns.pending"
+printf '2\n' > "$dns_recovery_dir/probe-dns.pending"
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    sh "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    echo "FAIL: restart recovery did not close saved DNS rows with mismatched markers"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probes.truncated" ] || {
+    echo "FAIL: saved local DNS rows were marked truncated because markers differed"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probe-dns.pending" ] \
+    && [ ! -e "$dns_recovery_dir/probe-dns.pending" ] || {
+    echo "FAIL: recovery retained mismatched stale DNS markers"
+    exit 1
+}
+echo 'restart recovery reconciles DNS markers against saved local rows PASS'
 run_probe malformed
 grep -q '"ok":0,"total":2' "$WORK/watch/ip.result"
 run_probe login

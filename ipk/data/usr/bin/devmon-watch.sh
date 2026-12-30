@@ -3768,72 +3768,86 @@ event_close() {
         echo 'devmon-watch: worker stop timed out; active spool retained for retry' >&2
         return 1
     fi
-    if { [ -e "$SPOOL/probe-dns.pending" ] || [ -e "$WDIR/probe-dns.pending" ]; } \
-        && [ "$close_state" != interrupted ] && [ "${3:-}" != nonblocking ]; then
+    pending_dns_wait=0
+    pending_dns_limit=$((dns_timeout + 1))
+    closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
+    running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+    pending_dns_worker_stopped=0
+    if [ "$close_state" = interrupted ] || [ "${3:-}" = nonblocking ]; then
+        pending_dns_worker_stopped=1
+    fi
+    while [ "$pending_dns_worker_stopped" != 1 ] \
+        && [ -n "$closed_dns_marker" ] \
+        && [ "$running_dns_marker" = "$closed_dns_marker" ] \
+        && [ "$pending_dns_wait" -lt "$pending_dns_limit" ]; do
         probe_lock_release
-        pending_dns_wait=0
-        pending_dns_limit=$((dns_timeout + 1))
-        closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
-        running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
-        while [ -n "$closed_dns_marker" ] \
-            && [ "$running_dns_marker" = "$closed_dns_marker" ] \
-            && [ "$pending_dns_wait" -lt "$pending_dns_limit" ]; do
-            sleep 1
-            pending_dns_wait=$((pending_dns_wait + 1))
-            closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
-            running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
-        done
+        sleep 1
+        pending_dns_wait=$((pending_dns_wait + 1))
         probe_lock_acquire || {
             degr_add "probe-record-lock-timeout"
             return 1
         }
         closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
         running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
-        if [ -n "$running_dns_marker" ] \
-            && [ "$running_dns_marker" != "$closed_dns_marker" ]; then
-            probe_lock_release
-            pending_dns_wait=0
-            continue
+    done
+    if [ -e "$SPOOL/probe-dns.pending" ] || [ -e "$WDIR/probe-dns.pending" ]; then
+        pending_dns_missing=0
+        pending_dns_markers_match=0
+        pending_dns_worker_saved=0
+        if [ -e "$SPOOL/probe-dns.pending" ] && [ -z "$closed_dns_marker" ]; then
+            pending_dns_missing=1
         fi
-        if [ "${watch_worker_stop_failed:-0}" = 1 ]; then
-            probe_lock_release
-            echo 'devmon-watch: worker stop timed out; active spool retained for retry' >&2
-            return 1
+        if [ -e "$WDIR/probe-dns.pending" ] && [ -z "$running_dns_marker" ]; then
+            pending_dns_missing=1
         fi
-    fi
-    if [ -n "$closed_dns_marker" ] || [ -n "$running_dns_marker" ]; then
-        pending_dns_seq=$closed_dns_marker
-        [ -n "$pending_dns_seq" ] || pending_dns_seq=$running_dns_marker
-        pending_dns_saved=0
-        case "$pending_dns_seq" in
-            ''|*[!0-9]*) : ;;
-            *)
-                if awk -F '\t' -v seq="$pending_dns_seq" \
-                    '$4 == "dns-local" && $16 == seq { found=1 } END { exit !found }' \
-                    "$SPOOL/probe-dns.tsv" 2>/dev/null; then
-                    pending_dns_saved=1
-                fi
-                ;;
-        esac
-        if [ "$pending_dns_saved" = 0 ] \
+        if [ -e "$SPOOL/probe-dns.pending" ] \
+            && [ -e "$WDIR/probe-dns.pending" ] \
+            && [ "$running_dns_marker" = "$closed_dns_marker" ]; then
+            pending_dns_markers_match=1
+        fi
+        for pending_dns_seq in "$closed_dns_marker" "$running_dns_marker"; do
+            [ -n "$pending_dns_seq" ] || continue
+            case "$pending_dns_seq" in
+                *[!0-9]*)
+                    pending_dns_missing=1
+                    ;;
+                *)
+                    if awk -F '\t' -v seq="$pending_dns_seq" \
+                        '$4 == "dns-local" && $16 == seq { found=1 } END { exit !found }' \
+                        "$SPOOL/probe-dns.tsv" 2>/dev/null; then
+                        if [ "$pending_dns_seq" = "$running_dns_marker" ]; then
+                            pending_dns_worker_saved=1
+                        fi
+                    else
+                        pending_dns_missing=1
+                    fi
+                    ;;
+            esac
+        done
+        if [ "$pending_dns_missing" = 1 ] \
             && ! : > "$SPOOL/probes.truncated"; then
             probe_lock_release
             degr_add "event-close-failed"
             echo 'devmon-watch: could not record an interrupted DNS probe; evidence retained in spool' >&2
             return 1
         fi
-        if ! rm -f "$SPOOL/probe-dns.pending"; then
+        if [ -e "$SPOOL/probe-dns.pending" ] \
+            && ! rm -f "$SPOOL/probe-dns.pending"; then
             probe_lock_release
             degr_add "event-close-failed"
-            echo 'devmon-watch: could not clear the interrupted DNS probe marker; evidence retained in spool' >&2
+            echo 'devmon-watch: could not clear the interrupted DNS event marker; evidence retained in spool' >&2
             return 1
         fi
-        rm -f "$WDIR/probe-dns.pending" || {
+        if [ -e "$WDIR/probe-dns.pending" ] \
+            && { [ "$pending_dns_worker_stopped" = 1 ] \
+                || [ "$pending_dns_markers_match" = 1 ] \
+                || [ "$pending_dns_worker_saved" = 1 ]; } \
+            && ! rm -f "$WDIR/probe-dns.pending"; then
             probe_lock_release
             degr_add "event-close-failed"
             echo 'devmon-watch: could not clear the interrupted DNS worker marker; evidence retained in spool' >&2
             return 1
-        }
+        fi
     fi
     existing_end_state=$(sed -n 's/^end_state=//p' "$SPOOL/event.meta" 2>/dev/null | head -n 1)
     if [ -z "$existing_end_state" ]; then
