@@ -331,9 +331,10 @@ finish() {
     echo
 }
 
-# seed_results <dir> <http_ok> <dns_upstream_rc>
-# Workers are disabled (no curl/nslookup in PATH), so the pre-seeded
-# http.result / dns.result stay authoritative for the whole run.
+# seed_results <dir> <http_ok> <dns_upstream_rc> [ip_ok]
+# The watcher clears prior-generation DNS results at startup. start_watch
+# reseeds this fixture after the first status snapshot, so the results remain
+# authoritative for the scenario that follows.
 seed_results() {
     dir="$1"; http_ok="$2"; dns_up="$3"; seed_ip_ok="${4:-0}"
     mkdir -p "$dir" "$WORK/evidence"
@@ -481,6 +482,11 @@ start_watch() {
         PING_MODE="$ping_mode" PING_STATE_FILE="$dir/ping.state" PING_LOG="$PING_LOG" \
         sh "$WATCH" >/dev/null 2>"${WATCH_ERR_FILE:-/dev/null}" &
     WATCH_PID=$!
+    wait_status "$dir" 40 || return 0
+    if [ "${WATCH_SKIP_SEEDED_RESULTS:-0}" != 1 ]; then
+        seed_results "$dir" "$http_ok" "$dns_up" "${6:-0}"
+        [ "${WATCH_SKIP_SEEDED_DNS:-0}" != 1 ] || rm -f "$dir/dns.result"
+    fi
 }
 
 stop_watch() {

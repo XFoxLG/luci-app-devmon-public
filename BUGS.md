@@ -79,4 +79,11 @@
 
 - Trigger: public Actions run 53028642786 checked out `ipk/data/usr/bin/devmon-watch.sh` as mode `100644`, so the `Executable bits on shipped scripts` step stopped before behavior tests. The preceding tree had mode `100755`.
 - Classification: CI repository metadata defect in the REST content-update path.
-- State: root cause confirmed by the remote Git tree and Actions log. A Git-native mode-only fix is staged; Ubuntu rerun is pending.
+- State: the Git-native mode-only fix is committed. Ubuntu run 53041588645 passed the shipped-script executable-bit check and later failed in `watch-state-tests.sh`.
+
+
+### Watch-state fixtures seed DNS results before watcher startup
+
+- Trigger: `tests/watch-state-tests.sh` seeds `dns.result` before starting the watcher, while suppressing `nslookup` so no worker republishes it. The current startup path removes `dns.result` to prevent a prior generation's result from being reused. The fixture then runs without DNS evidence, causing state, baseline, and shutdown assertions to fail together.
+- Classification: test-fixture lifecycle mismatch after generation-scoped DNS result invalidation.
+- State: confirmed by the production startup path and Ubuntu run 53041588645. `start_watch` now waits until startup has cleared stale results before reseeding the fixture. Local Bash syntax and Git whitespace checks pass. Ubuntu behavior verification is pending.
