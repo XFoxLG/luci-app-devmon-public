@@ -74,3 +74,9 @@
 - Trigger: the capture SIGKILL fixture fails before its tcpdump stub observes the release file, or the watcher behavior test exits through a new `fail` branch while its watcher remains active. The current EXIT handlers can remove the fixture directory without ensuring those background processes have stopped.
 - Classification: test-harness process and temporary-directory leak.
 - State: the capture fixture now releases and waits for its tcpdump stub on exit. The full watcher test now has an EXIT cleanup that stops and reaps its watcher and removes its temporary workspace. Bash syntax and whitespace checks pass; Ubuntu behavior verification is pending.
+
+### GitHub REST update dropped a shipped script executable bit
+
+- Trigger: public Actions run 53028642786 checked out `ipk/data/usr/bin/devmon-watch.sh` as mode `100644`, so the `Executable bits on shipped scripts` step stopped before behavior tests. The preceding tree had mode `100755`.
+- Classification: CI repository metadata defect in the REST content-update path.
+- State: root cause confirmed by the remote Git tree and Actions log. A Git-native mode-only fix is staged; Ubuntu rerun is pending.
