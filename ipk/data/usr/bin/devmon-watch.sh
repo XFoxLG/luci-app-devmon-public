@@ -410,20 +410,19 @@ capture_work_cleanup() {
     [ -d "$capture_work_root" ] || return 0
     for capture_work_dir in "$capture_work_root"/*; do
         [ -d "$capture_work_dir" ] || continue
-        if ! exec 9>>"$capture_work_dir/lease.lock"; then
-            echo 'devmon-watch: could not open a WAN capture lease during cleanup' >&2
+        if ! (
+            exec 9>>"$capture_work_dir/lease.lock"
+            if flock -n -x 9 2>/dev/null; then
+                if ! rm -rf "$capture_work_dir"; then
+                    flock -u 9 2>/dev/null || :
+                    exit 1
+                fi
+                flock -u 9 2>/dev/null || :
+            fi
+        ); then
+            echo 'devmon-watch: could not open or remove an inactive WAN capture work directory' >&2
             return 1
         fi
-        if flock -n -x 9 2>/dev/null; then
-            if ! rm -rf "$capture_work_dir"; then
-                flock -u 9 2>/dev/null || :
-                exec 9>&-
-                echo 'devmon-watch: could not remove an inactive WAN capture work directory' >&2
-                return 1
-            fi
-            flock -u 9 2>/dev/null || :
-        fi
-        exec 9>&-
     done
 }
 

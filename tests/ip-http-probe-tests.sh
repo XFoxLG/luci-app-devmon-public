@@ -25,6 +25,14 @@ dns_worker_cleanup() {
         wait "$capture_crash_helper_pid" 2>/dev/null || :
         capture_crash_helper_pid=""
     fi
+    if [ -n "${capture_tcpdump_pid:-}" ]; then
+        while [ -n "${DEVMON_CAPTURE_FINISHED:-}" ] \
+            && [ ! -e "$DEVMON_CAPTURE_FINISHED" ] \
+            && kill -0 "$capture_tcpdump_pid" 2>/dev/null; do
+            sleep 0.05
+        done
+        capture_tcpdump_pid=""
+    fi
     if [ -n "${capture_cleanup_watcher_pid:-}" ]; then
         kill -TERM "$capture_cleanup_watcher_pid" 2>/dev/null || :
         wait "$capture_cleanup_watcher_pid" 2>/dev/null || :

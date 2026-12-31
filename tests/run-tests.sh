@@ -32,6 +32,16 @@ IPT_LOG="$WORK/iptables.log"
 IP_LOG="$WORK/ip.log"
 : > "$IP_LOG"
 
+cleanup_test_workspace() {
+    if [ -n "${WATCH_PID:-}" ]; then
+        kill -TERM "$WATCH_PID" 2>/dev/null || :
+        wait "$WATCH_PID" 2>/dev/null || :
+        WATCH_PID=""
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup_test_workspace EXIT
+
 fail() { echo "FAIL: $1"; exit 1; }
 
 # ---- stubs ----
@@ -1020,7 +1030,7 @@ cleanup_failure_dir="$WATCH/capture-work/zz-heartbeat-failure"
 mkdir -p "$cleanup_failure_dir/lease.lock"
 watcher_main_pid=$(cat "$WATCH/watch.pid")
 cleanup_error_wait=0
-while ! grep -q 'could not open a WAN capture lease during cleanup' "$WORK/watch.stderr" 2>/dev/null; do
+while ! grep -q 'could not open or remove an inactive WAN capture work directory' "$WORK/watch.stderr" 2>/dev/null; do
     [ "$cleanup_error_wait" -lt 100 ] || fail "watcher did not report the injected heartbeat cleanup failure"
     kill -0 "$watcher_main_pid" 2>/dev/null \
         || fail "watcher exited on a recoverable heartbeat cleanup failure"

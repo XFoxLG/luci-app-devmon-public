@@ -61,10 +61,16 @@
 
 - Trigger: `capture_work_cleanup` returns nonzero during startup or a heartbeat after a capture work directory cannot be opened or removed. Exiting the watcher before recovery skips unclosed-event recovery at startup, or skips worker shutdown and event close during a heartbeat.
 - Classification: watcher lifecycle and event recovery defect.
-- State: cleanup failure is now logged and retried without aborting startup or a heartbeat. Regressions cover startup recovery and graceful shutdown with an active event. Ubuntu CI is pending.
+- State: the lease-open and removal operations now run in a subshell, so a failed `exec` redirection cannot terminate the watcher. Regression coverage keeps the watcher alive through the heartbeat failure and verifies graceful worker and event shutdown. A fresh Ubuntu Actions run is pending.
 
 ### DNS worker result contains escaped JSON quotes
 
 - Trigger: the watcher publishes `dns.result` using a `printf` format containing backslash-escaped quotes. The Ubuntu outage test observed literal backslashes in the file, so `read_bg_results` could not parse `mono` and kept DNS age at `-1`.
 - Classification: DNS result serialization defect.
-- State: the worker now writes ordinary JSON quotes. A regression parses the production worker result as JSON and checks its monotonic timestamp. Ubuntu CI is pending.
+- State: the worker now writes ordinary JSON quotes. A regression parses the production worker result as JSON and checks its monotonic timestamp. The combined Ubuntu run 53020630160 failed later in the independent heartbeat-cleanup case; a fresh end-to-end Actions run is pending.
+
+### Lifecycle-test failure cleanup can leave children and work directories
+
+- Trigger: the capture SIGKILL fixture fails before its tcpdump stub observes the release file, or the watcher behavior test exits through a new `fail` branch while its watcher remains active. The current EXIT handlers can remove the fixture directory without ensuring those background processes have stopped.
+- Classification: test-harness process and temporary-directory leak.
+- State: the capture fixture now releases and waits for its tcpdump stub on exit. The full watcher test now has an EXIT cleanup that stops and reaps its watcher and removes its temporary workspace. Bash syntax and whitespace checks pass; Ubuntu behavior verification is pending.
