@@ -4714,6 +4714,10 @@ while [ "$watch_stopping" = 0 ]; do
     cycle_round_ms=$(awk -v start="$tick_start_mono" \
         -v now="$cycle_status_mono" \
         'BEGIN{printf "%d", (now - start) * 1000}')
+    capture_work_cleanup || {
+        echo 'devmon-watch: could not clean inactive WAN capture work' >&2
+        exit 1
+    }
     status_write
 
     # Heartbeat pacing: one completed tick about every probe_interval. Work

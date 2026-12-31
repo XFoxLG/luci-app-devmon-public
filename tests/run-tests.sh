@@ -168,6 +168,15 @@ cat > "$BIN/logread" <<'EOF'
 #!/bin/sh
 printf 'user password=synthetic login\nplain system line\n'
 EOF
+cat > "$BIN/runtime-timeout" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = run-timeout ] || exit 64
+shift
+timeout_ms=$1
+shift
+case "$timeout_ms" in ''|*[!0-9]*|0) exit 64 ;; esac
+exec "$@"
+EOF
 cat > "$BIN/date" <<'EOF'
 #!/bin/sh
 case " $* " in *" -u "*) printf '20260914T120000Z' ;; *) printf '1757851200' ;; esac
@@ -905,6 +914,7 @@ env DEVMON_WATCH_DIR="$WATCH" DEVMON_CONNTRACK="$PROC/nf_conntrack" \
     DEVMON_UCI_CMD="$BIN/uci" DEVMON_IP_CMD="$BIN/ip" DEVMON_UBUS_CMD="$BIN/ubus" \
     DEVMON_PING_CMD="$BIN/ping" DEVMON_NSLOOKUP_CMD="$BIN/nslookup" \
     DEVMON_CURL_CMD="$BIN/curl" DEVMON_LOGREAD_CMD="$BIN/logread" \
+    DEVMON_RUNTIME_CMD="$BIN/runtime-timeout" \
     DEVMON_LUA_BIN="$LUA_BIN" DEVMON_WATCH_SWEEP=0 \
     PATH="$BIN:$PATH" timeout 150 sh "$WATCHER" >/dev/null 2>"$WORK/watch.stderr" &
 WATCH_PID=$!
@@ -921,33 +931,51 @@ printf '0.10 0.05 0.01 1/100 1234\n' > "$WORK/loadavg"
 # part of the state machine under test here.
 # The Lua exporter is unavailable when HAVE_LUA=0, so the shaper would move the
 # spool to overflow/ instead of writing evidence; that path is asserted below.
-# busybox grep is assumed, so the state test is three plain fixed-string
-# searches rather than a BRE alternation.
-state_is_escalated() {
-    grep -q '"state":"suspect"' "$WATCH/status.json" 2>/dev/null && return 0
-    grep -q '"state":"outage"' "$WATCH/status.json" 2>/dev/null && return 0
-    grep -q '"state":"recovering"' "$WATCH/status.json" 2>/dev/null && return 0
-    return 1
+# Wait for the watcher to publish one complete failed-probe sample. It can
+# enter suspect on a public-target failure before the DNS, HTTP and IP workers
+# have all finished, so state alone is not a synchronization point.
+state_has_complete_outage() {
+    python3 - "$WATCH/status.json" >/dev/null 2>&1 <<'PYEOF'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as status_file:
+        data = json.load(status_file)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+dns = data.get("dns")
+system = data.get("sys")
+public = data.get("pub")
+if not isinstance(dns, dict) or not isinstance(system, dict) or not isinstance(public, dict):
+    raise SystemExit(1)
+
+state = data.get("state")
+dns_age = dns.get("age")
+if state not in ("suspect", "outage", "recovering"):
+    raise SystemExit(1)
+if not isinstance(dns_age, int) or dns_age < 0:
+    raise SystemExit(1)
+if system.get("endpoint_fail_layers") != 4 or public.get("ok") != 0:
+    raise SystemExit(1)
+PYEOF
 }
 waited=0
 while [ "$waited" -lt 60 ]; do
-    state_is_escalated && break
+    state_has_complete_outage && break
     sleep 1
     waited=$((waited + 1))
 done
-state_is_escalated || {
+state_has_complete_outage || {
     echo "--- WATCH DIR:"; ls -la "$WATCH" 2>/dev/null
     echo "--- WATCH STATUS:"; cat "$WATCH/status.json" 2>/dev/null
+    echo "--- DNS RESULT:"; cat "$WATCH/dns.result" 2>/dev/null
+    echo "--- DNS PENDING:"; cat "$WATCH/probe-dns.pending" 2>/dev/null
     echo "--- WATCH LOG:"; cat "$WATCH/watch.log" 2>/dev/null
     echo "--- WATCH STDERR:"; cat "$WORK/watch.stderr" 2>/dev/null
-    fail "watch did not confirm the configured outage after ${waited}s"
+    fail "watch did not publish a complete outage sample after ${waited}s"
 }
-python3 - "$WATCH/status.json" <<'PYEOF' || fail "watch status JSON invalid or outage not confirmed"
-import json, sys
-data = json.load(open(sys.argv[1]))
-assert data["state"] in ("suspect", "outage", "recovering"), data["state"]
-assert data["pub"]["ok"] == 0
-PYEOF
 
 # Recover: targets pingable again + advance monotonic clock past tail window.
 # Poll until the event has actually closed and the evidence file was written,

@@ -19,6 +19,17 @@ run_test_ash() {
     fi
 }
 dns_worker_cleanup() {
+    [ -z "${DEVMON_CAPTURE_RELEASE:-}" ] \
+        || : > "$DEVMON_CAPTURE_RELEASE" 2>/dev/null || :
+    if [ -n "${capture_crash_helper_pid:-}" ]; then
+        wait "$capture_crash_helper_pid" 2>/dev/null || :
+        capture_crash_helper_pid=""
+    fi
+    if [ -n "${capture_cleanup_watcher_pid:-}" ]; then
+        kill -TERM "$capture_cleanup_watcher_pid" 2>/dev/null || :
+        wait "$capture_cleanup_watcher_pid" 2>/dev/null || :
+        capture_cleanup_watcher_pid=""
+    fi
     [ -n "${dns_scenario_dir:-}" ] || return 0
     : > "$dns_scenario_dir/release-local" 2>/dev/null || :
     : > "$dns_scenario_dir/release-upstream" 2>/dev/null || :
@@ -41,6 +52,7 @@ case "$3" in
     devmon.main.dns_host) printf '%s\n' "${TEST_DNS_HOST:-probe.test}" ;;
     devmon.main.dns_server) printf '%s\n' "${TEST_DNS_SERVER:-192.0.2.53}" ;;
     devmon.main.dns_timeout) printf '%s\n' "${TEST_DNS_TIMEOUT:-1}" ;;
+    devmon.main.probe_interval) printf '%s\n' "${TEST_PROBE_INTERVAL:-5}" ;;
     devmon.main.portal_probe_url) printf '%s\n' "${TEST_PORTAL_PROBE_URL:-http://192.0.2.1/}" ;;
     devmon.main.portal_success_url) printf '%s\n' "${TEST_PORTAL_SUCCESS_URL:-http://192.0.2.1/eportal/redirectortosuccess.jsp}" ;;
     devmon.main.ip_probe_interval) printf '%s\n' 30 ;;
@@ -925,6 +937,171 @@ wait "$capture_helper_pid" || {
 }
 unset DEVMON_CAPTURE_ENTERED DEVMON_CAPTURE_RELEASE DEVMON_TCPDUMP_CMD DEVMON_MEMINFO DEVMON_RUNTIME_CMD
 echo 'restart recovery fences stale WAN capture publication and reaps temp files PASS'
+
+# If the helper is SIGKILLed, its runtime child and tcpdump can retain the
+# capture lease after restart recovery has skipped the busy work dir. The
+# production watcher must retry cleanup on later heartbeats after release.
+capture_crash_dir="$WORK/dns-worker/dns-capture-helper-kill"
+mkdir -p "$capture_crash_dir/spool/snapshots"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$capture_crash_dir/spool/event.meta"
+: > "$capture_crash_dir/spool/probe-dns.tsv"
+capture_generation=watch.generation.capturedead123
+printf '%s\n' "$capture_generation" > "$capture_crash_dir/watch.generation"
+cat > "$WORK/dns-worker/capture-tools/tcpdump" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$$" > "$DEVMON_CAPTURE_TCPDUMP_PIDFILE"
+: > "$DEVMON_CAPTURE_ENTERED"
+while [ ! -e "$DEVMON_CAPTURE_RELEASE" ]; do sleep 0.05; done
+printf '1794030000.100000 IP 192.0.2.2 > 203.0.113.250: ICMP echo request, id 9, seq 1, length 16\n'
+printf '0 packets dropped by kernel\n' >&2
+: > "$DEVMON_CAPTURE_FINISHED"
+EOF
+chmod +x "$WORK/dns-worker/capture-tools/tcpdump"
+export DEVMON_CAPTURE_ENTERED="$capture_crash_dir/capture.entered"
+export DEVMON_CAPTURE_RELEASE="$capture_crash_dir/capture.release"
+export DEVMON_CAPTURE_FINISHED="$capture_crash_dir/capture.finished"
+export DEVMON_CAPTURE_TCPDUMP_PIDFILE="$capture_crash_dir/capture.tcpdump.pid"
+export DEVMON_TCPDUMP_CMD="$WORK/dns-worker/capture-tools/tcpdump"
+cat > "$WORK/dns-worker/no-capture.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+export DEVMON_WAN_CAPTURE_SCRIPT="$WORK/dns-worker/no-capture.sh"
+export DEVMON_MEMINFO="$WORK/dns-worker/capture-tools/meminfo"
+export DEVMON_RUNTIME_CMD="$WORK/bin/runtime-timeout"
+capture_script="$ROOT/../ipk/data/usr/bin/devmon-wan-capture.sh"
+if [ -n "$BUSYBOX_BIN" ]; then
+    "$BUSYBOX_BIN" ash "$capture_script" \
+        "$capture_crash_dir/spool/snapshots" eth1 192.0.2.2 \
+        '203.0.113.250' 15 "$capture_crash_dir" "$capture_generation" dns-race &
+else
+    sh "$capture_script" \
+        "$capture_crash_dir/spool/snapshots" eth1 192.0.2.2 \
+        '203.0.113.250' 15 "$capture_crash_dir" "$capture_generation" dns-race &
+fi
+capture_crash_helper_pid=$!
+wait_for_file "$capture_crash_dir/capture.entered"
+capture_tcpdump_pid=$(cat "$capture_crash_dir/capture.tcpdump.pid")
+kill -KILL "$capture_crash_helper_pid"
+if wait "$capture_crash_helper_pid" 2>/dev/null; then
+    capture_crash_helper_pid=""
+    echo "FAIL: SIGKILLed capture helper exited successfully"
+    exit 1
+fi
+capture_crash_helper_pid=""
+kill -0 "$capture_tcpdump_pid" 2>/dev/null || {
+    echo "FAIL: tcpdump stub did not survive the capture helper SIGKILL"
+    exit 1
+}
+cat > "$WORK/dns-worker/run-main-watcher.sh" <<'EOF'
+#!/bin/sh
+if [ -n "${DEVMON_TEST_BUSYBOX:-}" ]; then
+    exec "$DEVMON_TEST_BUSYBOX" ash "$DEVMON_TEST_WATCH_SCRIPT"
+fi
+exec sh "$DEVMON_TEST_WATCH_SCRIPT"
+EOF
+chmod +x "$WORK/dns-worker/run-main-watcher.sh"
+printf 'MemAvailable: 16384 kB\n' > "$capture_crash_dir/meminfo"
+printf '0.10 0.05 0.01 1/100 1234\n' > "$capture_crash_dir/loadavg"
+printf 'capture-cleanup-test\n' > "$capture_crash_dir/boot_id"
+TEST_DNS_MODE=success \
+TEST_DNS_PAIR=same \
+TEST_DNS_TIMEOUT=1 \
+TEST_DNS_LOG="$capture_crash_dir/dns.log" \
+TEST_CURL_LOG="$capture_crash_dir/curl.log" \
+TEST_IP_MODE=both \
+TEST_IP_TARGETS='http://203.0.113.250/' \
+TEST_HTTP_TARGETS='http://domain.test/a' \
+TEST_EVIDENCE="$capture_crash_dir/evidence" \
+TEST_PROBE_INTERVAL=1 \
+DEVMON_TEST_BUSYBOX="$BUSYBOX_BIN" \
+DEVMON_TEST_WATCH_SCRIPT="$ROOT/../ipk/data/usr/bin/devmon-watch.sh" \
+DEVMON_SERVICE_LOCK="$capture_crash_dir/service.lock" \
+DEVMON_WATCH_DIR="$capture_crash_dir" \
+DEVMON_CONNTRACK=/dev/null \
+DEVMON_CONNTRACK_STAT=/dev/null \
+DEVMON_CT_COUNT_FILE=/dev/null \
+DEVMON_CT_MAX_FILE=/dev/null \
+DEVMON_MEMINFO="$capture_crash_dir/meminfo" \
+DEVMON_LOADAVG="$capture_crash_dir/loadavg" \
+DEVMON_NETDEV=/dev/null \
+DEVMON_ARP=/dev/null \
+DEVMON_SOFTNET=/dev/null \
+DEVMON_NFQUEUE=/dev/null \
+DEVMON_BOOT_FILE="$capture_crash_dir/boot_id" \
+DEVMON_BRIDGE_CMD="$WORK/bin/no-bridge" \
+DEVMON_BRCTL_CMD="$WORK/bin/no-brctl" \
+DEVMON_IW_CMD="$WORK/bin/no-iw" \
+DEVMON_IWCONFIG_CMD="$WORK/bin/no-iwconfig" \
+DEVMON_WIRELESS_ROOT="$WORK/no-wireless" \
+DEVMON_IP_CMD="$WORK/bin/no-ip" \
+DEVMON_UBUS_CMD="$WORK/bin/no-ubus" \
+DEVMON_JSONFILTER_CMD="$WORK/bin/no-jsonfilter" \
+DEVMON_PING_CMD="$WORK/bin/no-ping" \
+DEVMON_NSLOOKUP_CMD="$WORK/bin/nslookup" \
+DEVMON_CURL_CMD="$WORK/bin/curl" \
+DEVMON_RUNTIME_CMD="$WORK/bin/runtime-timeout" \
+DEVMON_LOGREAD_CMD="$WORK/bin/no-logread" \
+DEVMON_IPTABLES_SAVE_CMD="$WORK/bin/no-iptables-save" \
+DEVMON_LSMOD_CMD="$WORK/bin/no-lsmod" \
+DEVMON_HNAT_PATH="$WORK/no-hnat" \
+DEVMON_LUA_BIN="$WORK/bin/no-lua" \
+DEVMON_LUA_SCRIPT="$ROOT/../ipk/data/usr/lib/lua/devmon/diagnostics.lua" \
+DEVMON_WAN_CAPTURE_SCRIPT="$WORK/dns-worker/no-capture.sh" \
+DEVMON_ACTIVITY_HISTORY_PATH="$capture_crash_dir/activity.tsv" \
+DEVMON_ACTIVITY_DEVICE_HISTORY_PATH="$capture_crash_dir/activity-devices.tsv" \
+DEVMON_ACTIVITY_DEVICE_PREVIOUS_PATH="$capture_crash_dir/activity-devices.previous.tsv" \
+DEVMON_ACTIVITY_LEASE_PATH="$capture_crash_dir/activity-leases.tsv" \
+DEVMON_ACTIVITY_WIFI_HISTORY_PATH="$capture_crash_dir/activity-wifi.tsv" \
+DEVMON_FAST_RTT_ERROR="$capture_crash_dir/fast-rtt-error.tsv" \
+DEVMON_WATCH_SWEEP=0 \
+PATH="$WORK/bin:$PATH" \
+    "$WORK/dns-worker/run-main-watcher.sh" \
+    > "$capture_crash_dir/watcher.stdout" 2> "$capture_crash_dir/watcher.stderr" &
+capture_cleanup_watcher_pid=$!
+wait_for_file "$capture_crash_dir/status.json"
+kill -0 "$capture_cleanup_watcher_pid" 2>/dev/null || {
+    echo "FAIL: production watcher exited before the first heartbeat"
+    cat "$capture_crash_dir/watcher.stderr"
+    exit 1
+}
+capture_work_dir=$(find "$capture_crash_dir/capture-work" \
+    -mindepth 1 -maxdepth 1 -type d -print | head -n 1)
+[ -d "$capture_work_dir" ] || {
+    echo "FAIL: restart cleanup removed a capture work directory while tcpdump held its lease"
+    exit 1
+}
+: > "$capture_crash_dir/capture.release"
+wait_for_file "$capture_crash_dir/capture.finished"
+capture_cleanup_wait=0
+while [ -d "$capture_work_dir" ]; do
+    [ "$capture_cleanup_wait" -lt 400 ] || {
+        echo "FAIL: production watcher did not retry capture cleanup after the lease was released"
+        cat "$capture_crash_dir/watcher.stderr"
+        exit 1
+    }
+    capture_cleanup_wait=$((capture_cleanup_wait + 1))
+    sleep 0.05
+done
+[ ! -e "$capture_crash_dir/overflow/dns-race/snapshots/00-wan-capture.txt" ] \
+    && [ -z "$(find "$capture_crash_dir/spool/snapshots" -type f -print)" ] || {
+    echo "FAIL: SIGKILLed capture helper published into the recovered or new event spool"
+    exit 1
+}
+kill -TERM "$capture_cleanup_watcher_pid"
+wait "$capture_cleanup_watcher_pid" || {
+    capture_cleanup_watcher_pid=""
+    echo "FAIL: production watcher did not stop cleanly after capture cleanup"
+    cat "$capture_crash_dir/watcher.stderr"
+    exit 1
+}
+capture_cleanup_watcher_pid=""
+dns_scenario_dir=""
+unset DEVMON_CAPTURE_ENTERED DEVMON_CAPTURE_RELEASE \
+    DEVMON_CAPTURE_FINISHED DEVMON_CAPTURE_TCPDUMP_PIDFILE \
+    DEVMON_TCPDUMP_CMD DEVMON_WAN_CAPTURE_SCRIPT DEVMON_MEMINFO \
+    DEVMON_RUNTIME_CMD DEVMON_TEST_BUSYBOX DEVMON_TEST_WATCH_SCRIPT
+echo 'SIGKILLed capture lease cleanup retries after restart recovery PASS'
 
 dns_saved_local_row=$(awk -F '\t' '$4 == "dns-local" && $16 == 1 { print; exit }' \
     "$WORK/dns-worker/dns-local-close-second/overflow/dns-race/probe-dns.tsv")

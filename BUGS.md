@@ -36,3 +36,23 @@
 - Trigger: after the watcher is SIGKILLed, its WAN capture helper and watchdog can outlive it. Restart recovery can close or export the old event while the helper still holds the old event output path and later publishes its capture result.
 - Classification: event evidence integrity and child lifecycle defect.
 - State: reachable from event-owned capture startup and restart recovery. Add event-generation ownership and a BusyBox SIGKILL recovery regression.
+
+## Current regression-test findings
+
+### Capture-helper SIGKILL fixture may kill only its shell wrapper
+
+- Trigger: `tests/ip-http-probe-tests.sh` launches `run_test_ash` as a background function, then sends SIGKILL to `$!`. Git Bash produced distinct wrapper and child PIDs in the same invocation pattern, so the capture script may remain alive and clean itself after the barrier is released. BusyBox ash behavior has not yet been verified.
+- Classification: test reliability defect in capture recovery coverage.
+- State: corrected in the working tree. The fixture starts BusyBox ash directly, kills that process, and confirms the tcpdump child remains alive. Ubuntu CI is pending.
+
+### Outage test can assert before DNS results are published
+
+- Trigger: `tests/run-tests.sh` exits its polling loop when the watcher first reaches `suspect`, while DNS, HTTP and IP probe results publish asynchronously. The next assertions require a fresh DNS age and all four failed endpoint layers, so a slow runner can observe an incomplete sample and fail nondeterministically.
+- Classification: test synchronization defect.
+- State: corrected in the working tree. Polling now waits for parsed status with an escalated state, fresh DNS age, four failed endpoint layers and zero public successes. Ubuntu CI is pending.
+
+### Capture cleanup retry fixture does not run the watcher heartbeat
+
+- Trigger: the SIGKILL test starts `devmon-watch.sh` with `DEVMON_DNS_TEST_ONCE=1`, which runs only `dns_worker_loop` and exits. It never reaches the production main loop where the new heartbeat cleanup call runs, so the test cannot prove retry cleanup after the capture lease is released.
+- Classification: integration-test coverage defect.
+- State: corrected in the working tree. The regression starts the normal watcher entry point with a one-second test interval and waits for its heartbeat. Ubuntu CI is pending.
