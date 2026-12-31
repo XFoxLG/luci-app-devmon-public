@@ -56,3 +56,15 @@
 - Trigger: the SIGKILL test starts `devmon-watch.sh` with `DEVMON_DNS_TEST_ONCE=1`, which runs only `dns_worker_loop` and exits. It never reaches the production main loop where the new heartbeat cleanup call runs, so the test cannot prove retry cleanup after the capture lease is released.
 - Classification: integration-test coverage defect.
 - State: corrected in the working tree. The regression starts the normal watcher entry point with a one-second test interval and waits for its heartbeat. Ubuntu CI is pending.
+
+### Capture cleanup failure blocks watcher shutdown and restart recovery
+
+- Trigger: `capture_work_cleanup` returns nonzero during startup or a heartbeat after a capture work directory cannot be opened or removed. Exiting the watcher before recovery skips unclosed-event recovery at startup, or skips worker shutdown and event close during a heartbeat.
+- Classification: watcher lifecycle and event recovery defect.
+- State: cleanup failure is now logged and retried without aborting startup or a heartbeat. Regressions cover startup recovery and graceful shutdown with an active event. Ubuntu CI is pending.
+
+### DNS worker result contains escaped JSON quotes
+
+- Trigger: the watcher publishes `dns.result` using a `printf` format containing backslash-escaped quotes. The Ubuntu outage test observed literal backslashes in the file, so `read_bg_results` could not parse `mono` and kept DNS age at `-1`.
+- Classification: DNS result serialization defect.
+- State: the worker now writes ordinary JSON quotes. A regression parses the production worker result as JSON and checks its monotonic timestamp. Ubuntu CI is pending.

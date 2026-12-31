@@ -544,11 +544,11 @@ run_dns_worker() {
         echo "FAIL: production DNS watcher PID is not running"
         return 1
     }
-    if [ "${3:-barrier}" = local-barrier ]; then
-        wait_for_file "$dns_scenario_dir/local.entered"
-    else
-        wait_for_file "$dns_scenario_dir/upstream.entered"
-    fi
+    case "${3:-barrier}" in
+        local-barrier) wait_for_file "$dns_scenario_dir/local.entered" ;;
+        barrier) wait_for_file "$dns_scenario_dir/upstream.entered" ;;
+        *) wait_for_file "$dns_scenario_dir/dns.result" ;;
+    esac
 }
 start_supervised_dns_worker() {
     supervisor_dir=$1
@@ -686,6 +686,20 @@ for dns_lease_mode in stale-generation unrelated-live-pid live-lease automatic-r
 done
 echo 'DNS generation, reaping, stale-PID isolation, and graceful stop PASS'
 
+run_dns_worker same dns-result-json answers-same
+python3 - "$WORK/dns-worker/dns-result-json/dns.result" <<'PYEOF'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as result_file:
+    result = json.load(result_file)
+assert result["local_state_rc"] == 0
+assert result["upstream_state_rc"] == 0
+assert isinstance(result["mono"], (int, float)) and result["mono"] > 0
+assert result["seq"] == 1
+PYEOF
+finish_dns_worker "$WORK/dns-worker/dns-result-json"
+echo 'DNS worker publishes parseable JSON with a monotonic timestamp PASS'
 
 run_dns_worker same dns-local-close-second local-barrier
 dns_local_close_pid=$(cat "$WORK/dns-worker/dns-local-close-second/watch.pid")
@@ -1004,6 +1018,7 @@ chmod +x "$WORK/dns-worker/run-main-watcher.sh"
 printf 'MemAvailable: 16384 kB\n' > "$capture_crash_dir/meminfo"
 printf '0.10 0.05 0.01 1/100 1234\n' > "$capture_crash_dir/loadavg"
 printf 'capture-cleanup-test\n' > "$capture_crash_dir/boot_id"
+mkdir -p "$capture_crash_dir/capture-work/zz-startup-failure/lease.lock"
 TEST_DNS_MODE=success \
 TEST_DNS_PAIR=same \
 TEST_DNS_TIMEOUT=1 \
@@ -1060,6 +1075,23 @@ PATH="$WORK/bin:$PATH" \
     > "$capture_crash_dir/watcher.stdout" 2> "$capture_crash_dir/watcher.stderr" &
 capture_cleanup_watcher_pid=$!
 wait_for_file "$capture_crash_dir/status.json"
+grep -q 'continuing startup; inactive WAN capture cleanup will be retried' \
+    "$capture_crash_dir/watcher.stderr" || {
+    echo "FAIL: startup capture cleanup failure was not reported"
+    cat "$capture_crash_dir/watcher.stderr"
+    exit 1
+}
+grep -q '^end_state=interrupted$' \
+    "$capture_crash_dir/overflow/dns-race/event.meta" || {
+    echo "FAIL: startup cleanup failure skipped interrupted-event recovery"
+    cat "$capture_crash_dir/watcher.stderr"
+    exit 1
+}
+rmdir "$capture_crash_dir/capture-work/zz-startup-failure/lease.lock" \
+    "$capture_crash_dir/capture-work/zz-startup-failure" || {
+    echo "FAIL: startup cleanup fixture could not be removed"
+    exit 1
+}
 kill -0 "$capture_cleanup_watcher_pid" 2>/dev/null || {
     echo "FAIL: production watcher exited before the first heartbeat"
     cat "$capture_crash_dir/watcher.stderr"

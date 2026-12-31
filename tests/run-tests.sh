@@ -996,8 +996,63 @@ while [ "$waited" -lt 60 ]; do
     sleep 1
     waited=$((waited + 1))
 done
-kill "$WATCH_PID" 2>/dev/null
-wait "$WATCH_PID" 2>/dev/null
+grep -q '"state":"normal"' "$WATCH/status.json" 2>/dev/null \
+    && { ls -1 "$EVDIR"/*.json >/dev/null 2>&1 \
+        || ls -1 "$WATCH/overflow" 2>/dev/null | grep -q .; } \
+    || fail "watch did not finish the first event recovery"
+
+# A second active event lets the real watcher hit a recoverable heartbeat
+# cleanup error while both probe workers and the event are still owned.
+: > "$DEVMON_TEST_PING_FILE"
+waited=0
+while [ "$waited" -lt 60 ]; do
+    if state_has_complete_outage && [ -s "$WATCH/spool/event.meta" ]; then
+        break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+done
+state_has_complete_outage && [ -s "$WATCH/spool/event.meta" ] \
+    || fail "watch did not start a second event for cleanup-failure shutdown coverage"
+cleanup_event_id=$(sed -n 's/^id=//p' "$WATCH/spool/event.meta" | head -n 1)
+[ -n "$cleanup_event_id" ] || fail "second watcher event has no id"
+cleanup_failure_dir="$WATCH/capture-work/zz-heartbeat-failure"
+mkdir -p "$cleanup_failure_dir/lease.lock"
+watcher_main_pid=$(cat "$WATCH/watch.pid")
+cleanup_error_wait=0
+while ! grep -q 'could not open a WAN capture lease during cleanup' "$WORK/watch.stderr" 2>/dev/null; do
+    [ "$cleanup_error_wait" -lt 100 ] || fail "watcher did not report the injected heartbeat cleanup failure"
+    kill -0 "$watcher_main_pid" 2>/dev/null \
+        || fail "watcher exited on a recoverable heartbeat cleanup failure"
+    sleep 0.05
+    cleanup_error_wait=$((cleanup_error_wait + 1))
+done
+kill -0 "$watcher_main_pid" 2>/dev/null \
+    || fail "watcher exited before worker and event shutdown after cleanup failure"
+[ -s "$WATCH/spool/event.meta" ] && [ ! -e "$WATCH/spool/probes.closed" ] \
+    || fail "heartbeat cleanup failure closed or lost the active event before shutdown"
+rmdir "$cleanup_failure_dir/lease.lock" "$cleanup_failure_dir" \
+    || fail "heartbeat cleanup fixture could not be removed"
+kill -TERM "$watcher_main_pid" 2>/dev/null \
+    || fail "watcher did not accept graceful termination after cleanup failure"
+wait "$WATCH_PID" 2>/dev/null || fail "watcher did not exit cleanly after cleanup failure"
+WATCH_PID=""
+if [ -s "$EVDIR/$cleanup_event_id.json" ]; then
+    grep -q '"end_state":"interrupted"' "$EVDIR/$cleanup_event_id.json" \
+        || fail "event was not closed after heartbeat cleanup failure"
+elif [ -s "$WATCH/overflow/$cleanup_event_id/event.meta" ]; then
+    grep -q '^end_state=interrupted$' "$WATCH/overflow/$cleanup_event_id/event.meta" \
+        || fail "overflow event was not closed after heartbeat cleanup failure"
+else
+    fail "event was not persisted after heartbeat cleanup failure"
+fi
+if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$WATCH/probe-dns.worker.lock" || fail "could not inspect DNS worker lease after shutdown"
+    flock -n -x 9 2>/dev/null || fail "DNS worker retained its lease after watcher shutdown"
+    flock -u 9 2>/dev/null || :
+    exec 9>&-
+fi
+echo 'watcher retries capture cleanup and closes workers/event after cleanup failure PASS'
 
 echo "--- WATCH STATUS:"; cat "$WATCH/status.json" 2>/dev/null
 echo "--- SPOOL:"; ls -la "$WATCH/spool" 2>/dev/null; cat "$WATCH/spool/event.meta" 2>/dev/null

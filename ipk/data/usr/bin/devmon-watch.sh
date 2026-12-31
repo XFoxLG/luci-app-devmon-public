@@ -1568,7 +1568,7 @@ dns_worker_loop() {
         dns_elapsed_ms=$(awk -v a="$dns_started_mono" -v b="$dns_end_mono" 'BEGIN{printf "%d", (b-a)*1000}')
         probe_lock_acquire || return 1
         if probe_dns_generation_current; then
-            publish_result "$WDIR/dns.result" "$(printf '{\"ts\":%s,\"mono\":%s,\"elapsed_ms\":%d,\"local_rc\":%d,\"upstream_rc\":%d,\"local_state_rc\":%d,\"upstream_state_rc\":%d,\"seq\":%d}' "$dns_start_ts" "${dns_end_mono:-0}" "$dns_elapsed_ms" "$dns_local_rc" "$dns_upstream_rc" "$dns_local_state_rc" "$dns_upstream_state_rc" "$dns_seq")"
+            publish_result "$WDIR/dns.result" "$(printf '{"ts":%s,"mono":%s,"elapsed_ms":%d,"local_rc":%d,"upstream_rc":%d,"local_state_rc":%d,"upstream_state_rc":%d,"seq":%d}' "$dns_start_ts" "${dns_end_mono:-0}" "$dns_elapsed_ms" "$dns_local_rc" "$dns_upstream_rc" "$dns_local_state_rc" "$dns_upstream_state_rc" "$dns_seq")"
         fi
         probe_lock_release
         probe_dns_worker_pause || return 0
@@ -4272,10 +4272,9 @@ probe_generation_start || {
     echo 'devmon-watch: could not publish a new probe generation' >&2
     exit 1
 }
-capture_work_cleanup || {
-    echo 'devmon-watch: could not clean inactive WAN capture work' >&2
-    exit 1
-}
+if ! capture_work_cleanup; then
+    echo 'devmon-watch: continuing startup; inactive WAN capture cleanup will be retried' >&2
+fi
 
 dns_worker_pid=""; http_worker_pid=""
 DEVMON_WATCH_MAIN_PID=$$
@@ -4714,10 +4713,9 @@ while [ "$watch_stopping" = 0 ]; do
     cycle_round_ms=$(awk -v start="$tick_start_mono" \
         -v now="$cycle_status_mono" \
         'BEGIN{printf "%d", (now - start) * 1000}')
-    capture_work_cleanup || {
-        echo 'devmon-watch: could not clean inactive WAN capture work' >&2
-        exit 1
-    }
+    if ! capture_work_cleanup; then
+        echo 'devmon-watch: continuing heartbeat; inactive WAN capture cleanup will be retried' >&2
+    fi
     status_write
 
     # Heartbeat pacing: one completed tick about every probe_interval. Work
