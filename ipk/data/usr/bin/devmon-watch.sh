@@ -194,6 +194,16 @@ bounded_run() {
     return $?
 }
 
+dns_bounded_run() {
+    # The runtime helper owns the command child and its timeout signals.
+    limit="$1"; out_file="$2"; shift 2
+    : > "$out_file" || return 1
+    case "$limit" in ''|*[!0-9]*|0) return 64 ;; esac
+    [ -x "$RUNTIME_CMD" ] || return 69
+    "$RUNTIME_CMD" run-timeout "$((limit * 1000))" "$@" \
+        > "$out_file" 2>&1
+}
+
 probe_record() {
     # Keep recent samples in /tmp, then copy that bounded window into each event.
     probe_record_saved=0
@@ -298,31 +308,123 @@ probe_lock_release() {
     exec 9>&-
 }
 
-probe_dns_worker_running() {
-    # A killed background child can remain a zombie until finish_watch_workers()
-    # reaps it. kill -0 alone would keep such a stale marker alive.
-    [ -n "${dns_worker_pid:-}" ] || return 1
-    kill -0 "$dns_worker_pid" 2>/dev/null || return 1
-    if [ -r "/proc/$dns_worker_pid/stat" ]; then
-        read -r probe_dns_worker_stat < "/proc/$dns_worker_pid/stat" || return 1
-        probe_dns_worker_stat=${probe_dns_worker_stat##*) }
-        case "$probe_dns_worker_stat" in Z\ *) return 1 ;; esac
+probe_generation_start() {
+    probe_lock_acquire || return 1
+    probe_generation_tmp=$(mktemp "$WDIR/watch.generation.XXXXXX") || {
+        probe_lock_release
+        return 1
+    }
+    DEVMON_WATCH_GENERATION=${probe_generation_tmp##*/}
+    if ! printf '%s\n' "$DEVMON_WATCH_GENERATION" > "$probe_generation_tmp" \
+        || ! mv -f "$probe_generation_tmp" "$WDIR/watch.generation"; then
+        rm -f "$probe_generation_tmp"
+        probe_lock_release
+        return 1
     fi
+    rm -f "$WDIR/probe-dns.stop"
+    probe_lock_release
+    export DEVMON_WATCH_GENERATION
+}
+
+probe_dns_generation_current() {
+    [ -n "${DEVMON_WATCH_GENERATION:-}" ] \
+        && [ "$(cat "$WDIR/watch.generation" 2>/dev/null)" = "$DEVMON_WATCH_GENERATION" ]
+}
+
+probe_dns_stop_requested() {
+    [ "${watch_stopping:-0}" = 1 ] && return 0
+    [ -n "${DEVMON_WATCH_GENERATION:-}" ] \
+        && [ "$(cat "$WDIR/probe-dns.stop" 2>/dev/null)" = "$DEVMON_WATCH_GENERATION" ]
+}
+
+probe_dns_marker_sequence() {
+    case "$1" in
+        *:*) probe_marker_generation=${1%%:*}; probe_marker_sequence=${1#*:}
+            case "$probe_marker_generation" in
+                watch.generation.[A-Za-z0-9]*) : ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) probe_marker_sequence=$1 ;;
+    esac
+    case "$probe_marker_sequence" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf '%s\n' "$probe_marker_sequence"
+}
+
+probe_dns_worker_running() {
+    # The exclusive lease is released by the kernel when its owning shell exits,
+    # including when the parent has not yet reaped that shell.
+    exec 7>>"$WDIR/probe-dns.worker.lock" || return 0
+    if flock -n -x 7 2>/dev/null; then
+        flock -u 7 2>/dev/null || :
+        exec 7>&-
+        return 1
+    fi
+    exec 7>&-
     return 0
 }
 
 probe_dns_inherit_pending() {
-    # event_start holds the probe lock here. A pending marker is meaningful
-    # only while its worker is alive; otherwise it is a leftover from a dead
-    # generation and must not be attached to the new event.
     [ -s "$WDIR/probe-dns.pending" ] || return 0
-    if probe_dns_worker_running; then
-        if ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
-            : > "$SPOOL/probes.truncated"
-        fi
-    else
-        rm -f "$WDIR/probe-dns.pending" 2>/dev/null || :
+    probe_dns_pending_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
+    case "$probe_dns_pending_marker" in
+        "$DEVMON_WATCH_GENERATION":*)
+            if probe_dns_worker_running; then
+                if ! cp "$WDIR/probe-dns.pending" "$SPOOL/probe-dns.pending"; then
+                    : > "$SPOOL/probes.truncated"
+                fi
+                return 0
+            fi
+            ;;
+    esac
+    rm -f "$WDIR/probe-dns.pending" 2>/dev/null || :
+}
+
+probe_dns_request_stop() {
+    [ -n "${DEVMON_WATCH_GENERATION:-}" ] || return 0
+    probe_dns_stop_tmp="$WDIR/probe-dns.stop.tmp.$$"
+    if printf '%s\n' "$DEVMON_WATCH_GENERATION" > "$probe_dns_stop_tmp" \
+        && mv -f "$probe_dns_stop_tmp" "$WDIR/probe-dns.stop"; then
+        return 0
     fi
+    rm -f "$probe_dns_stop_tmp"
+    return 1
+}
+
+probe_dns_worker_pause() {
+    probe_dns_pause_left=${http_interval:-1}
+    case "$probe_dns_pause_left" in ''|*[!0-9]*|0) probe_dns_pause_left=1 ;; esac
+    while [ "$probe_dns_pause_left" -gt 0 ]; do
+        probe_dns_generation_current || return 1
+        probe_dns_stop_requested && return 1
+        sleep 1 7>&-
+        probe_dns_pause_left=$((probe_dns_pause_left - 1))
+    done
+    return 0
+}
+
+capture_work_cleanup() {
+    capture_work_root="$WDIR/capture-work"
+    [ -d "$capture_work_root" ] || return 0
+    for capture_work_dir in "$capture_work_root"/*; do
+        [ -d "$capture_work_dir" ] || continue
+        if ! exec 9>>"$capture_work_dir/lease.lock"; then
+            echo 'devmon-watch: could not open a WAN capture lease during cleanup' >&2
+            return 1
+        fi
+        if flock -n -x 9 2>/dev/null; then
+            if ! rm -rf "$capture_work_dir"; then
+                flock -u 9 2>/dev/null || :
+                exec 9>&-
+                echo 'devmon-watch: could not remove an inactive WAN capture work directory' >&2
+                return 1
+            fi
+            flock -u 9 2>/dev/null || :
+        fi
+        exec 9>&-
+    done
 }
 
 probe_timing_value() {
@@ -1331,26 +1433,22 @@ publish_result() {
     return 0
 }
 
-# Background probe workers. At most one DNS and one HTTP job runs at a time;
-# slow lookups can never block the 5-second heartbeat in the main loop. Each
-# worker self-terminates once its parent is gone.
+# Background probe workers keep slow lookups off the 5-second heartbeat.
+# Generation checks prevent an old DNS worker from publishing after restart.
 dns_worker_loop() {
     watch_stopping=0
-    watch_sleep_pid=""
-    trap 'watch_stopping=1; [ -z "$watch_sleep_pid" ] || kill "$watch_sleep_pid" 2>/dev/null' TERM INT HUP
+    [ -n "${DEVMON_WATCH_GENERATION:-}" ] || return 1
+    exec 7>>"$WDIR/probe-dns.worker.lock" || return 1
+    flock -x 7 2>/dev/null || { exec 7>&-; return 1; }
+    probe_dns_generation_current || return 0
+    trap 'watch_stopping=1' TERM INT HUP
     dns_seq=0
     while [ "$watch_stopping" = 0 ]; do
-        # $PPID cannot be used here: busybox ash snapshots it at shell start,
-        # so a forked worker sees the main's own parent (procd), which is
-        # always alive - that check is what let orphans run forever. The main
-        # passes its own pid through the environment instead (a fork copies
-        # the current value, no snapshot ambiguity), and the pid file guards
-        # against a newer generation: a new main rewrites the file and sweeps
-        # leftovers, so a stale worker exits on the next iteration.
-        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] || exit 0
-        kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || exit 0
-        [ "$dns_configured" = "1" ] || exit 0
+        probe_dns_generation_current || return 0
+        probe_dns_stop_requested && return 0
+        [ "$dns_configured" = "1" ] || return 0
         dns_seq=$((dns_seq + 1))
+        dns_marker="$DEVMON_WATCH_GENERATION:$dns_seq"
         dns_started_mono=$(now_mono)
         dns_start_ts=$(date +%s)
         dns_local_started_mono=$(now_mono)
@@ -1360,12 +1458,11 @@ dns_worker_loop() {
             echo 'devmon-watch: could not lock probe files before local DNS query' >&2
             return 1
         }
-        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
-            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
+        probe_dns_generation_current && ! probe_dns_stop_requested || {
             probe_lock_release
-            exit 0
+            return 0
         }
-        if ! printf '%s\n' "$dns_seq" > "$WDIR/probe-dns.pending"; then
+        if ! printf '%s\n' "$dns_marker" > "$WDIR/probe-dns.pending"; then
             [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
             probe_lock_release
             echo 'devmon-watch: could not record a pending local DNS query' >&2
@@ -1383,7 +1480,7 @@ dns_worker_loop() {
             rm -f "$WDIR/probe-dns.pending"
         fi
         probe_lock_release
-        bounded_run "$dns_timeout" "$WDIR/dns.local.out" "$NSLOOKUP_CMD" "$DNS_HOST" 127.0.0.1
+        dns_bounded_run "$dns_timeout" "$WDIR/dns.local.out" "$NSLOOKUP_CMD" "$DNS_HOST" 127.0.0.1
         dns_local_rc=$?
         dns_local_probe_mono=$(now_mono)
         dns_local_probe_ts=$(date +%s)
@@ -1392,23 +1489,14 @@ dns_worker_loop() {
         dns_local_tokens=$(dns_answer_tokens "$WDIR/dns.local.out")
         dns_local_category=$(dns_error_category "$WDIR/dns.local.out" "$dns_local_rc" "$dns_local_answers")
         rm -f "$WDIR/dns.local.out"
-        # Preserve the completed local observation before starting the slower
-        # upstream lookup. Its answer-set comparison is not known yet.
-        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
-            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
-            exit 0
-        }
+        # The generation check is repeated under the probe lock before publishing.
         probe_lock_acquire || {
             : > "$WDIR/probe-ring.truncated"
             [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
             echo 'devmon-watch: could not lock probe files to commit local DNS result' >&2
             return 1
         }
-        [ "$DEVMON_WATCH_MAIN_PID" = "$(cat "$WDIR/watch.pid" 2>/dev/null)" ] \
-            && kill -0 "$DEVMON_WATCH_MAIN_PID" 2>/dev/null || {
-            probe_lock_release
-            exit 0
-        }
+        probe_dns_generation_current || { probe_lock_release; return 0; }
         probe_record "$dns_local_probe_ts" "$dns_local_started_mono" \
             "$dns_local_probe_elapsed" dns-local 1 "$dns_local_rc" - \
             "$dns_local_category" "$dns_local_answers" unknown - - - - - "$dns_seq" - lock-held
@@ -1422,7 +1510,7 @@ dns_worker_loop() {
             : > "$WDIR/probe-ring.truncated"
         fi
         probe_event_pending_seq=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
-        if [ "$probe_event_pending_seq" = "$dns_seq" ]; then
+        if [ "$probe_event_pending_seq" = "$dns_marker" ]; then
             if ! rm -f "$SPOOL/probe-dns.pending"; then
                 probe_lock_release
                 echo 'devmon-watch: could not clear the completed local DNS marker' >&2
@@ -1430,22 +1518,23 @@ dns_worker_loop() {
             fi
         fi
         if [ -n "$probe_event_pending_seq" ] \
-            && [ "$probe_event_pending_seq" != "$dns_seq" ] \
+            && [ "$probe_event_pending_seq" != "$dns_marker" ] \
             && ! : > "$SPOOL/probes.truncated"; then
             probe_lock_release
             echo 'devmon-watch: could not record a superseded local DNS probe' >&2
             return 1
         fi
-        if ! rm -f "$WDIR/probe-dns.pending"; then
+        if [ "$(cat "$WDIR/probe-dns.pending" 2>/dev/null)" = "$dns_marker" ] \
+            && ! rm -f "$WDIR/probe-dns.pending"; then
             [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
             probe_lock_release
             echo 'devmon-watch: could not clear the completed local DNS marker' >&2
             return 1
         fi
         probe_lock_release
-        [ "$watch_stopping" = 0 ] || return 0
+        probe_dns_stop_requested && return 0
         dns_upstream_started_mono=$(now_mono)
-        bounded_run "$dns_timeout" "$WDIR/dns.upstream.out" "$NSLOOKUP_CMD" "$DNS_HOST" "$DNS_SERVER"
+        dns_bounded_run "$dns_timeout" "$WDIR/dns.upstream.out" "$NSLOOKUP_CMD" "$DNS_HOST" "$DNS_SERVER"
         dns_upstream_rc=$?
         dns_upstream_probe_mono=$(now_mono)
         dns_upstream_probe_ts=$(date +%s)
@@ -1461,19 +1550,28 @@ dns_worker_loop() {
         dns_upstream_state_rc=$dns_upstream_rc
         [ "$dns_local_category" = success ] || dns_local_state_rc=1
         [ "$dns_upstream_category" = success ] || dns_upstream_state_rc=1
+        rm -f "$WDIR/dns.upstream.out"
+        probe_lock_acquire || {
+            : > "$WDIR/probe-ring.truncated"
+            [ ! -f "$SPOOL/event.meta" ] || : > "$SPOOL/probes.truncated"
+            echo 'devmon-watch: could not lock probe files to commit upstream DNS result' >&2
+            return 1
+        }
+        probe_dns_generation_current || { probe_lock_release; return 0; }
         probe_record "$dns_upstream_probe_ts" "$dns_upstream_started_mono" \
             "$dns_upstream_probe_elapsed" dns-upstream 1 "$dns_upstream_rc" - \
-            "$dns_upstream_category" "$dns_upstream_answers" "$dns_record_match" - - - - - "$dns_seq"
-        rm -f "$WDIR/dns.upstream.out"
+            "$dns_upstream_category" "$dns_upstream_answers" "$dns_record_match" - - - - - "$dns_seq" - lock-held
+        probe_lock_release
         dns_local_tokens=""; dns_upstream_tokens=""; dns_match=""
-        [ "$watch_stopping" = 0 ] || return 0
+        probe_dns_stop_requested && return 0
         dns_end_mono=$(now_mono)
         dns_elapsed_ms=$(awk -v a="$dns_started_mono" -v b="$dns_end_mono" 'BEGIN{printf "%d", (b-a)*1000}')
-        publish_result "$WDIR/dns.result" "$(printf '{"ts":%s,"mono":%s,"elapsed_ms":%d,"local_rc":%d,"upstream_rc":%d,"local_state_rc":%d,"upstream_state_rc":%d,"seq":%d}' "$dns_start_ts" "${dns_end_mono:-0}" "$dns_elapsed_ms" "$dns_local_rc" "$dns_upstream_rc" "$dns_local_state_rc" "$dns_upstream_state_rc" "$dns_seq")"
-        sleep "$http_interval" & watch_sleep_pid=$!
-        [ "$watch_stopping" = 0 ] || kill "$watch_sleep_pid" 2>/dev/null
-        wait "$watch_sleep_pid" 2>/dev/null || :
-        watch_sleep_pid=""
+        probe_lock_acquire || return 1
+        if probe_dns_generation_current; then
+            publish_result "$WDIR/dns.result" "$(printf '{\"ts\":%s,\"mono\":%s,\"elapsed_ms\":%d,\"local_rc\":%d,\"upstream_rc\":%d,\"local_state_rc\":%d,\"upstream_state_rc\":%d,\"seq\":%d}' "$dns_start_ts" "${dns_end_mono:-0}" "$dns_elapsed_ms" "$dns_local_rc" "$dns_upstream_rc" "$dns_local_state_rc" "$dns_upstream_state_rc" "$dns_seq")"
+        fi
+        probe_lock_release
+        probe_dns_worker_pause || return 0
     done
 }
 ip_probe_due() {
@@ -1767,6 +1865,7 @@ fi
 if [ "${DEVMON_DNS_TEST_ONCE:-0}" = "1" ]; then
     DEVMON_WATCH_MAIN_PID=$$
     printf '%s\n' "$DEVMON_WATCH_MAIN_PID" > "$WDIR/watch.pid"
+    probe_generation_start || exit 1
     dns_configured=1
     dns_worker_loop
     exit 0
@@ -3717,8 +3816,10 @@ event_start() {
         printf 'wan-capture\tstate=%s\n' "$capture_skip" > "$SPOOL/snapshots/00-wan-capture.txt"
         chmod 600 "$SPOOL/snapshots/00-wan-capture.txt" 2>/dev/null
     elif [ "${watch_stopping:-0}" = 0 ]; then
-        sh "$WAN_CAPTURE_SCRIPT" "$SPOOL/snapshots" "$wan_capture_dev" "$wan_ip" \
-            "$gw_ip $UPSTREAM_TARGETS $PUB_TARGETS" >/dev/null 2>&1 &
+        DEVMON_RUNTIME_CMD="$RUNTIME_CMD" sh "$WAN_CAPTURE_SCRIPT" \
+            "$SPOOL/snapshots" "$wan_capture_dev" "$wan_ip" \
+            "$gw_ip $UPSTREAM_TARGETS $PUB_TARGETS" 12 "$WDIR" \
+            "$DEVMON_WATCH_GENERATION" "$active_event" >/dev/null 2>&1 &
         wan_capture_pid=$!
     fi
     upstream_probe_once "start"
@@ -3797,6 +3898,12 @@ event_close() {
     closed_dns_marker=$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)
     running_dns_marker=$(cat "$WDIR/probe-dns.pending" 2>/dev/null)
     pending_dns_worker_stopped=0
+    case "$running_dns_marker" in
+        *:*)
+            [ "${running_dns_marker%%:*}" = "$DEVMON_WATCH_GENERATION" ] \
+                || pending_dns_worker_stopped=1
+            ;;
+    esac
     if [ "$close_state" = interrupted ] || [ "${3:-}" = nonblocking ]; then
         pending_dns_worker_stopped=1
     fi
@@ -3829,24 +3936,21 @@ event_close() {
             && [ "$running_dns_marker" = "$closed_dns_marker" ]; then
             pending_dns_markers_match=1
         fi
-        for pending_dns_seq in "$closed_dns_marker" "$running_dns_marker"; do
-            [ -n "$pending_dns_seq" ] || continue
-            case "$pending_dns_seq" in
-                *[!0-9]*)
-                    pending_dns_missing=1
-                    ;;
-                *)
-                    if awk -F '\t' -v seq="$pending_dns_seq" \
-                        '$4 == "dns-local" && $16 == seq { found=1 } END { exit !found }' \
-                        "$SPOOL/probe-dns.tsv" 2>/dev/null; then
-                        if [ "$pending_dns_seq" = "$running_dns_marker" ]; then
-                            pending_dns_worker_saved=1
-                        fi
-                    else
-                        pending_dns_missing=1
-                    fi
-                    ;;
-            esac
+        for pending_dns_marker in "$closed_dns_marker" "$running_dns_marker"; do
+            [ -n "$pending_dns_marker" ] || continue
+            pending_dns_sequence=$(probe_dns_marker_sequence "$pending_dns_marker") || {
+                pending_dns_missing=1
+                continue
+            }
+            if awk -F '\t' -v seq="$pending_dns_sequence" \
+                '$4 == "dns-local" && $16 == seq { found=1 } END { exit !found }' \
+                "$SPOOL/probe-dns.tsv" 2>/dev/null; then
+                if [ "$pending_dns_marker" = "$running_dns_marker" ]; then
+                    pending_dns_worker_saved=1
+                fi
+            else
+                pending_dns_missing=1
+            fi
         done
         if [ "$pending_dns_missing" = 1 ] \
             && ! : > "$SPOOL/probes.truncated"; then
@@ -4140,29 +4244,8 @@ clock_guard() {
     last_wall_mono_delta="$cur_delta"
 }
 
-# Singleton + worker lifecycle. procd terminates only the main process, so
-# the background workers need their own exit paths: without them every
-# restart can leak one DNS and one HTTP worker per start. Their extra load can
-# delay probes and make the state machine record a false outage.
-# Three independent stop paths:
-#   1. sweep: a fresh main kills anything else running this script
-#   2. trap:  on TERM/INT/HUP the main kills its own tracked workers
-#   3. pid file: workers exit when the file no longer names a live parent
-#
-# The scan walks /proc and reads each cmdline. That read is normally instant,
-# but it is not guaranteed to return: a process wedged in an uninterruptible
-# state never publishes a complete cmdline, and under a POSIX-emulation layer
-# (MSYS/Cygwin - this repo's workstation test runs) reading a Windows-owned
-# pid's cmdline can deadlock against the emulation layer's own process table.
-# A deadline cannot rescue that case: the stall happens in the fork/exec path
-# the deadline mechanism itself needs, so the watchdog is starved too.
-#
-# This sweep is only the third of three lifecycle guards; the pid file and the
-# workers' own parent-liveness checks are the primary pair and do not depend on
-# /proc at all. So the sweep is explicitly switchable, and the workstation test
-# suites turn it off. A router keeps it on: BusyBox/Linux always returns from
-# this read, and it is what kills a leaked instance from before a reboot of the
-# service. Set DEVMON_WATCH_SWEEP=0 to skip it.
+# Worker lifecycle. DNS uses a kernel-managed lease and a stop marker, then
+# checks its generation while holding the probe lock before publishing.
 sweep_scan() {
     for proc_dir in /proc/[0-9]*; do
         stale_pid=${proc_dir#/proc/}
@@ -4185,20 +4268,30 @@ watch_main_sleep_pid=""
 trap 'watch_stopping=1; [ -z "$watch_main_sleep_pid" ] || kill "$watch_main_sleep_pid" 2>/dev/null' TERM INT HUP
 sweep_stale_instances
 printf '%s\n' "$$" > "$WDIR/watch.pid"
+probe_generation_start || {
+    echo 'devmon-watch: could not publish a new probe generation' >&2
+    exit 1
+}
+capture_work_cleanup || {
+    echo 'devmon-watch: could not clean inactive WAN capture work' >&2
+    exit 1
+}
 
 dns_worker_pid=""; http_worker_pid=""
 DEVMON_WATCH_MAIN_PID=$$
 export DEVMON_WATCH_MAIN_PID
 
 finish_watch_workers() {
-    # Poll before wait so shutdown remains bounded. An inherited shared lock
-    # continues to prevent cleanup if a child outlives the main on timeout.
     local worker tries worker_failed=0
+    if [ -n "$dns_worker_pid" ] && ! probe_dns_request_stop; then
+        worker_failed=1
+        echo 'devmon-watch: could not request DNS worker shutdown' >&2
+    fi
     tries=0
-    for worker in $dns_worker_pid $http_worker_pid $wan_capture_pid; do
+    for worker in $http_worker_pid; do
         kill "$worker" 2>/dev/null || :
     done
-    for worker in $dns_worker_pid $http_worker_pid $wan_capture_pid; do
+    for worker in $http_worker_pid; do
         while kill -0 "$worker" 2>/dev/null; do
             if [ -r "/proc/$worker/stat" ]; then
                 read -r worker_stat < "/proc/$worker/stat" || break
@@ -4214,22 +4307,33 @@ finish_watch_workers() {
         fi
     done
     if [ "$worker_failed" != 0 ]; then
-        echo 'devmon-watch: worker stop timed out; forcing remaining workers down' >&2
-        for worker in $dns_worker_pid $http_worker_pid $wan_capture_pid; do
+        echo 'devmon-watch: HTTP worker stop timed out' >&2
+        for worker in $http_worker_pid; do
             kill -9 "$worker" 2>/dev/null || :
         done
-        dns_worker_pid=""
         http_worker_pid=""
+    fi
+    if [ -n "$wan_capture_pid" ]; then
+        # The native capture supervisor bounds tcpdump without signaling a
+        # stored capture PID, which may have been reaped and reused.
+        wait "$wan_capture_pid" 2>/dev/null || :
         wan_capture_pid=""
+    fi
+    if [ -n "$dns_worker_pid" ] && [ "$worker_failed" = 0 ]; then
+        wait "$dns_worker_pid" 2>/dev/null || :
+        dns_worker_pid=""
+        if [ "$(cat "$WDIR/probe-dns.stop" 2>/dev/null)" = "$DEVMON_WATCH_GENERATION" ]; then
+            rm -f "$WDIR/probe-dns.stop"
+        fi
     fi
     [ "$worker_failed" = 0 ] || echo 'devmon-watch: worker stop timed out' >&2
     return "$worker_failed"
 }
 
 recover_unclosed_event || exit 1
-[ "$dns_configured" = "1" ] || rm -f "$WDIR/dns.result" 2>/dev/null
-    [ "$CAP_NSLOOKUP" = "1" ] && [ "$dns_configured" = "1" ] \
-        && { dns_worker_loop & dns_worker_pid=$!; }
+rm -f "$WDIR/dns.result"
+[ "$CAP_NSLOOKUP" = "1" ] && [ "$dns_configured" = "1" ] \
+    && { dns_worker_loop & dns_worker_pid=$!; }
 if [ "$CAP_CURL" = "1" ]; then
     # A restart can retain /tmp. Previous-generation results are not this
     # worker's first observation, even if their timestamp is recent.

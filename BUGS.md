@@ -12,3 +12,27 @@
 - Trigger: the DNS worker dies after writing `$WDIR/probe-dns.pending` but before committing the matching `dns-local` row or clearing its marker. A later normal event close records `probes.truncated` but leaves the worker-only marker because its producer is already gone.
 - Fix: `event_start` now inherits a pending marker only when `dns_worker_pid` is a live, non-zombie process. A marker from a dead generation is discarded instead of being copied into the next event.
 - State: fix and regression coverage added; Ubuntu GitHub Actions validation recorded in PR #1.
+
+## 52792452194 — reaped DNS worker PID can be reused
+
+- Trigger: the DNS worker exits after writing its pending marker. BusyBox ash may reap it during a later foreground wait while the watcher continues. If the numeric PID is reused, `probe_dns_worker_running` can treat the unrelated live process as the worker and inherit the stale marker. On watcher shutdown, `finish_watch_workers` can send TERM and then KILL to the reused PID.
+- Classification: event evidence integrity and process lifecycle defect.
+- State: trigger confirmed on the target BusyBox ash and by the watcher control flow. Fix and true BusyBox ash lifecycle regression remain pending.
+
+## watcher-owned child PID can be reused before a later signal
+
+- Trigger: `portal_guard_start` records curl's numeric PID in `portal.pid`. The fetch owner may reap curl in `wait_child_exit`, while the guard still retains the old number and sends TERM followed by KILL. `finish_watch_workers` signals every recorded worker, shares one timeout counter across workers, and after any timeout sends KILL to every original PID, including children already reaped. Sleep traps and the WAN capture watchdog also retain numeric child PIDs across waits.
+- Classification: process lifecycle and cross-process integrity defect.
+- State: concrete signal paths confirmed by source audit. Replace unsafe post-reap signals and add BusyBox lifecycle regressions before release.
+
+## stale watcher sweep can signal a reused process
+
+- Trigger: `sweep_scan` reads `/proc/<pid>/cmdline`, then sends a signal using only the decimal PID. If the observed process exits and the PID is reused before `kill`, the signal can reach another process. The service shared lock does not itself exclude two watcher instances.
+- Classification: process lifecycle and service singleton defect.
+- State: check-to-signal race confirmed by source audit. Fix and concurrent-start regression remain pending.
+
+## SIGKILL recovery can race an orphaned capture helper
+
+- Trigger: after the watcher is SIGKILLed, its WAN capture helper and watchdog can outlive it. Restart recovery can close or export the old event while the helper still holds the old event output path and later publishes its capture result.
+- Classification: event evidence integrity and child lifecycle defect.
+- State: reachable from event-owned capture startup and restart recovery. Add event-generation ownership and a BusyBox SIGKILL recovery regression.

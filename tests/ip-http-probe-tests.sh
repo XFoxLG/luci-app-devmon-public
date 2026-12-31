@@ -3,13 +3,29 @@
 set -eu
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
+BUSYBOX_BIN=${DEVMON_TEST_BUSYBOX:-}
+if [ -z "$BUSYBOX_BIN" ]; then
+    BUSYBOX_BIN=$(command -v busybox 2>/dev/null || true)
+fi
+[ -z "$BUSYBOX_BIN" ] || [ -x "$BUSYBOX_BIN" ] || {
+    echo "FAIL: DEVMON_TEST_BUSYBOX is not executable: $BUSYBOX_BIN" >&2
+    exit 1
+}
+run_test_ash() {
+    if [ -n "$BUSYBOX_BIN" ]; then
+        "$BUSYBOX_BIN" ash "$@"
+    else
+        sh "$@"
+    fi
+}
 dns_worker_cleanup() {
     [ -n "${dns_scenario_dir:-}" ] || return 0
     : > "$dns_scenario_dir/release-local" 2>/dev/null || :
     : > "$dns_scenario_dir/release-upstream" 2>/dev/null || :
-    dns_cleanup_worker=$(cat "$dns_scenario_dir/watch.pid" 2>/dev/null || :)
-    [ -z "$dns_cleanup_worker" ] || kill "$dns_cleanup_worker" 2>/dev/null || :
-    [ -z "${dns_harness_pid:-}" ] || wait "$dns_harness_pid" 2>/dev/null || :
+    if [ -n "${dns_harness_pid:-}" ]; then
+        kill -TERM "$dns_harness_pid" 2>/dev/null || :
+        wait "$dns_harness_pid" 2>/dev/null || :
+    fi
 }
 trap 'dns_worker_cleanup; rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/watch"
@@ -77,6 +93,7 @@ case "$TEST_DNS_MODE:$2" in
         exit 0 ;;
     local-barrier:127.0.0.1)
         printf '%s\n' entered > "$TEST_DNS_BARRIER_DIR/local.entered"
+        printf '%s\n' "$$" > "$TEST_DNS_BARRIER_DIR/local.pid"
         while [ ! -e "$TEST_DNS_BARRIER_DIR/release-local" ]; do sleep 0.05; done
         printf 'Name: %s\nAddress: 192.0.2.10\n' "$1"
         exit 0 ;;
@@ -190,6 +207,24 @@ exit "$curl_rc"
 EOF
 chmod +x "$WORK/bin/curl" "$WORK/bin/curl-inner"
 chmod +x "$WORK/bin/uci" "$WORK/bin/curl"
+CC_BIN=${CC:-cc}
+if [ "$(uname -s)" = Linux ] && command -v "$CC_BIN" >/dev/null 2>&1; then
+    "$CC_BIN" -std=c99 -O2 -Wall -Wextra -Werror \
+        -o "$WORK/bin/runtime-timeout" "$ROOT/../native/devmon-runtime.c"
+    echo 'DNS and capture integration tests using the native runtime supervisor'
+else
+    cat > "$WORK/bin/runtime-timeout" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = run-timeout ] || exit 64
+shift
+timeout_ms=$1
+shift
+case "$timeout_ms" in ''|*[!0-9]*|0) exit 64 ;; esac
+exec "$@"
+EOF
+    chmod +x "$WORK/bin/runtime-timeout"
+    echo 'DNS and capture integration tests using the portable runtime stub'
+fi
 export TEST_CURL_LOG="$WORK/curl.log" TEST_EVIDENCE="$WORK/evidence"
 export TEST_CURL_INNER="$WORK/bin/curl-inner"
 export TEST_IP_TARGETS='https://203.0.113.1/ http://user@203.0.113.1/ http://domain.test/ http://999.0.0.1/ http://203.0.113.1/ http://203.0.113.1/ http://203.0.113.2/ http://203.0.113.3/'
@@ -321,8 +356,12 @@ mkdir -p "$WORK/dns-worker"
 sed -n \
     -e '/^probe_lock_acquire()/,/^}/p' \
     -e '/^probe_lock_release()/,/^}/p' \
+    -e '/^probe_generation_start()/,/^}/p' \
+    -e '/^probe_dns_marker_sequence()/,/^}/p' \
     -e '/^probe_dns_worker_running()/,/^}/p' \
     -e '/^probe_dns_inherit_pending()/,/^}/p' \
+    -e '/^probe_dns_request_stop()/,/^}/p' \
+    -e '/^capture_work_cleanup()/,/^}/p' \
     -e '/^probe_trim_file()/,/^}/p' \
     -e '/^event_final_bytes()/,/^}/p' \
     -e '/^event_close()/,/^}/p' \
@@ -346,24 +385,16 @@ wan_capture_pid=""
 CAP_LUA=0
 event_max_count=48
 degraded=""
+DEVMON_WATCH_GENERATION=$(cat "$WDIR/watch.generation" 2>/dev/null)
+export DEVMON_WATCH_GENERATION
 degr_add() {
     degraded="${degraded:+$degraded,}$1"
 }
 . "$DNS_CLOSE_FUNCTIONS"
 if [ "${DNS_CLOSE_RECOVER:-0}" = "1" ]; then
+    probe_generation_start || exit 1
+    capture_work_cleanup || exit 1
     recover_unclosed_event
-elif [ "${DNS_CLOSE_STOP:-0}" = "1" ]; then
-    : > "$WDIR/close.started"
-    dns_worker_pid=$DNS_WORKER_PID
-    http_worker_pid=""
-    wan_capture_pid=""
-    finish_watch_workers
-    watch_worker_stop_failed=$?
-    [ "$watch_worker_stop_failed" = 0 ] || exit 1
-    event_close interrupted tick-complete
-    close_rc=$?
-    : > "$WDIR/close.done"
-    exit "$close_rc"
 else
     : > "$WDIR/close.started"
     event_close recovered tick-complete
@@ -373,6 +404,60 @@ else
 fi
 EOF
 chmod +x "$WORK/dns-worker/close-event.sh"
+cat > "$WORK/dns-worker/dns-supervisor.sh" <<'EOF'
+#!/bin/sh
+set -eu
+WDIR=$1
+WATCH_SCRIPT=$2
+SPOOL="$WDIR/spool"
+OVERFLOW="$WDIR/overflow"
+EVDIR="$WDIR/evidence"
+MARKS="$WDIR/marks"
+mkdir -p "$OVERFLOW" "$EVDIR" "$MARKS"
+active_event=dns-race
+event_marks=""
+event_layers=outage
+dns_timeout=15
+http_worker_pid=""
+wan_capture_pid=""
+CAP_LUA=0
+event_max_count=48
+degraded=""
+watch_stopping=0
+degr_add() {
+    degraded="${degraded:+$degraded,}$1"
+}
+. "$DNS_CLOSE_FUNCTIONS"
+if [ -n "${DEVMON_TEST_BUSYBOX:-}" ]; then
+    DEVMON_DNS_TEST_ONCE=1 DEVMON_WATCH_DIR="$WDIR" \
+        "$DEVMON_TEST_BUSYBOX" ash "$WATCH_SCRIPT" &
+else
+    DEVMON_DNS_TEST_ONCE=1 DEVMON_WATCH_DIR="$WDIR" \
+        sh "$WATCH_SCRIPT" &
+fi
+dns_worker_pid=$!
+printf '%s\n' "$dns_worker_pid" > "$WDIR/dns-worker.pid"
+wait_attempt=0
+while [ ! -s "$WDIR/probe-dns.pending" ]; do
+    [ "$wait_attempt" -lt 200 ] || exit 1
+    wait_attempt=$((wait_attempt + 1))
+    sleep 0.05
+done
+DEVMON_WATCH_GENERATION=$(cat "$WDIR/watch.generation")
+export DEVMON_WATCH_GENERATION
+on_term() {
+    trap - TERM INT HUP
+    watch_stopping=1
+    finish_watch_workers || exit 1
+    event_close interrupted tick-complete || exit 1
+    : > "$WDIR/close.done"
+    exit 0
+}
+trap 'on_term' TERM INT HUP
+: > "$WDIR/supervised.ready"
+while :; do sleep 0.05; done
+EOF
+chmod +x "$WORK/dns-worker/dns-supervisor.sh"
 wait_for_file() {
     wait_path=$1
     wait_attempt=0
@@ -409,7 +494,7 @@ finish_dns_worker() {
 close_dns_event() {
     close_dir=$1
     DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
-        sh "$WORK/dns-worker/close-event.sh" "$close_dir" || {
+        run_test_ash "$WORK/dns-worker/close-event.sh" "$close_dir" || {
         echo "FAIL: production event_close did not persist the DNS event"
         return 1
     }
@@ -425,17 +510,18 @@ run_dns_worker() {
     : > "$dns_scenario_dir/probe-dns.ring.tsv"
     TEST_DNS_PAIR=$1
     export TEST_DNS_PAIR
-    env DEVMON_DNS_TEST_ONCE=1 DEVMON_WATCH_DIR="$dns_scenario_dir" \
+    DEVMON_DNS_TEST_ONCE=1 DEVMON_WATCH_DIR="$dns_scenario_dir" \
         DEVMON_UCI_CMD="$WORK/bin/uci" DEVMON_NSLOOKUP_CMD="$WORK/bin/nslookup" \
+        DEVMON_RUNTIME_CMD="$WORK/bin/runtime-timeout" \
         DEVMON_WATCH_SWEEP=0 TEST_DNS_MODE="${3:-barrier}" TEST_DNS_TIMEOUT=15 \
         TEST_DNS_BARRIER_DIR="$dns_scenario_dir" \
         TEST_EVIDENCE="$dns_scenario_dir/evidence" \
-        sh "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" &
+        run_test_ash "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" &
     dns_harness_pid=$!
     wait_attempt=0
     while [ ! -s "$dns_scenario_dir/watch.pid" ]; do
         [ "$wait_attempt" -lt 200 ] || {
-            echo "FAIL: DNS watcher did not publish its production PID"
+            echo "FAIL: production DNS watcher PID was not published under the test shell"
             return 1
         }
         wait_attempt=$((wait_attempt + 1))
@@ -452,76 +538,148 @@ run_dns_worker() {
         wait_for_file "$dns_scenario_dir/upstream.entered"
     fi
 }
-
-# event_start must not attach a marker left by a dead worker to the new event.
-# The worker PID is absent in this check, so the helper has no live producer.
-dns_inherit_dir="$WORK/dns-worker/dns-inherit-orphan"
-mkdir -p "$dns_inherit_dir/wdir" "$dns_inherit_dir/spool"
-printf '7\n' > "$dns_inherit_dir/wdir/probe-dns.pending"
-(
-    WDIR="$dns_inherit_dir/wdir"
-    SPOOL="$dns_inherit_dir/spool"
-    dns_worker_pid=""
-    . "$WORK/dns-worker/close-functions.sh"
-    probe_dns_inherit_pending
-    [ ! -e "$WDIR/probe-dns.pending" ] || exit 1
-    [ ! -e "$SPOOL/probe-dns.pending" ] || exit 1
-    [ ! -e "$SPOOL/probes.truncated" ] || exit 1
-) || {
-    echo "FAIL: event start inherited a pending DNS marker without a live worker"
-    exit 1
+start_supervised_dns_worker() {
+    supervisor_dir=$1
+    dns_scenario_dir=$supervisor_dir
+    TEST_DNS_PAIR=same \
+    TEST_DNS_MODE=local-barrier \
+    TEST_DNS_TIMEOUT=15 \
+    TEST_DNS_BARRIER_DIR="$supervisor_dir" \
+    TEST_DNS_LOG="$supervisor_dir/dns.log" \
+    TEST_EVIDENCE="$supervisor_dir/evidence" \
+    DEVMON_UCI_CMD="$WORK/bin/uci" \
+    DEVMON_NSLOOKUP_CMD="$WORK/bin/nslookup" \
+    DEVMON_RUNTIME_CMD="$WORK/bin/runtime-timeout" \
+    DEVMON_WATCH_SWEEP=0 \
+    DEVMON_TEST_BUSYBOX="$BUSYBOX_BIN" \
+    DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+        run_test_ash "$WORK/dns-worker/dns-supervisor.sh" "$supervisor_dir" \
+            "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" &
+    dns_harness_pid=$!
+    wait_for_file "$supervisor_dir/supervised.ready"
 }
 
-# A marker belonging to a live worker is still inherited so event close can
-# wait for the local lookup that started before the event.
-sleep 60 &
-dns_inherit_live_pid=$!
-dns_inherit_dir="$WORK/dns-worker/dns-inherit-live"
-mkdir -p "$dns_inherit_dir/wdir" "$dns_inherit_dir/spool"
-printf '8\n' > "$dns_inherit_dir/wdir/probe-dns.pending"
-(
-    WDIR="$dns_inherit_dir/wdir"
-    SPOOL="$dns_inherit_dir/spool"
-    dns_worker_pid=$dns_inherit_live_pid
-    . "$WORK/dns-worker/close-functions.sh"
-    probe_dns_inherit_pending
-    [ "$(cat "$SPOOL/probe-dns.pending" 2>/dev/null)" = 8 ] || exit 1
-    [ "$(cat "$WDIR/probe-dns.pending" 2>/dev/null)" = 8 ] || exit 1
-) || {
-    kill "$dns_inherit_live_pid" 2>/dev/null || :
-    wait "$dns_inherit_live_pid" 2>/dev/null || :
-    echo "FAIL: event start did not inherit a pending DNS marker from a live worker"
-    exit 1
+cat > "$WORK/dns-worker/dns-lease-tests.sh" <<'EOF'
+#!/bin/sh
+set -eu
+fixture_dir=$1
+mode=$2
+WDIR="$fixture_dir/wdir"
+SPOOL="$WDIR/spool"
+DEVMON_WATCH_GENERATION=watch.generation.current123
+export DEVMON_WATCH_GENERATION
+mkdir -p "$WDIR" "$SPOOL"
+printf '%s\n' "$DEVMON_WATCH_GENERATION" > "$WDIR/watch.generation"
+. "$DNS_CLOSE_FUNCTIONS"
+wait_for_file() {
+    wait_path=$1
+    wait_attempt=0
+    while [ ! -e "$wait_path" ]; do
+        [ "$wait_attempt" -lt 200 ] || return 1
+        wait_attempt=$((wait_attempt + 1))
+        sleep 0.05
+    done
 }
-kill "$dns_inherit_live_pid" 2>/dev/null || :
-wait "$dns_inherit_live_pid" 2>/dev/null || :
+case "$mode" in
+    stale-generation)
+        printf '%s\n' 'watch.generation.previous9:7' > "$WDIR/probe-dns.pending"
+        probe_dns_inherit_pending
+        [ ! -e "$WDIR/probe-dns.pending" ]
+        [ ! -e "$SPOOL/probe-dns.pending" ]
+        ;;
+    unrelated-live-pid)
+        printf '%s\n' "$DEVMON_WATCH_GENERATION:6" > "$WDIR/probe-dns.pending"
+        sleep 30 &
+        unrelated_pid=$!
+        dns_worker_pid=$unrelated_pid
+        probe_dns_inherit_pending
+        [ ! -e "$WDIR/probe-dns.pending" ]
+        [ ! -e "$SPOOL/probe-dns.pending" ]
+        kill -0 "$unrelated_pid" 2>/dev/null
+        kill "$unrelated_pid" 2>/dev/null || :
+        wait "$unrelated_pid" 2>/dev/null || :
+        ;;
+    live-lease)
+        printf '%s\n' "$DEVMON_WATCH_GENERATION:8" > "$WDIR/probe-dns.pending"
+        (
+            exec 7>>"$WDIR/probe-dns.worker.lock"
+            flock -x 7
+            : > "$fixture_dir/lease.ready"
+            while [ ! -e "$fixture_dir/release-lease" ]; do sleep 0.05 7>&-; done
+        ) &
+        lease_owner_pid=$!
+        wait_for_file "$fixture_dir/lease.ready"
+        probe_dns_inherit_pending
+        [ "$(cat "$SPOOL/probe-dns.pending")" = "$DEVMON_WATCH_GENERATION:8" ]
+        : > "$fixture_dir/release-lease"
+        wait "$lease_owner_pid"
+        ;;
+    automatic-reap)
+        printf '%s\n' "$DEVMON_WATCH_GENERATION:9" > "$WDIR/probe-dns.pending"
+        (
+            exec 7>>"$WDIR/probe-dns.worker.lock"
+            flock -x 7
+            : > "$fixture_dir/lease.ready"
+            sleep 0.1 7>&-
+        ) &
+        lease_owner_pid=$!
+        wait_for_file "$fixture_dir/lease.ready"
+        sleep 0.2
+        probe_dns_inherit_pending
+        [ ! -e "$WDIR/probe-dns.pending" ]
+        [ ! -e "$SPOOL/probe-dns.pending" ]
+        wait "$lease_owner_pid"
+        ;;
+    stale-pid-sentinel)
+        ( sleep 0.2; : > "$fixture_dir/sentinel-survived" ) &
+        dns_worker_pid=$!
+        http_worker_pid=""
+        wan_capture_pid=""
+        finish_watch_workers
+        [ -s "$fixture_dir/sentinel-survived" ]
+        [ -z "$dns_worker_pid" ]
+        ;;
+    graceful-stop)
+        (
+            exec 7>>"$WDIR/probe-dns.worker.lock"
+            flock -x 7
+            : > "$fixture_dir/lease.ready"
+            while [ "$(cat "$WDIR/probe-dns.stop" 2>/dev/null)" != "$DEVMON_WATCH_GENERATION" ]; do
+                sleep 0.05 7>&-
+            done
+        ) &
+        dns_worker_pid=$!
+        http_worker_pid=""
+        wan_capture_pid=""
+        wait_for_file "$fixture_dir/lease.ready"
+        finish_watch_workers
+        [ -z "$dns_worker_pid" ]
+        [ ! -e "$WDIR/probe-dns.stop" ]
+        ;;
+esac
+EOF
+chmod +x "$WORK/dns-worker/dns-lease-tests.sh"
+cat > "$WORK/dns-worker/dns-lease-check.sh" <<'EOF'
+#!/bin/sh
+set -u
+WDIR=$1
+. "$DNS_CLOSE_FUNCTIONS"
+probe_dns_worker_running
+EOF
+chmod +x "$WORK/dns-worker/dns-lease-check.sh"
+for dns_lease_mode in stale-generation unrelated-live-pid live-lease automatic-reap stale-pid-sentinel graceful-stop; do
+    DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+        run_test_ash "$WORK/dns-worker/dns-lease-tests.sh" \
+        "$WORK/dns-worker/dns-$dns_lease_mode" "$dns_lease_mode"
+done
+echo 'DNS generation, reaping, stale-PID isolation, and graceful stop PASS'
 
-# A worker that already exited and was reaped is dead even if its numeric PID
-# is later reused; the marker must be discarded.
-sh -c 'exit 0' &
-dns_inherit_dead_pid=$!
-wait "$dns_inherit_dead_pid" 2>/dev/null || :
-dns_inherit_dir="$WORK/dns-worker/dns-inherit-dead"
-mkdir -p "$dns_inherit_dir/wdir" "$dns_inherit_dir/spool"
-printf '9\n' > "$dns_inherit_dir/wdir/probe-dns.pending"
-(
-    WDIR="$dns_inherit_dir/wdir"
-    SPOOL="$dns_inherit_dir/spool"
-    dns_worker_pid=$dns_inherit_dead_pid
-    . "$WORK/dns-worker/close-functions.sh"
-    probe_dns_inherit_pending
-    [ ! -e "$WDIR/probe-dns.pending" ] || exit 1
-    [ ! -e "$SPOOL/probe-dns.pending" ] || exit 1
-) || {
-    echo "FAIL: event start inherited a pending DNS marker from a dead worker"
-    exit 1
-}
 
 run_dns_worker same dns-local-close-second local-barrier
 dns_local_close_pid=$(cat "$WORK/dns-worker/dns-local-close-second/watch.pid")
 dns_wait_started=$(date +%s)
 DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
-    sh "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-close-second" &
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-close-second" &
 dns_close_pid=$!
 wait_for_file "$WORK/dns-worker/dns-local-close-second/close.started"
 close_wait_attempt=0
@@ -562,42 +720,31 @@ grep -q '^end_state=recovered$' \
 finish_dns_worker "$WORK/dns-worker/dns-local-close-second"
 echo 'event close waits for and persists the local DNS observation PASS'
 
-run_dns_worker same dns-local-term local-barrier
-wait_for_file "$WORK/dns-worker/dns-local-term/local.entered"
-dns_watcher_pid=$(cat "$WORK/dns-worker/dns-local-term/watch.pid")
-DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
-    DNS_CLOSE_STOP=1 DNS_WORKER_PID="$dns_watcher_pid" \
-    sh "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-term" &
-dns_close_pid=$!
-wait_for_file "$WORK/dns-worker/dns-local-term/close.started"
-sleep 1
-[ ! -e "$WORK/dns-worker/dns-local-term/close.done" ] || {
-    echo "FAIL: shutdown passed the pending local DNS observation"
-    exit 1
-}
-: > "$WORK/dns-worker/dns-local-term/release-local"
-wait "$dns_close_pid" || {
-    echo "FAIL: TERM shutdown did not persist the completed local DNS observation"
-    exit 1
-}
-dns_close_pid=""
+dns_term_dir="$WORK/dns-worker/dns-local-term"
+mkdir -p "$dns_term_dir/spool"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_term_dir/spool/event.meta"
+: > "$dns_term_dir/spool/probe-dns.tsv"
+start_supervised_dns_worker "$dns_term_dir"
+wait_for_file "$dns_term_dir/local.entered"
+kill -TERM "$dns_harness_pid"
+wait_for_file "$dns_term_dir/probe-dns.stop"
+: > "$dns_term_dir/release-local"
 wait "$dns_harness_pid" || {
-    echo "FAIL: TERM watcher did not exit cleanly"
+    echo "FAIL: supervised TERM shutdown did not finish cleanly"
     exit 1
 }
 dns_harness_pid=""
 [ "$(awk -F '\t' '$4 == "dns-local" { count++ } END { print count+0 }' \
-    "$WORK/dns-worker/dns-local-term/overflow/dns-race/probe-dns.tsv")" = 1 ] || {
-    echo "FAIL: TERM event close lost the completed local DNS observation"
+    "$dns_term_dir/overflow/dns-race/probe-dns.tsv")" = 1 ] || {
+    echo "FAIL: supervised TERM event close lost the completed local DNS observation"
     exit 1
 }
-grep -q '^end_state=interrupted$' \
-    "$WORK/dns-worker/dns-local-term/overflow/dns-race/event.meta" || {
-    echo "FAIL: TERM DNS event did not record its interrupted close state"
+grep -q '^end_state=interrupted$' "$dns_term_dir/overflow/dns-race/event.meta" || {
+    echo "FAIL: supervised TERM DNS event did not record an interrupted close state"
     exit 1
 }
 dns_scenario_dir=""
-echo 'production TERM shutdown preserves a completed local DNS observation PASS'
+echo 'BusyBox ash parent TERM shutdown preserves the production DNS worker row PASS'
 
 run_dns_worker same dns-local-kill local-barrier
 wait_for_file "$WORK/dns-worker/dns-local-kill/local.entered"
@@ -615,7 +762,7 @@ dns_harness_pid=""
 }
 DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
     DNS_CLOSE_RECOVER=1 \
-    sh "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-kill" || {
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$WORK/dns-worker/dns-local-kill" || {
     echo "FAIL: production restart recovery did not close the interrupted DNS event"
     exit 1
 }
@@ -639,6 +786,146 @@ grep -q '^end_state=interrupted$' \
 dns_scenario_dir=""
 echo 'SIGKILL pending DNS evidence survives production restart recovery PASS'
 
+dns_orphan_dir="$WORK/dns-worker/dns-orphaned-query"
+mkdir -p "$dns_orphan_dir/spool"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_orphan_dir/spool/event.meta"
+: > "$dns_orphan_dir/spool/probe-dns.tsv"
+start_supervised_dns_worker "$dns_orphan_dir"
+wait_for_file "$dns_orphan_dir/local.entered"
+dns_orphan_worker_pid=$(cat "$dns_orphan_dir/dns-worker.pid")
+dns_orphan_resolver_pid=$(cat "$dns_orphan_dir/local.pid")
+kill -KILL "$dns_orphan_worker_pid"
+kill -0 "$dns_orphan_resolver_pid" 2>/dev/null || {
+    echo "FAIL: resolver child did not survive its DNS worker shell"
+    exit 1
+}
+if DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    run_test_ash "$WORK/dns-worker/dns-lease-check.sh" "$dns_orphan_dir"; then
+    :
+else
+    echo "FAIL: resolver child did not retain the DNS worker lease after its shell was killed"
+    exit 1
+fi
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$dns_orphan_dir" || {
+    echo "FAIL: restart recovery waited on an orphaned DNS resolver"
+    : > "$dns_orphan_dir/release-local"
+    exit 1
+}
+[ -e "$dns_orphan_dir/overflow/dns-race/probes.truncated" ] \
+    && [ ! -e "$dns_orphan_dir/overflow/dns-race/probe-dns.pending" ] \
+    && [ ! -e "$dns_orphan_dir/probe-dns.pending" ] || {
+    echo "FAIL: restart recovery did not close orphaned DNS evidence as truncated"
+    : > "$dns_orphan_dir/release-local"
+    exit 1
+}
+if ! kill -0 "$dns_orphan_resolver_pid" 2>/dev/null; then
+    echo "FAIL: recovery killed the orphaned resolver before its barrier was released"
+    exit 1
+fi
+: > "$dns_orphan_dir/release-local"
+lease_wait=0
+while DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    run_test_ash "$WORK/dns-worker/dns-lease-check.sh" "$dns_orphan_dir"; do
+    [ "$lease_wait" -lt 200 ] || {
+        echo "FAIL: orphaned resolver did not release the DNS lease after completion"
+        exit 1
+    }
+    lease_wait=$((lease_wait + 1))
+    sleep 0.05
+done
+[ "$(awk -F '\t' '$4 == "dns-local" { count++ } END { print count+0 }' \
+    "$dns_orphan_dir/overflow/dns-race/probe-dns.tsv")" = 0 ] || {
+    echo "FAIL: killed DNS worker published a row after restart recovery"
+    exit 1
+}
+kill -KILL "$dns_harness_pid" 2>/dev/null || :
+wait "$dns_harness_pid" 2>/dev/null || :
+dns_harness_pid=""
+dns_scenario_dir=""
+rm -f "$dns_orphan_dir/dns.local.out"
+echo 'SIGKILLed DNS worker keeps its lease through resolver exit and recovery PASS'
+
+# A WAN capture helper may outlive a SIGKILLed watcher. Hold the production
+# helper at its tcpdump boundary while restart recovery changes the generation
+# and moves the old spool, then recreate the reusable spool path as a new event.
+capture_scenario_dir="$WORK/dns-worker/dns-capture-kill"
+mkdir -p "$capture_scenario_dir/spool/snapshots" \
+    "$capture_scenario_dir/capture-work/orphan-stale"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$capture_scenario_dir/spool/event.meta"
+: > "$capture_scenario_dir/spool/probe-dns.tsv"
+: > "$capture_scenario_dir/capture-work/orphan-stale/lease.lock"
+capture_generation=watch.generation.captureold123
+printf '%s\n' "$capture_generation" > "$capture_scenario_dir/watch.generation"
+mkdir -p "$WORK/dns-worker/capture-tools"
+cat > "$WORK/dns-worker/capture-tools/tcpdump" <<'EOF'
+#!/bin/sh
+: > "$DEVMON_CAPTURE_ENTERED"
+while [ ! -e "$DEVMON_CAPTURE_RELEASE" ]; do sleep 0.05; done
+printf '1794030000.100000 IP 192.0.2.2 > 203.0.113.250: ICMP echo request, id 9, seq 1, length 16\n'
+printf '0 packets dropped by kernel\n' >&2
+EOF
+chmod +x "$WORK/dns-worker/capture-tools/tcpdump"
+printf 'MemAvailable: 8192 kB\n' > "$WORK/dns-worker/capture-tools/meminfo"
+export DEVMON_CAPTURE_ENTERED="$capture_scenario_dir/capture.entered"
+export DEVMON_CAPTURE_RELEASE="$capture_scenario_dir/capture.release"
+export DEVMON_MEMINFO="$WORK/dns-worker/capture-tools/meminfo"
+export DEVMON_RUNTIME_CMD="$WORK/bin/runtime-timeout"
+run_test_ash "$ROOT/../ipk/data/usr/bin/devmon-wan-capture.sh" \
+    "$capture_scenario_dir/spool/snapshots" eth1 192.0.2.2 \
+    '203.0.113.250' 15 "$capture_scenario_dir" "$capture_generation" dns-race &
+capture_helper_pid=$!
+wait_for_file "$capture_scenario_dir/capture.entered"
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$capture_scenario_dir" || {
+    echo "FAIL: restart recovery did not close the event while capture was pending"
+    : > "$capture_scenario_dir/capture.release"
+    wait "$capture_helper_pid" 2>/dev/null || :
+    exit 1
+}
+capture_next_generation=$(cat "$capture_scenario_dir/watch.generation")
+[ "$capture_next_generation" != "$capture_generation" ] || {
+    echo "FAIL: restart recovery did not advance the capture generation"
+    : > "$capture_scenario_dir/capture.release"
+    wait "$capture_helper_pid" 2>/dev/null || :
+    exit 1
+}
+[ -d "$capture_scenario_dir/overflow/dns-race/snapshots" ] || {
+    echo "FAIL: restart recovery did not move the old capture spool"
+    : > "$capture_scenario_dir/capture.release"
+    wait "$capture_helper_pid" 2>/dev/null || :
+    exit 1
+}
+[ ! -e "$capture_scenario_dir/capture-work/orphan-stale" ] && \
+    [ -z "$(find "$capture_scenario_dir/overflow/dns-race/snapshots" -type f -print)" ] || {
+    echo "FAIL: recovery retained temporary WAN capture files in the event spool"
+    : > "$capture_scenario_dir/capture.release"
+    wait "$capture_helper_pid" 2>/dev/null || :
+    exit 1
+}
+mkdir -p "$capture_scenario_dir/spool/snapshots"
+printf 'id=next-event\nstarted_mono=2.000\n' > "$capture_scenario_dir/spool/event.meta"
+: > "$capture_scenario_dir/spool/probe-dns.tsv"
+: > "$capture_scenario_dir/capture.release"
+wait "$capture_helper_pid" || {
+    echo "FAIL: stale capture helper did not finish after restart recovery"
+    exit 1
+}
+[ ! -e "$capture_scenario_dir/overflow/dns-race/snapshots/00-wan-capture.txt" ] \
+    && [ ! -e "$capture_scenario_dir/spool/snapshots/00-wan-capture.txt" ] \
+    && [ -z "$(find "$capture_scenario_dir/spool/snapshots" -type f -print)" ] || {
+    echo "FAIL: stale capture helper published into a recovered or new event spool"
+    exit 1
+}
+[ -z "$(find "$capture_scenario_dir/capture-work" -type f -print)" ] || {
+    echo "FAIL: completed capture retained its leased temporary files"
+    exit 1
+}
+unset DEVMON_CAPTURE_ENTERED DEVMON_CAPTURE_RELEASE DEVMON_TCPDUMP_CMD DEVMON_MEMINFO DEVMON_RUNTIME_CMD
+echo 'restart recovery fences stale WAN capture publication and reaps temp files PASS'
+
 dns_saved_local_row=$(awk -F '\t' '$4 == "dns-local" && $16 == 1 { print; exit }' \
     "$WORK/dns-worker/dns-local-close-second/overflow/dns-race/probe-dns.tsv")
 [ -n "$dns_saved_local_row" ] || {
@@ -655,7 +942,7 @@ printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
 printf '1\n' > "$dns_recovery_dir/probe-dns.pending"
 DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
     DNS_CLOSE_RECOVER=1 \
-    sh "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
     echo "FAIL: restart recovery did not close the completed local DNS observation"
     exit 1
 }
@@ -706,7 +993,7 @@ printf '1\n' > "$dns_recovery_dir/spool/probe-dns.pending"
 printf '1\n' > "$dns_recovery_dir/probe-dns.pending"
 DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
     DNS_CLOSE_RECOVER=1 \
-    sh "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
     echo "FAIL: restart recovery did not close matching DNS markers after the row was saved"
     exit 1
 }
@@ -733,7 +1020,7 @@ printf '1\n' > "$dns_recovery_dir/spool/probe-dns.pending"
 printf '2\n' > "$dns_recovery_dir/probe-dns.pending"
 DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
     DNS_CLOSE_RECOVER=1 \
-    sh "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
     echo "FAIL: restart recovery did not close saved DNS rows with mismatched markers"
     exit 1
 }
