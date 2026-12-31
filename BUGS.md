@@ -87,3 +87,9 @@
 - Trigger: `tests/watch-state-tests.sh` seeds `dns.result` before starting the watcher, while suppressing `nslookup` so no worker republishes it. The current startup path removes `dns.result` to prevent a prior generation's result from being reused. The fixture then runs without DNS evidence, causing state, baseline, and shutdown assertions to fail together.
 - Classification: test-fixture lifecycle mismatch after generation-scoped DNS result invalidation.
 - State: confirmed by the production startup path and Ubuntu run 53041588645. `start_watch` now waits until startup has cleared stale results before reseeding the fixture. Local Bash syntax and Git whitespace checks pass. Ubuntu behavior verification is pending.
+
+### IP HTTP probe integration suite exits without an assertion
+
+- Trigger: Ubuntu Actions run 53049764385 completed the package lifecycle tests, printed the native runtime supervisor marker, then reported only `FAIL: ip-http-probe-tests.sh failed`. The integration script uses `set -eu`, so a bare failed assertion can exit without identifying its command.
+- Classification: unresolved Ubuntu integration-test failure. The available log does not identify whether the cause is the test harness or a production lifecycle path.
+- State: a conditional xtrace now starts at the DNS/capture integration boundary, and the Ubuntu behavior step enables it. The first failing command remains unverified until a fresh public Actions run.

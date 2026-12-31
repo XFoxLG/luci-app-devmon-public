@@ -163,7 +163,7 @@ jobs:
           node --check ipk/data/www/luci-static/resources/devmon/devmon.js
           node --version
           trace="$RUNNER_TEMP/behavior-tests.log"
-          if busybox ash tests/run-tests.sh > "$trace" 2>&1; then
+          if DEVMON_TEST_TRACE=1 busybox ash tests/run-tests.sh > "$trace" 2>&1; then
             tail -n 40 "$trace"
           else
             tail -n 240 "$trace"

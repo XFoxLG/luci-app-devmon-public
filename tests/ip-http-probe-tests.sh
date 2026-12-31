@@ -694,6 +694,9 @@ for dns_lease_mode in stale-generation unrelated-live-pid live-lease automatic-r
 done
 echo 'DNS generation, reaping, stale-PID isolation, and graceful stop PASS'
 
+if [ "${DEVMON_TEST_TRACE:-0}" = 1 ]; then
+    set -x
+fi
 run_dns_worker same dns-result-json answers-same
 python3 - "$WORK/dns-worker/dns-result-json/dns.result" <<'PYEOF'
 import json
