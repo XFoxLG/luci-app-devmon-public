@@ -7,11 +7,11 @@
 - Classification: event lifecycle and evidence-integrity defect.
 - State: fix and regression coverage passed in Ubuntu GitHub Actions run 52792452194 and again in run 52800856745.
 
-### Follow-up — event start can inherit a stale worker marker
+### Follow-up — event start validates pending markers with a worker lease
 
-- Trigger: the DNS worker dies after writing `$WDIR/probe-dns.pending` but before committing the matching `dns-local` row or clearing its marker. A later normal event close records `probes.truncated` but leaves the worker-only marker because its producer is already gone.
-- Fix: `event_start` now inherits a pending marker only when `dns_worker_pid` is a live, non-zombie process. A marker from a dead generation is discarded instead of being copied into the next event.
-- State: fix and regression coverage added; Ubuntu GitHub Actions validation recorded in PR #1.
+- Trigger: the DNS worker can leave `$WDIR/probe-dns.pending` after writing its marker and before committing the matching `dns-local` row or clearing the marker.
+- Fix: `event_start` checks that the marker belongs to the current watcher generation and copies it into the new event only while the kernel-managed exclusive `probe-dns.worker.lock` lease is held. A free lease means the DNS worker no longer owns the pending lookup, so the stale worker-only marker is discarded instead of being copied into the next event. Shutdown requests stop through the generation marker and waits for the worker; it does not signal a saved DNS PID.
+- State: lease-based marker inheritance and cleanup are covered by BusyBox regressions for normal close, TERM, worker-shell SIGKILL with a live resolver retaining the lease, and restart recovery. Ubuntu Actions run `53093601413` passed for PR head `8401a0083dc1b71d96ea13191d2cdf8a5be23cf3`.
 
 ## DNS worker PID reuse after shell exit
 
