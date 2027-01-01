@@ -71,7 +71,7 @@ jobs:
           [ "$fail" -eq 0 ]
 
       - name: Resumable toolchain download regression
-        run: bash tests/toolchain-download-tests.sh
+        run: sh tests/toolchain-download-tests.sh
 
       - name: Build native runtime helpers
         run: |
@@ -89,7 +89,7 @@ jobs:
             mkdir -p "$root"
             toolchain_url="https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive"
             toolchain_file="$root/$archive"
-            bash tools/download-openwrt-toolchain.sh "$checksum" "$toolchain_url" "$toolchain_file"
+            sh tools/download-openwrt-toolchain.sh "$checksum" "$toolchain_url" "$toolchain_file"
             tar --zstd -xf "$root/$archive" -C "$root"
             compiler=$(find "$root" -name "$triplet-gcc" -print -quit)
             [ -n "$compiler" ] && [ -x "$compiler" ]
@@ -241,7 +241,7 @@ jobs:
             mkdir -p "$root"
             toolchain_url="https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive"
             toolchain_file="$root/$archive"
-            bash tools/download-openwrt-toolchain.sh "$checksum" "$toolchain_url" "$toolchain_file"
+            sh tools/download-openwrt-toolchain.sh "$checksum" "$toolchain_url" "$toolchain_file"
             tar --zstd -xf "$root/$archive" -C "$root"
             compiler=$(find "$root" -name "$triplet-gcc" -print -quit)
             [ -n "$compiler" ] && [ -x "$compiler" ]
