@@ -687,6 +687,9 @@ WDIR=$1
 probe_dns_worker_running
 EOF
 chmod +x "$WORK/dns-worker/dns-lease-check.sh"
+if [ "${DEVMON_TEST_TRACE:-0}" = 1 ]; then
+    set -x
+fi
 for dns_lease_mode in stale-generation unrelated-live-pid live-lease automatic-reap stale-pid-sentinel graceful-stop; do
     DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
         run_test_ash "$WORK/dns-worker/dns-lease-tests.sh" \
@@ -694,9 +697,6 @@ for dns_lease_mode in stale-generation unrelated-live-pid live-lease automatic-r
 done
 echo 'DNS generation, reaping, stale-PID isolation, and graceful stop PASS'
 
-if [ "${DEVMON_TEST_TRACE:-0}" = 1 ]; then
-    set -x
-fi
 run_dns_worker same dns-result-json answers-same
 python3 - "$WORK/dns-worker/dns-result-json/dns.result" <<'PYEOF'
 import json

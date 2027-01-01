@@ -92,4 +92,4 @@
 
 - Trigger: Ubuntu Actions run 53049764385 completed the package lifecycle tests, printed the native runtime supervisor marker, then reported only `FAIL: ip-http-probe-tests.sh failed`. The integration script uses `set -eu`, so a bare failed assertion can exit without identifying its command.
 - Classification: unresolved Ubuntu integration-test failure. The available log does not identify whether the cause is the test harness or a production lifecycle path.
-- State: a conditional xtrace now starts at the DNS/capture integration boundary, and the Ubuntu behavior step enables it. The first failing command remains unverified until a fresh public Actions run.
+- State: run 53058008976 reached the same failure. Its output omitted the DNS lease fixture completion marker, placing the exit inside the fixture loop before the previous xtrace start. Conditional xtrace now begins before the first lease fixture. A fresh public Ubuntu Actions run is needed to name the failing command.
