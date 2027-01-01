@@ -659,7 +659,7 @@ case "$mode" in
         http_worker_pid=""
         wan_capture_pid=""
         finish_watch_workers
-        [ -s "$fixture_dir/sentinel-survived" ]
+        [ -e "$fixture_dir/sentinel-survived" ]
         [ -z "$dns_worker_pid" ]
         ;;
     graceful-stop)

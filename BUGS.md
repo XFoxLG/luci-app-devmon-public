@@ -90,6 +90,6 @@
 
 ### IP HTTP probe integration suite exits without an assertion
 
-- Trigger: Ubuntu Actions runs 53049764385, 53058008976, and 53063832120 all exited from `ip-http-probe-tests.sh` under `set -eu`. Run 53063832120 reached the `stale-pid-sentinel` DNS lease fixture, then entered the outer EXIT cleanup without printing the fixture completion marker.
-- Classification: unresolved Ubuntu integration-test failure. The latest log traces the outer fixture invocation but not the BusyBox ash child, so the failing assertion inside that case is still unknown.
-- State: add conditional xtrace inside only the `stale-pid-sentinel` child fixture and rerun the public Ubuntu job to identify the exact command before changing behavior.
+- Trigger: the BusyBox ash `stale-pid-sentinel` fixture creates `sentinel-survived` with `: >`, then checks it with `-s`. The file is intentionally empty, so the assertion always fails after `finish_watch_workers` returns.
+- Classification: test-fixture assertion defect. Ubuntu run 53066986630 confirms the exact failed test command. No production DNS lifecycle defect is established by this failure.
+- State: change the assertion to test file existence, then rerun the public Ubuntu behavior suite. Keep fixture-local xtrace until the corrected full suite passes.
