@@ -42,7 +42,7 @@
 - Trigger: a fresh install or preserved shaping configuration can start the service without the `tc` command or IFB kernel interface support. Cleanup and scheduler paths then cannot perform their required traffic-control operations.
 - Evidence: the current package control depends on `kmod-sched-core` but omits the `tc` provider and `kmod-ifb`. The pinned CatWrt package metadata exposes ABI-matched `kmod-sched-core` and `kmod-ifb`, and its build config includes `tc-full`. OpenWrt 24.10's `tc-tiny` and `tc-full` both provide the virtual package name `tc`.
 - Classification: package installation contract.
-- State: confirmed at PR head `ca1a7547d1d7e08abb555a7f6a7597cb28e36d95`. Add `tc` and `kmod-ifb` dependencies and a package-builder contract check.
+- State: the package control now declares `tc` and `kmod-ifb`, and the builder rejects packages missing `tc`, `kmod-ifb`, or `kmod-sched-core`. The PR Ubuntu `build` check runs the behavior suite and package builder.
 
 ## Resolved regression-test findings
 

@@ -1,6 +1,6 @@
 Package: luci-app-devmon
 Version: 0.13.14
-Depends: luci-base, iptables, lua, kmod-sched-core
+Depends: luci-base, iptables, lua, tc, kmod-ifb, kmod-sched-core
 Architecture: all
 Maintainer: XFoxLG
 Section: luci
