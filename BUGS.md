@@ -37,6 +37,13 @@
 - Regression coverage holds the production helper at its tcpdump boundary, runs production restart recovery, reuses the spool for a new event, and confirms that the stale helper cannot publish into either event. A separate helper-SIGKILL case verifies that cleanup retries after the capture lease is released.
 - State: closed at PR head `c1c217c27816ea6ea5aa9c385ce956cf89f52b15`. Ubuntu Actions run `53084317414` passed.
 
+## Full package omits traffic-control runtime dependencies
+
+- Trigger: a fresh install or preserved shaping configuration can start the service without the `tc` command or IFB kernel interface support. Cleanup and scheduler paths then cannot perform their required traffic-control operations.
+- Evidence: the current package control depends on `kmod-sched-core` but omits the `tc` provider and `kmod-ifb`. The pinned CatWrt package metadata exposes ABI-matched `kmod-sched-core` and `kmod-ifb`, and its build config includes `tc-full`. OpenWrt 24.10's `tc-tiny` and `tc-full` both provide the virtual package name `tc`.
+- Classification: package installation contract.
+- State: confirmed at PR head `ca1a7547d1d7e08abb555a7f6a7597cb28e36d95`. Add `tc` and `kmod-ifb` dependencies and a package-builder contract check.
+
 ## Resolved regression-test findings
 
 - Earlier Ubuntu failures involving asynchronous outage assertions, BusyBox signal targets, fake tcpdump selection, cleanup retry coverage, extracted DNS stop helpers, fixture cleanup, startup reseeding, and executable modes were corrected.
