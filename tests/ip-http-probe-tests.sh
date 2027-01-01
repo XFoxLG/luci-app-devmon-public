@@ -916,6 +916,7 @@ chmod +x "$WORK/dns-worker/capture-tools/tcpdump"
 printf 'MemAvailable: 8192 kB\n' > "$WORK/dns-worker/capture-tools/meminfo"
 export DEVMON_CAPTURE_ENTERED="$capture_scenario_dir/capture.entered"
 export DEVMON_CAPTURE_RELEASE="$capture_scenario_dir/capture.release"
+export DEVMON_TCPDUMP_CMD="$WORK/dns-worker/capture-tools/tcpdump"
 export DEVMON_MEMINFO="$WORK/dns-worker/capture-tools/meminfo"
 export DEVMON_RUNTIME_CMD="$WORK/bin/runtime-timeout"
 run_test_ash "$ROOT/../ipk/data/usr/bin/devmon-wan-capture.sh" \

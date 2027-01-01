@@ -92,4 +92,10 @@
 
 - Trigger: Ubuntu run 53068789199 for commit 13a1f98 waited 200 iterations for `probe-dns.stop` after sending TERM to `dns_harness_pid`; the stop marker never appeared. `start_supervised_dns_worker` backgrounds the `run_test_ash` function, which then starts BusyBox ash as a separate child. The saved `$!` can identify the function wrapper rather than the BusyBox supervisor with the TERM trap.
 - Classification: test-harness signal-target defect.
-- State: the supervised launcher now replaces its wrapper with BusyBox ash before recording `$!`. Public Ubuntu CI must confirm the TERM regression passes.
+- State: the supervised launcher now replaces its wrapper with BusyBox ash before recording `$!`. Public Ubuntu run 53072332165 confirmed this TERM case passes, then failed later because the stale-capture fixture did not select its fake tcpdump.
+
+### Capture-generation fixture does not select its fake tcpdump
+
+- Trigger: Ubuntu Actions run 53072332165 stopped waiting for `capture.entered` in the stale-generation capture test. The fixture creates a tcpdump stub, but the production helper reads `DEVMON_TCPDUMP_CMD` and otherwise runs `tcpdump` from `PATH`, so the stub never writes the marker.
+- Classification: test-fixture command injection defect.
+- State: the fixture now passes the stub through `DEVMON_TCPDUMP_CMD`; public Ubuntu Actions must verify the regression.
