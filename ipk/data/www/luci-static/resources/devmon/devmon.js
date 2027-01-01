@@ -139,6 +139,7 @@
     paused: false,
     hidden: (typeof document.hidden === 'undefined') ? false : document.hidden,
     inFlight: false,
+    eventsRequestGeneration: 0,
     backoffSec: 0,
     tickCount: 0,
     eventsTick: 0,
@@ -152,6 +153,7 @@
     prevWatchState: '',
     prevEventId: '',
     prevDegraded: '',
+    eventDetails: {},
     expandedKey: null,
     sortMode: 'default',
     filterMode: 'all',
@@ -214,11 +216,13 @@
   }
   function fetchEvents() {
     if (!URLS.events) { return; }
+    S.eventsRequestGeneration = S.eventsRequestGeneration + 1;
+    var requestGeneration = S.eventsRequestGeneration;
     var xhr = new XMLHttpRequest();
     xhr.open('GET', URLS.events + (URLS.events.indexOf('?') >= 0 ? '&' : '?') + 'ts=' + Date.now(), true);
     xhr.timeout = 8000;
     xhr.onload = function () {
-      if (xhr.status === 200) {
+      if (requestGeneration === S.eventsRequestGeneration && xhr.status === 200) {
         try { renderEvents(JSON.parse(xhr.responseText)); } catch (e) { /* keep old list */ }
       }
     };
@@ -1017,7 +1021,13 @@
       (auth.ip_policy_restrictions ? ' · 策略限制页 ' + auth.ip_policy_restrictions : '') +
       (auth.ip_proxy_bans ? '（其中代理行为封禁 ' + auth.ip_proxy_bans + '）' : ''));
     var wan = w.wan || {};
-    setText(el('devmon-watch-wan'), wan.up ? '已连接 ' + (wan.ip || '') : '未连接');
+    if (wan.up === 0 || wan.route === 0) {
+      setText(el('devmon-watch-wan'), '未连接');
+    } else if (wan.up !== 1 || wan.route !== 1) {
+      setText(el('devmon-watch-wan'), '状态未知');
+    } else {
+      setText(el('devmon-watch-wan'), '已连接 ' + (wan.ip || ''));
+    }
     setText(el('devmon-watch-degraded'),
       (w.degraded && w.degraded.length) ? w.degraded.join('、') : '无');
     var sys = w.sys || {};
@@ -1508,6 +1518,12 @@
     var events = (d && d.events) || [];
     var tbody = el('devmon-events-rows');
     if (!tbody) { return; }
+    var retainedDetails = {};
+    for (var savedIndex = 0; savedIndex < events.length; savedIndex++) {
+      var savedId = String(events[savedIndex].id || '');
+      if (S.eventDetails[savedId]) { retainedDetails[savedId] = S.eventDetails[savedId]; }
+    }
+    S.eventDetails = retainedDetails;
     var loadingTr = el('devmon-events-loading');
     if (loadingTr && loadingTr.parentNode) { loadingTr.parentNode.removeChild(loadingTr); }
     tbody.textContent = '';
@@ -1553,6 +1569,32 @@
       sizeTd.textContent = fmtBytes(ev.bytes || 0);
       tr.appendChild(sizeTd);
       var opTd = document.createElement('td');
+      var detail = S.eventDetails[String(ev.id || '')];
+      var detailButton = document.createElement('button');
+      detailButton.type = 'button';
+      detailButton.textContent = '设备活动';
+      detailButton.setAttribute('aria-expanded', detail && detail.expanded ? 'true' : 'false');
+      var detailRowId = 'devmon-event-detail-' + i;
+      detailButton.setAttribute('aria-controls', detailRowId);
+      detailButton.setAttribute('aria-label', '查看事件 ' + (ev.id || '') + ' 的设备活动');
+      var detailsTd = document.createElement('td');
+      detailsTd.colSpan = 8;
+      var detailsContent = document.createElement('div');
+      detailsContent.setAttribute('role', 'region');
+      detailsContent.setAttribute('aria-label', '事件 ' + (ev.id || '') + ' 的设备活动');
+      detailsTd.appendChild(detailsContent);
+      var detailsRow = document.createElement('tr');
+      detailsRow.id = detailRowId;
+      detailsRow.className = 'devmon-detail-row';
+      detailsRow.hidden = !(detail && detail.expanded);
+      detailsRow.appendChild(detailsTd);
+      (function (eventId, button, row, cell) {
+        button.addEventListener('click', function () {
+          toggleEventDetails(eventId, button, row, cell);
+        });
+      }(String(ev.id || ''), detailButton, detailsRow, detailsContent));
+      opTd.appendChild(detailButton);
+      opTd.appendChild(esc(' '));
       var a = document.createElement('a');
       a.href = URLS.eventDownload + '?id=' + encodeURIComponent(ev.id || '');
       var evLabel = '下载事件 ' + (ev.id || '') + ' 的诊断包';
@@ -1562,7 +1604,416 @@
       opTd.appendChild(a);
       tr.appendChild(opTd);
       tbody.appendChild(tr);
+      tbody.appendChild(detailsRow);
+      if (detail) { detail.container = detailsContent; }
+      if (detail && detail.expanded) {
+        renderEventDetails(detail, detailsContent);
+      }
     }
+  }
+
+  function eventPhaseText(phase) {
+    var labels = { pre: '事件前', during: '事件期间', recovering: '恢复中' };
+    return labels[phase] || '阶段未知';
+  }
+  function eventNeighborText(value) {
+    var labels = {
+      none: '无邻居项', reachable: '可达', stale: '陈旧',
+      delay: '延迟确认', probe: '探测中', permanent: '永久项', unknown: '未知'
+    };
+    return labels[value] || '未知';
+  }
+  function eventChangeText(kind) {
+    var labels = { observed: '新观察到', changed: '状态变化', unobserved: '未观察到' };
+    return labels[kind] || '变化类型未知';
+  }
+  function eventOffsetText(value) {
+    if (typeof value !== 'number' || !isFinite(value)) { return '时间未知'; }
+    var seconds = Math.round(value / 1000);
+    if (seconds < 0) { return '事件前 ' + Math.abs(seconds) + ' 秒'; }
+    return '事件后 ' + seconds + ' 秒';
+  }
+  function eventLeaseActionText(event) {
+    if (event.kind === 'lease-association') { return '关联变化'; }
+    var labels = { add: '租约新增', old: '租约续期', del: '租约删除' };
+    return labels[event.action] || '租约事件未知';
+  }
+  function eventWifiChangeText(kind) {
+    var labels = {
+      observed: '采样时已关联',
+      join: '新关联',
+      leave: '后续样本未观察到',
+      changed: '接口变化'
+    };
+    return labels[kind] || '关联状态未知';
+  }
+  function renderEventLeaseEvents(activity, container) {
+    var rows = Array.isArray(activity.lease_events) ? activity.lease_events : [];
+    var missing = activity.lease_events_missing === true;
+    var truncated = activity.lease_events_truncated === true;
+    var captureState = activity.lease_capture_state || '';
+    var captureStateMissing = activity.lease_capture_state_missing === true;
+    var captureUnavailable = captureState === 'unavailable' ||
+      captureState === 'absent' || captureState === 'conflict' ||
+      captureState === 'unknown' || captureStateMissing;
+    if (!rows.length && !missing && !truncated && !captureState) { return; }
+
+    var heading = document.createElement('h4');
+    heading.textContent = 'DHCP 租约变化';
+    container.appendChild(heading);
+    if (missing || truncated || captureUnavailable) {
+      var marker = document.createElement('p');
+      marker.className = 'devmon-sub';
+      marker.setAttribute('role', 'status');
+      marker.setAttribute('aria-live', 'polite');
+      marker.textContent = (missing || captureUnavailable
+        ? '部分 DHCP 租约事件未能采集。' : '') +
+        (captureState === 'unavailable'
+          ? ' devmon 的 DHCP hook 未配置，租约事件采集未启用。' : '') +
+        (captureState === 'absent'
+          ? ' devmon 的 DHCP hook 未配置，租约事件采集未启用。' : '') +
+        (captureState === 'conflict'
+          ? ' 其他 DHCP hook 正在使用，devmon 无法确认完整租约事件。' : '') +
+        (captureState === 'unknown' || captureStateMissing
+          ? ' DHCP hook 配置状态无法确认。' : '') +
+        (truncated ? ' DHCP 租约事件列表已截断。' : '');
+      container.appendChild(marker);
+    }
+    if (!rows.length) {
+      if (!missing && !truncated && !captureUnavailable) {
+        var empty = document.createElement('p');
+        empty.className = 'devmon-sub';
+        empty.textContent = '此事件没有记录到 DHCP 租约变化。';
+        container.appendChild(empty);
+      }
+      return;
+    }
+
+    var table = document.createElement('table');
+    table.className = 'devmon-table';
+    var caption = document.createElement('caption');
+    caption.textContent = '事件期间的 DHCP 租约事件';
+    table.appendChild(caption);
+    var head = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['阶段', '相对时间', '动作', 'IP', 'MAC', '主机名', '此前关联'].forEach(function (label) {
+      var th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = document.createElement('tbody');
+    var shownRows = rows.slice(0, 128);
+    var index;
+    for (index = 0; index < shownRows.length; index++) {
+      var event = shownRows[index] || {};
+      var row = document.createElement('tr');
+      var phaseCell = document.createElement('td');
+      phaseCell.textContent = eventPhaseText(event.phase);
+      row.appendChild(phaseCell);
+      var actionCell = document.createElement('td');
+      actionCell.textContent = eventLeaseActionText(event);
+      if (event.action === 'add' || event.kind === 'lease-association') {
+        actionCell.className = 'devmon-state-ok';
+        actionCell.title = event.kind === 'lease-association'
+          ? 'DHCP 租约关联发生变化' : '检测到新的 DHCP 租约';
+      }
+      var offsetCell = document.createElement('td');
+      offsetCell.textContent = eventOffsetText(event.offset_ms);
+      row.appendChild(offsetCell);
+      row.appendChild(actionCell);
+      [
+        event.ip || '—',
+        event.mac || '—',
+        event.hostname || '（无主机名）',
+        (event.previous_ip && event.previous_ip !== '-' ? 'IP ' + event.previous_ip : '') +
+          (event.previous_mac && event.previous_mac !== '-'
+            ? ((event.previous_ip && event.previous_ip !== '-') ? ' · ' : '') +
+              'MAC ' + event.previous_mac : '') || '未记录'
+      ].forEach(function (value) {
+        var cell = document.createElement('td');
+        cell.textContent = String(value);
+        row.appendChild(cell);
+      });
+      body.appendChild(row);
+    }
+    table.appendChild(body);
+    container.appendChild(table);
+    if (rows.length > shownRows.length && !truncated) {
+      var viewLimit = document.createElement('p');
+      viewLimit.className = 'devmon-sub';
+      viewLimit.setAttribute('role', 'status');
+      viewLimit.textContent = 'DHCP 租约事件达到页面显示上限，剩余事件未显示。';
+      container.appendChild(viewLimit);
+    }
+  }
+  function renderEventWifiEvents(activity, container) {
+    var rows = Array.isArray(activity.wifi_station_events) ? activity.wifi_station_events : [];
+    var samples = Array.isArray(activity.wifi_samples) ? activity.wifi_samples : [];
+    var missing = activity.wifi_station_events_missing === true;
+    var truncated = activity.wifi_station_events_truncated === true;
+    var available = activity.wifi_station_events_available === true;
+    if (!rows.length && !samples.length && !missing && !truncated && !available) { return; }
+    var heading = document.createElement('h4');
+    heading.textContent = 'Wi‑Fi 关联记录';
+    container.appendChild(heading);
+    var note = document.createElement('p');
+    note.className = 'devmon-sub';
+    var completeEmpty = samples.some(function (sample) {
+      return sample.complete === true && sample.station_count === 0;
+    });
+    note.textContent = (missing || truncated ? 'Wi‑Fi 关联数据未能完整采集。' : '') +
+      (missing ? '相关期间不能推断离开。' : '') +
+      (completeEmpty ? '已记录成功空样本。' :
+        (!rows.length && available ? '已有成功采样，但没有可显示的站点记录。' : '')) +
+      (truncated ? ' Wi‑Fi 关联记录已截断。' : '') +
+      ' “后续样本未观察到”仅表示该站点未出现在后续完整样本中，无法据此确认物理离开。';
+    container.appendChild(note);
+    if (!rows.length && !samples.length) { return; }
+    var table = document.createElement('table');
+    table.className = 'devmon-table';
+    var caption = document.createElement('caption');
+    caption.textContent = '事件前后 Wi‑Fi 关联记录';
+    table.appendChild(caption);
+    var head = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['阶段', '相对时间', '采样记录', '关联记录', '接口', 'MAC', '不活跃时间'].forEach(function (label) {
+      var th = document.createElement('th');
+      th.scope = 'col';
+      th.textContent = label;
+      headRow.appendChild(th);
+    });
+    head.appendChild(headRow);
+    table.appendChild(head);
+    var body = document.createElement('tbody');
+    samples.slice(0, 256).forEach(function (sample) {
+      var row = document.createElement('tr');
+      var values = [eventPhaseText(sample.phase), eventOffsetText(sample.offset_ms),
+        sample.complete && sample.station_count === 0 ? '已记录成功空样本'
+          : (sample.complete ? '完整采样 · ' + sample.station_count + ' 个站点'
+            : '采样不完整')];
+      while (values.length < 7) { values.push('—'); }
+      values.forEach(function (value) {
+        var cell = document.createElement('td');
+        cell.textContent = String(value);
+        row.appendChild(cell);
+      });
+      if (sample.gap_before) {
+        row.title = '此前存在缺失或截断，不能与前一样本推断关联变化';
+      }
+      body.appendChild(row);
+    });
+    rows.slice(0, 256).forEach(function (event) {
+      var row = document.createElement('tr');
+      var changeText = eventWifiChangeText(event.kind);
+      if (event.kind === 'changed' && event.previous_interface) {
+        changeText += '（接口从 ' + event.previous_interface + ' 变为 ' +
+          (event.interface || '未知') + '）';
+      }
+      [eventPhaseText(event.phase), eventOffsetText(event.offset_ms),
+        '', changeText, event.interface || '—', event.mac || '—',
+        typeof event.inactive_ms === 'number' ? String(event.inactive_ms) + ' ms' : '未知'
+      ].forEach(function (value) {
+        var cell = document.createElement('td');
+        cell.textContent = String(value);
+        row.appendChild(cell);
+      });
+      body.appendChild(row);
+    });
+    table.appendChild(body);
+    container.appendChild(table);
+  }
+  function renderEventDetails(detail, container) {
+    if (!container) { return; }
+    container.textContent = '';
+    var status = document.createElement('p');
+    status.className = 'devmon-sub';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    container.appendChild(status);
+    if (detail.error) {
+      status.textContent = '设备活动暂时无法读取：' + detail.error + '。可收起后重新展开重试。';
+      return;
+    }
+    if (detail.loading) {
+      status.textContent = '正在读取事件设备活动…';
+      return;
+    }
+    var data = detail.data || {};
+    var activity = data.activity_devices;
+    if (!activity) {
+      status.textContent = '此事件包未包含设备活动记录，可能由较旧版本生成。';
+      return;
+    }
+    renderEventLeaseEvents(activity, container);
+    renderEventWifiEvents(activity, container);
+    var phaseHistoryWarning = activity.phase_history_missing === true
+      ? ' 事件阶段历史不完整，阶段标签可能不准确。' : '';
+    if (activity.state !== 'recorded') {
+      status.textContent = activity.missing
+        ? '设备活动记录不可用：事件期间未取得可读的设备样本。'
+        : '设备活动记录不可用：此事件包没有可显示的设备样本。';
+      if (activity.stale) { status.textContent += ' 采集数据曾过期。'; }
+      if (activity.truncated || (data.meta && data.meta.truncated)) {
+        status.textContent += ' 事件记录已截断。';
+      }
+      status.textContent += phaseHistoryWarning;
+      return;
+    }
+    var samples = Array.isArray(activity.samples) ? activity.samples : [];
+    var shownSamples = samples.slice(0, 24);
+    var viewTruncated = samples.length > shownSamples.length;
+    status.textContent = (activity.stale ? '采集数据曾过期。' : '') +
+      (activity.missing ? '部分时间段没有样本。' : '') +
+      (activity.truncated || (data.meta && data.meta.truncated) || viewTruncated
+        ? ' 事件记录已截断，以下只显示保留样本。' : '设备活动样本已记录。') +
+      phaseHistoryWarning +
+      ' “未观察到”只表示该设备未出现在某次采集样本中，不能证明设备物理断开。';
+    if (!shownSamples.length) {
+      var empty = document.createElement('p');
+      empty.textContent = '没有可显示的设备样本。';
+      container.appendChild(empty);
+      return;
+    }
+    var sampleIndex, deviceIndex, changeIndex;
+    for (sampleIndex = 0; sampleIndex < shownSamples.length; sampleIndex++) {
+      var sample = shownSamples[sampleIndex] || {};
+      var heading = document.createElement('h4');
+      heading.textContent = eventPhaseText(sample.phase) + ' · ' + eventOffsetText(sample.offset_ms) +
+        (sample.stale ? ' · 采集过期' : '') +
+        (sample.complete === false ? ' · 样本不完整' : '');
+      container.appendChild(heading);
+      var devices = Array.isArray(sample.devices) ? sample.devices : [];
+      var shownDevices = devices.slice(0, 64);
+      if (devices.length > shownDevices.length) { viewTruncated = true; }
+      if (shownDevices.length) {
+        var table = document.createElement('table');
+        table.className = 'devmon-table';
+        var caption = document.createElement('caption');
+        caption.textContent = eventPhaseText(sample.phase) + '设备样本';
+        table.appendChild(caption);
+        var head = document.createElement('thead');
+        var headRow = document.createElement('tr');
+        ['主机名', 'IP', 'MAC', 'DHCP 租约', '邻居状态', 'conntrack'].forEach(function (label) {
+          var th = document.createElement('th');
+          th.scope = 'col';
+          th.textContent = label;
+          headRow.appendChild(th);
+        });
+        head.appendChild(headRow);
+        table.appendChild(head);
+        var body = document.createElement('tbody');
+        for (deviceIndex = 0; deviceIndex < shownDevices.length; deviceIndex++) {
+          var device = shownDevices[deviceIndex] || {};
+          var row = document.createElement('tr');
+          var values = [
+            device.hostname || '（无主机名）',
+            device.ip || '—',
+            device.mac || '—',
+            device.lease === true ? '存在' : (device.lease === false ? '未见' : '未知'),
+            eventNeighborText(device.neighbor),
+            (device.conn_seen === true ? '有' : (device.conn_seen === false ? '未见' : '未知')) +
+              ' · ' + (typeof device.connections === 'number' ? device.connections : '未知')
+          ];
+          for (var valueIndex = 0; valueIndex < values.length; valueIndex++) {
+            var cell = document.createElement('td');
+            cell.textContent = String(values[valueIndex]);
+            row.appendChild(cell);
+          }
+          body.appendChild(row);
+        }
+        table.appendChild(body);
+        container.appendChild(table);
+      } else {
+        var noDevices = document.createElement('p');
+        noDevices.className = 'devmon-sub';
+        noDevices.textContent = '此样本没有记录到设备。';
+        container.appendChild(noDevices);
+      }
+      var changes = Array.isArray(sample.changes) ? sample.changes : [];
+      var shownChanges = changes.slice(0, 128);
+      if (changes.length > shownChanges.length) { viewTruncated = true; }
+      if (shownChanges.length) {
+        var changeList = document.createElement('ul');
+        changeList.setAttribute('aria-label', eventPhaseText(sample.phase) + '设备变化');
+        for (changeIndex = 0; changeIndex < shownChanges.length; changeIndex++) {
+          var change = shownChanges[changeIndex] || {};
+          var changedDevice = change.device || change;
+          var item = document.createElement('li');
+          item.textContent = eventChangeText(change.kind) + ' · ' +
+            (changedDevice.hostname || '（无主机名）') + ' · ' +
+            (changedDevice.ip || change.ip || '—') + ' · ' +
+            (changedDevice.mac || change.mac || '—');
+          changeList.appendChild(item);
+        }
+        container.appendChild(changeList);
+      }
+    }
+    if (viewTruncated) {
+      var limit = document.createElement('p');
+      limit.className = 'devmon-sub';
+      limit.setAttribute('role', 'status');
+      limit.textContent = '显示内容达到事件 JSON 的样本或设备行上限，剩余内容未显示。';
+      container.appendChild(limit);
+    }
+  }
+  function toggleEventDetails(id, button, row, container) {
+    var detail = S.eventDetails[id];
+    if (!detail) {
+      detail = { expanded: false, loading: false, data: null, error: '', container: container };
+      S.eventDetails[id] = detail;
+    }
+    detail.expanded = !detail.expanded;
+    row.hidden = !detail.expanded;
+    button.setAttribute('aria-expanded', detail.expanded ? 'true' : 'false');
+    if (!detail.expanded) { return; }
+    renderEventDetails(detail, container);
+    if (detail.data || detail.loading) { return; }
+    if (!URLS.eventDownload) {
+      detail.error = '事件下载地址未提供';
+      renderEventDetails(detail, container);
+      return;
+    }
+    detail.error = '';
+    detail.loading = true;
+    renderEventDetails(detail, container);
+    var xhr = new XMLHttpRequest();
+    xhr.open('GET', URLS.eventDownload + '?id=' + encodeURIComponent(id), true);
+    xhr.timeout = 8000;
+    xhr.onload = function () {
+      detail.loading = false;
+      if (xhr.status !== 200) {
+        detail.error = 'HTTP ' + xhr.status;
+      } else {
+        try {
+          var data = JSON.parse(xhr.responseText);
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            detail.error = '返回数据格式错误';
+          } else if (data.error) {
+            detail.error = String(data.error);
+          } else {
+            detail.data = data;
+            detail.error = '';
+          }
+        } catch (e) {
+          detail.error = '返回数据格式错误';
+        }
+      }
+      if (detail.expanded) { renderEventDetails(detail, detail.container); }
+    };
+    xhr.onerror = function () {
+      detail.loading = false;
+      detail.error = '网络请求失败';
+      if (detail.expanded) { renderEventDetails(detail, detail.container); }
+    };
+    xhr.ontimeout = function () {
+      detail.loading = false;
+      detail.error = '请求超时';
+      if (detail.expanded) { renderEventDetails(detail, detail.container); }
+    };
+    xhr.send();
   }
 
   /* ---------------- toolbar / pause / visibility ---------------- */

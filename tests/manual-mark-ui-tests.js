@@ -90,6 +90,240 @@ if (!/upstreamStateText/.test(source) || !/ev\.upstream_state/.test(source)
 }
 console.log('event-table-contract: class/upstream columns and colspan verified');
 
+// Exercise event expansion through the actual list response and click handler.
+// Hostnames are untrusted text, including in change rows and legacy packages.
+function eventActivityDetails() {
+  class Element {
+    constructor(tag, id, attrs) {
+      this.tag = tag;
+      this.id = id || '';
+      this.attrs = attrs || {};
+      this.children = [];
+      this.handlers = {};
+      this._text = '';
+      this.parentNode = null;
+      this.hidden = false;
+    }
+    set textContent(value) {
+      this._text = String(value);
+      this.children.forEach(child => { child.parentNode = null; });
+      this.children = [];
+    }
+    get textContent() {
+      return this._text + this.children.map(child => child.textContent).join('');
+    }
+    set innerHTML(value) { throw new Error('event activity used innerHTML'); }
+    setAttribute(name, value) { this.attrs[name] = String(value); }
+    getAttribute(name) { return this.attrs[name] || ''; }
+    addEventListener(name, handler) { this.handlers[name] = handler; }
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      this.children.push(child);
+      child.parentNode = this;
+      return child;
+    }
+    removeChild(child) {
+      this.children.splice(this.children.indexOf(child), 1);
+      child.parentNode = null;
+      return child;
+    }
+  }
+  const root = new Element('div', 'devmon-root', {
+    'data-url-events': '/events', 'data-url-event': '/event'
+  });
+  const body = new Element('tbody', 'devmon-events-rows');
+  const elements = { 'devmon-root': root, 'devmon-events-rows': body };
+  const eventsTab = new Element('button', 'events-tab', { 'data-tab': 'events' });
+  const requests = [];
+  let ready;
+  class Request {
+    constructor() { requests.push(this); }
+    open(method, url) { this.method = method; this.url = url; }
+    send() {}
+  }
+  vm.runInNewContext(source, {
+    document: {
+      readyState: 'loading', hidden: false,
+      getElementById: id => elements[id] || null,
+      querySelectorAll: selector => selector === '.devmon-tabs button' ? [eventsTab] : [],
+      createElement: tag => new Element(tag),
+      addEventListener: (name, handler) => { if (name === 'DOMContentLoaded') ready = handler; }
+    },
+    XMLHttpRequest: Request, setInterval: () => 0
+  }, { filename: 'devmon.js' });
+  ready();
+  function respond(request, data) {
+    request.status = 200;
+    request.responseText = JSON.stringify(data);
+    request.onload();
+  }
+  const listRequest = requests.find(request => request.url.startsWith('/events?'));
+  assert.ok(listRequest, 'event list request missing');
+  const events = ['E-old', 'E-recorded', 'E-unavailable', 'E-retry',
+    'E-no-hook', 'E-unknown-hook'].map(id => ({ id }));
+  respond(listRequest, { events });
+  function button(index) { return body.children[index * 2].children[7].children[0]; }
+  function content(index) { return body.children[index * 2 + 1].children[0].children[0]; }
+  function click(index) { button(index).handlers.click(); }
+  function eventRequests() { return requests.filter(request => request.url.startsWith('/event?')); }
+  assert.equal(eventRequests().length, 0, 'list rendering fetched event bodies before expansion');
+  assert.equal(body.children[1].hidden, true);
+  assert.equal(button(0).getAttribute('aria-expanded'), 'false');
+  assert.equal(button(0).getAttribute('aria-controls'), body.children[1].id);
+  assert.equal(body.children[0].children[7].children[2].href, '/event?id=E-old');
+  click(0);
+  assert.equal(eventRequests()[0].url, '/event?id=E-old', 'click used another event id');
+  assert.equal(button(0).getAttribute('aria-expanded'), 'true');
+  assert.equal(body.children[1].hidden, false);
+  respond(eventRequests()[0], { format: 'devmon-evidence', meta: { id: 'E-old' } });
+  assert.match(content(0).textContent, /未包含设备活动记录.*较旧版本/);
+  click(0);
+  click(0);
+  assert.equal(eventRequests().length, 1, 'reopening cached event refetched it');
+
+  const hostname = 'client<img src=x onerror="globalThis.attacked=true">';
+  const device = { hostname, ip: '192.0.2.42', mac: '02:00:00:00:00:42',
+    lease: true, neighbor: 'reachable', conn_seen: true, connections: 7 };
+  const samples = ['pre', 'during', 'recovering'].map((phase, index) => ({
+    phase, offset_ms: (index - 1) * 5000, complete: true,
+    devices: [device], changes: [{ kind: ['observed', 'changed', 'unobserved'][index], ...device }]
+  }));
+  click(1);
+  const recordedRequest = eventRequests().at(-1);
+  assert.equal(recordedRequest.url, '/event?id=E-recorded');
+  // A list refresh while expansion is pending must update the attached detail.
+  const oldCell = content(1);
+  respond(listRequest, { events });
+  assert.notEqual(content(1), oldCell);
+  assert.equal(body.children[3].hidden, false);
+  respond(recordedRequest, { meta: {}, activity_devices: {
+    state: 'recorded',
+    phase_history_missing: true,
+    samples,
+    lease_events: [
+      { phase: 'during', offset_ms: 1125, action: 'add', kind: 'dhcp-add',
+        ip: '192.0.2.25', mac: '02:00:00:00:00:25', hostname: 'new-client',
+        previous_ip: '-', previous_mac: '-' },
+      { phase: 'recovering', offset_ms: 2250, action: 'old', kind: 'lease-association',
+        ip: '192.0.2.26', mac: '02:00:00:00:00:25', hostname: 'new-client',
+        previous_ip: '192.0.2.25', previous_mac: '02:00:00:00:00:25' }
+    ],
+    wifi_station_events: [
+      { phase: 'pre', offset_ms: -5000, interface: 'wlan0',
+        mac: '02:00:00:00:00:42', inactive_ms: 25, kind: 'observed' },
+      { phase: 'during', offset_ms: 1000, interface: 'wlan0',
+        mac: '02:00:00:00:00:43', inactive_ms: 5, kind: 'join' },
+      { phase: 'recovering', offset_ms: 2000, interface: 'wlan1',
+        mac: '02:00:00:00:00:42', inactive_ms: 30, kind: 'changed',
+        previous_interface: 'wlan0' },
+      { phase: 'recovering', offset_ms: 2000, interface: 'wlan0',
+        mac: '02:00:00:00:00:44', inactive_ms: 10, kind: 'leave' }
+    ]
+  } });
+  const text = content(1).textContent;
+  for (const expected of [hostname, '事件前', '事件期间', '恢复中', '192.0.2.42',
+    '02:00:00:00:00:42', 'DHCP 租约', '可达', '有 · 7', '新观察到', '状态变化',
+    '未观察到', '只表示该设备未出现在某次采集样本中', '不能证明设备物理断开',
+    'DHCP 租约变化', '租约新增', '关联变化', '事件后 2 秒',
+    '此前关联', 'IP 192.0.2.25', 'MAC 02:00:00:00:00:25',
+    'Wi‑Fi 关联记录', 'wlan0', '不活跃时间', '采样时已关联',
+    '新关联', '接口变化', '后续样本未观察到', '接口从 wlan0 变为 wlan1',
+    '无法据此确认物理离开', '事件阶段历史不完整', '阶段标签可能不准确']) {
+    assert.ok(text.includes(expected), 'event activity omitted ' + expected);
+  }
+  const leaseTable = content(1).children.find(node =>
+    node.tag === 'table' && node.children[0].textContent === '事件期间的 DHCP 租约事件');
+  assert.ok(leaseTable, 'DHCP lease event table missing');
+  const leaseRows = leaseTable.children.find(node => node.tag === 'tbody').children;
+  assert.equal(leaseRows[0].children[2].className, 'devmon-state-ok',
+    'new DHCP lease was not highlighted');
+  assert.equal(leaseRows[1].children[2].className, 'devmon-state-ok',
+    'lease association change was not highlighted');
+  const wifiTable = content(1).children.find(node =>
+    node.tag === 'table' && node.children[0].textContent === '事件前后 Wi‑Fi 关联记录');
+  assert.ok(wifiTable, 'Wi-Fi association table missing');
+  assert.equal(wifiTable.children.find(node => node.tag === 'tbody').children.length, 4);
+  function descendants(node) {
+    return [node, ...node.children.flatMap(descendants)];
+  }
+  assert.equal(descendants(content(1)).some(node => ['img', 'script'].includes(node.tag)), false,
+    'attacker hostname became an HTML element');
+  assert.equal(content(1).children[0].getAttribute('aria-live'), 'polite');
+  click(2);
+  respond(eventRequests().at(-1), { meta: { truncated: true }, activity_devices: {
+    state: 'unavailable', missing: true, stale: true, samples: [],
+    lease_events: [], lease_events_missing: true, lease_events_truncated: true,
+    lease_capture_state: 'conflict', lease_capture_state_missing: false,
+    wifi_station_events: [], wifi_station_events_missing: true,
+    wifi_station_events_truncated: false
+  } });
+  for (const expected of ['记录不可用', '未取得可读', '过期', '截断',
+    'DHCP 租约事件未能采集', 'DHCP 租约事件列表已截断',
+    '其他 DHCP hook 正在使用',
+    'Wi‑Fi 关联记录', 'Wi‑Fi 关联数据未能完整采集']) {
+    assert.ok(content(2).textContent.includes(expected), 'loss state omitted ' + expected);
+  }
+  click(4);
+  respond(eventRequests().at(-1), { meta: {}, activity_devices: {
+    samples: [], lease_events: [], lease_events_missing: true,
+    lease_events_truncated: false, lease_capture_state: 'absent',
+    lease_capture_state_missing: false
+  } });
+  assert.match(content(4).textContent, /devmon 的 DHCP hook 未配置/);
+  assert.doesNotMatch(content(4).textContent, /此事件没有记录到 DHCP 租约变化/);
+  click(5);
+  respond(eventRequests().at(-1), { meta: {}, activity_devices: {
+    samples: [], lease_events: [], lease_events_missing: true,
+    lease_events_truncated: false, lease_capture_state: 'unknown',
+    lease_capture_state_missing: true
+  } });
+  assert.match(content(5).textContent, /DHCP hook 配置状态无法确认/);
+  click(3);
+  const failedRequest = eventRequests().at(-1);
+  respond(failedRequest, { error: 'event-not-found' });
+  assert.match(content(3).textContent, /无法读取.*event-not-found.*重新展开重试/);
+  click(3);
+  click(3);
+  const retryRequest = eventRequests().at(-1);
+  assert.notEqual(retryRequest, failedRequest, 'event error prevented retry');
+  const manyDevices = Array.from({ length: 65 }, () => device);
+  respond(retryRequest, { meta: {}, activity_devices: {
+    state: 'recorded', truncated: true,
+    samples: Array.from({ length: 25 }, () => ({
+      ...samples[0], devices: manyDevices,
+      changes: Array.from({ length: 129 }, () => ({ kind: 'unobserved', ...device }))
+    }))
+  } });
+  assert.equal(content(3).children.filter(node => node.tag === 'h4').length, 24);
+  const table = content(3).children.find(node => node.tag === 'table');
+  assert.equal(table.children.find(node => node.tag === 'tbody').children.length, 64);
+  assert.equal(content(3).children.find(node => node.tag === 'ul').children.length, 128);
+  assert.match(content(3).textContent, /已截断.*保留样本/);
+  assert.match(content(3).textContent, /剩余内容未显示/);
+  assert.match(pageSource, /未观察到.*不能证明设备物理断开/);
+
+  eventsTab.handlers.click();
+  const staleListRequest = requests.at(-1);
+  eventsTab.handlers.click();
+  const latestListRequest = requests.at(-1);
+  assert.notEqual(latestListRequest, staleListRequest, 'overlapping event list request missing');
+  respond(latestListRequest, { events });
+  respond(staleListRequest, { events: [{ id: 'E-stale' }] });
+  assert.equal(body.children.length, events.length * 2,
+    'stale event list response replaced the latest list');
+  assert.equal(body.children[0].children[0].textContent, 'E-old');
+  assert.equal(button(3).getAttribute('aria-expanded'), 'true',
+    'latest event list discarded an expanded detail');
+  const requestCountBeforeReopen = eventRequests().length;
+  click(3);
+  assert.equal(button(3).getAttribute('aria-expanded'), 'false');
+  click(3);
+  assert.equal(eventRequests().length, requestCountBeforeReopen,
+    'stale event list response pruned cached detail');
+}
+eventActivityDetails();
+console.log('event-activity-ui: lazy expansion, safe hostname text, legacy/unavailable, retry and bounded rows verified');
+
 // Adaptive shaping runtime contract. Run the real page script far enough to
 // open the policy tab and render a status response. node --check cannot catch
 // an undefined identifier inside this callback, so this exercises the path.
@@ -463,11 +697,11 @@ console.log('stats-restore-ui: partial and uncertain failure results remain hone
 
 // Render the actual combined-status callback: an HTTP responder can still
 // require upstream network login, and old watcher payloads have no auth field.
-function renderLoginRequirement(auth, state) {
+function renderLoginRequirement(auth, state, wan) {
   const requests = [];
   const elements = {};
-  for (const id of ['devmon-watch-http', 'devmon-watch-ip', 'devmon-watch-banner',
-    'devmon-watch-state', 'devmon-collect-banner']) {
+  for (const id of ['devmon-watch-http', 'devmon-watch-ip', 'devmon-watch-wan',
+    'devmon-watch-banner', 'devmon-watch-state', 'devmon-collect-banner']) {
     elements[id] = { textContent: '', className: '' };
   }
   elements['devmon-root'] = { getAttribute: key => key === 'data-url-status' ? '/status' : '' };
@@ -492,6 +726,7 @@ function renderLoginRequirement(auth, state) {
     ts: 1794795000, state, degraded: [], event: null,
     http: { ok: 0, total: 2, codes: '302.0,302.0', age: 1 },
     ip: { ok: 2, total: 2, codes: '302.0,302.0', age: 1, state: 'ready' },
+    wan: wan || { up: 1, ip: '192.0.2.10', route: 1 },
     auth
   } });
   request.onload();
@@ -504,9 +739,20 @@ assert.match(loginElements['devmon-watch-banner'].textContent, /网络要求重�
 assert.match(loginElements['devmon-watch-state'].textContent, /^需要网络认证/);
 assert.match(loginElements['devmon-watch-http'].textContent, /登录页跳转 2/);
 assert.match(loginElements['devmon-watch-ip'].textContent, /有 HTTP 响应.*登录页跳转 2/);
+assert.equal(loginElements['devmon-watch-wan'].textContent, '已连接 192.0.2.10');
 loginElements = renderLoginRequirement({ state: 'suspect', http_login_redirects: 1 }, 'suspect');
 assert.match(loginElements['devmon-watch-banner'].textContent, /等待新的探测结果确认/);
 assert.match(loginElements['devmon-watch-state'].textContent, /^疑似需要网络认证/);
+loginElements = renderLoginRequirement({}, 'normal', { up: -1, ip: '-', route: 1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '状态未知');
+loginElements = renderLoginRequirement({}, 'normal', { up: 1, ip: '192.0.2.10', route: -1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '状态未知');
+loginElements = renderLoginRequirement({}, 'normal', { up: 0, ip: '-', route: 1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '未连接');
+loginElements = renderLoginRequirement({}, 'normal', { up: 0, ip: '-', route: -1 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '未连接');
+loginElements = renderLoginRequirement({}, 'normal', { up: 1, ip: '-', route: 0 });
+assert.equal(loginElements['devmon-watch-wan'].textContent, '未连接');
 loginElements = renderLoginRequirement({ state: 'policy-restriction',
   http_policy_restrictions: 2, ip_policy_restrictions: 1 }, 'outage');
 assert.match(loginElements['devmon-watch-banner'].textContent, /网络策略限制页/);

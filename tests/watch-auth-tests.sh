@@ -120,6 +120,9 @@ case "$3" in
     devmon.main.probe_interval|devmon.main.watch_enable) echo 1 ;;
     devmon.main.confirm_fail|devmon.main.recover_ok) echo 2 ;;
     devmon.main.tail_seconds) echo 0 ;;
+    devmon.main.http_target) echo 'https://example.invalid/health' ;;
+    devmon.main.ip_target) echo 'http://203.0.113.54/health http://203.0.113.55/health' ;;
+    devmon.main.ip_probe_interval) echo 5 ;;
     devmon.main.evidence_dir) echo "$AUTH_TEST_EVDIR" ;;
     *) exit 1 ;;
 esac
@@ -127,6 +130,16 @@ EOF
 cat > "$WORK/bin/ubus" <<'EOF'
 #!/bin/sh
 echo '{"up":true,"ipv4-address":[{"address":"198.51.100.3"}]}'
+EOF
+cat > "$WORK/bin/jsonfilter" <<'EOF'
+#!/bin/sh
+case "$1:$2" in
+    '-t:@') printf 'object\n' ;;
+    '-t:@.up') printf 'boolean\n' ;;
+    '-e:@.up') printf '1\n' ;;
+    '-e:@["ipv4-address"][0].address') printf '198.51.100.3\n' ;;
+    *) exit 2 ;;
+esac
 EOF
 cat > "$WORK/bin/ip" <<'EOF'
 #!/bin/sh
@@ -163,11 +176,11 @@ write_results() {
 start_watch() {
     directory="$1"; ping_mode="$2"; login="$3"; codes="$4"; policy="${5:-0}"; proxy="${6:-0}"
     mkdir -p "$directory"
-    write_results "$directory" 1 "$login" "$codes" "$policy" "$proxy"
     # Assign in the launching shell. Native Windows env spawns an extra process;
     # killing its PID would leave the actual watcher alive after wait returned.
     DEVMON_WATCH_DIR="$directory" DEVMON_UPTIME="$WORK/uptime" DEVMON_BOOT_FILE="$WORK/boot" \
         DEVMON_UCI_CMD="$WORK/bin/uci" DEVMON_UBUS_CMD="$WORK/bin/ubus" \
+        DEVMON_JSONFILTER_CMD="$WORK/bin/jsonfilter" \
         DEVMON_IP_CMD="$WORK/bin/ip" DEVMON_PING_CMD="$WORK/bin/ping" \
         DEVMON_MEMINFO="$WORK/meminfo" DEVMON_LOADAVG="$WORK/loadavg" \
         DEVMON_NFQUEUE="$WORK/empty" DEVMON_CONNTRACK_STAT="$WORK/empty" \
@@ -193,15 +206,34 @@ start_watch() {
         sleep 1
     done
     WATCH_PID=$(cat "$directory/watch.pid")
+    watch_status_wait=0
+    while [ ! -s "$directory/status.json" ]; do
+        [ "$watch_status_wait" -lt 10 ] || {
+            cat "$directory/err" 2>/dev/null || :
+            echo 'FAIL: watcher did not publish its initial status' >&2
+            return 1
+        }
+        watch_status_wait=$((watch_status_wait + 1))
+        sleep 1
+    done
+    write_results "$directory" 1 "$login" "$codes" "$policy" "$proxy"
 }
 wait_state() {
     directory="$1"; wanted="$2"; max_ticks="${3:-35}"
     for tick in $(seq 1 "$max_ticks"); do
-        grep -q "\"state\":\"$wanted\"" "$directory/status.json" 2>/dev/null && return 0
+        observed_state=$(sed -n \
+            's/.*,"state":"\([^"]*\)","state_since_mono":.*/\1/p' \
+            "$directory/status.json" 2>/dev/null)
+        [ "$observed_state" = "$wanted" ] && return 0
         sleep 1
     done
-    cat "$directory/status.json" "$directory/err" 2>/dev/null || :
-    echo "FAIL: expected $wanted" >&2
+    final_status=$(cat "$directory/status.json" 2>/dev/null || :)
+    final_state=$(printf '%s\n' "$final_status" | sed -n \
+        's/.*,"state":"\([^"]*\)","state_since_mono":.*/\1/p')
+    [ "$final_state" = "$wanted" ] && return 0
+    printf '%s\n' "$final_status"
+    cat "$directory/err" 2>/dev/null || :
+    echo "FAIL: expected $wanted, observed ${final_state:-unavailable} in $directory" >&2
     return 1
 }
 wait_auth_rounds() {

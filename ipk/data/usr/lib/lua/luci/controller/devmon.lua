@@ -1341,7 +1341,13 @@ function action_events()
         write_json('{"events":[],"error":"diagnostics-module-unavailable"}')
         return
     end
-    local events = diag.list_events("/etc/devmon/evidence", 50)
+    local uci = require("luci.model.uci").cursor()
+    local evidence_dir = tostring(uci:get("devmon", "main", "evidence_dir") or "")
+        :gsub("[^%w%.:/_%-]", "")
+    if not evidence_dir:match("^/") then
+        evidence_dir = "/etc/devmon/evidence"
+    end
+    local events = diag.list_events(evidence_dir, 50)
     local parts = {}
     for i, ev in ipairs(events) do
         local portal_state = (ev.portal_state or ""):gsub('[^%w%-]', "")
@@ -1349,6 +1355,8 @@ function action_events()
         local portal_code = tonumber(ev.portal_code) or 0
         local portal_location = (ev.portal_location_type or ""):gsub('[^%w%-]', "")
         local event_class = (ev.event_class or "unknown"):gsub('[^%w%-]', "")
+        local policy_type = (ev.policy_type or ""):gsub('[^%w%-]', "")
+        local portal_kind = (ev.portal_kind or ""):gsub('[^%w%-]', "")
         local upstream_state = (ev.upstream_state or ""):gsub('[^%w%-]', "")
         local upstream_stage = (ev.upstream_stage or ""):gsub('[^%w%-]', "")
         local upstream_ok = math.floor(tonumber(ev.upstream_ok) or 0)
@@ -1356,7 +1364,8 @@ function action_events()
         parts[i] = string.format(
             '{"id":"%s","started_utc":"%s","end_state":"%s","bytes":%d,'
             .. '"portal_state":"%s","portal_stage":"%s","portal_code":%d,'
-            .. '"portal_location_type":"%s","upstream_state":"%s",'
+            .. '"portal_location_type":"%s","portal_kind":"%s",'
+            .. '"policy_type":"%s","upstream_state":"%s",'
             .. '"upstream_stage":"%s",'
             .. '"upstream_ok":%d,"upstream_total":%d,"event_class":"%s"}',
             (ev.id or ""):gsub('[^%w%-]', ""),
@@ -1364,7 +1373,7 @@ function action_events()
             (ev.end_state or ""):gsub('[^%w%-]', ""),
             math.floor(tonumber(ev.bytes) or 0),
             portal_state, portal_stage, math.floor(portal_code), portal_location,
-            upstream_state, upstream_stage,
+            portal_kind, policy_type, upstream_state, upstream_stage,
             upstream_ok, upstream_total, event_class)
     end
     write_json('{"events":[' .. table.concat(parts, ",") .. "]}")
@@ -1378,8 +1387,15 @@ function action_event_download()
         write_json('{"error":"invalid-event-id"}')
         return
     end
-    local path = "/etc/devmon/evidence/" .. event_id .. ".json"
-    local content = read_file_limited(path, 262144)
+    local uci = require("luci.model.uci").cursor()
+    local evidence_dir = tostring(uci:get("devmon", "main", "evidence_dir") or "")
+        :gsub("[^%w%.:/_%-]", "")
+    if not evidence_dir:match("^/") then
+        evidence_dir = "/etc/devmon/evidence"
+    end
+    local path = evidence_dir .. "/" .. event_id .. ".json"
+    -- Match devmon-watch.sh's maximum event_max_bytes (1 MiB).
+    local content = read_file_limited(path, 1048576)
     if not content or content == "" then
         write_json('{"error":"event-not-found"}')
         return

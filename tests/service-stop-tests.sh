@@ -242,14 +242,20 @@ wait "$wait_parent" || fail 'interrupted watcher wait returned before child fini
 [ -f "$WORK/wait.parent.done" ] || fail 'watcher did not finish bounded child wait'
 echo 'watch interrupted wait retains child until final publication PASS'
 
-awk '/^finish_watch_workers\(\)/ {printing=1} printing {print} printing && /^}/ {exit}' \
+awk '/^probe_dns_request_stop\(\)/ {printing=1} printing {print} printing && /^}/ {exit}' \
     "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" > "$WORK/watch-reap.sh"
+awk '/^finish_watch_workers\(\)/ {printing=1} printing {print} printing && /^}/ {exit}' \
+    "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" >> "$WORK/watch-reap.sh"
 cat >> "$WORK/watch-reap.sh" <<'EOF'
+WDIR="$STOP_WORK/watch-reap"
+DEVMON_WATCH_GENERATION=watch.generation.stop-test
+mkdir -p "$WDIR"
 true & dns_worker_pid=$!
 true & http_worker_pid=$!
 wan_capture_pid=""
 sleep 1
 finish_watch_workers
+[ ! -e "$WDIR/probe-dns.stop" ] || exit 1
 EOF
 run_ash "$NATIVE_WORK/watch-reap.sh" || fail 'already-exited workers caused stop timeout'
 echo 'watch already-exited workers reaped without zombie timeout PASS'

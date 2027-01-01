@@ -117,7 +117,7 @@ data-url-upnp="<%=url("admin/status/devmon_upnp")%>"
     <h3 style="margin-top:14px;">已保存事件</h3>
     <div class="devmon-table-scroll" tabindex="0" role="region" aria-labelledby="devmon-events-table-caption" aria-describedby="devmon-table-scroll-note">
     <table class="devmon-table" id="devmon-events-table">
-      <caption class="devmon-visually-hidden" id="devmon-events-table-caption">已保存事件列表：编号、开始时间、结局、证据分类、门户响应、上游节点、大小与下载</caption>
+      <caption class="devmon-visually-hidden" id="devmon-events-table-caption">已保存事件列表：编号、开始时间、结局、证据分类、门户响应、上游节点、大小、设备活动与下载</caption>
       <thead>
         <tr>
           <th scope="col">事件 ID</th>
@@ -135,6 +135,7 @@ data-url-upnp="<%=url("admin/status/devmon_upnp")%>"
       </tbody>
     </table>
     </div>
+    <p class="devmon-sub">展开“设备活动”可查看事件前、事件期间与恢复中的设备样本。“未观察到”只表示设备未出现在某次采集样本中，不能证明设备物理断开。</p>
     <p class="devmon-sub">事件只保存在本机。证据分类用于定位，不能直接判定根因；ICMP 失败率不是应用丢包率。轻微卡顿可能未达到自动留证门槛，可点“现在网络异常，留证”。</p>
   </div>
 

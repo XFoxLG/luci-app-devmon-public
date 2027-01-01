@@ -87,6 +87,9 @@ ALLOWED_DATA_FILES = {
 
 ALLOWED_CONTROL_FILES = {"control", "conffiles", "postinst", "prerm"}
 
+# Saved shaping policies and cleanup paths need the tc command and kernel support.
+REQUIRED_PACKAGE_DEPENDENCIES = {"kmod-ifb", "kmod-sched-core", "tc"}
+
 REQUIRED_EXECUTABLE_FILES = {
     "./etc/init.d/devmon",
     "./etc/hotplug.d/net/50-devmon-shape",
@@ -214,6 +217,22 @@ def build_ipk() -> Path:
         raise ValueError("invalid IPK source tree:\n  " + "\n  ".join(problems))
 
     control_text = (IPK_DIR / "control" / "control").read_text(encoding="utf-8")
+    dependency_match = re.search(r"^Depends:\s*(.*)$", control_text, re.M)
+    if dependency_match is None:
+        raise ValueError("package control is missing a Depends field")
+    declared_dependencies = {
+        alternative.strip().split("(", 1)[0].strip()
+        for group in dependency_match.group(1).split(",")
+        for alternative in group.split("|")
+        if alternative.strip()
+    }
+    missing_dependencies = sorted(REQUIRED_PACKAGE_DEPENDENCIES - declared_dependencies)
+    if missing_dependencies:
+        raise ValueError(
+            "package control is missing required dependencies: "
+            + ", ".join(missing_dependencies)
+        )
+
     package_name = re.search(r"^Package:\s*(\S+)", control_text, re.M).group(1)
     version = re.search(r"^Version:\s*(\S+)", control_text, re.M).group(1)
 
@@ -278,7 +297,10 @@ def verify_ipk(ipk_path: Path) -> list:
                 for member in tar.getmembers()
                 if member.isfile()
             }
-            for unexpected in sorted(data_file_names - ALLOWED_DATA_FILES):
+            # tar members use the package-root form "./usr/...", while the
+            # source manifest intentionally uses paths relative to data/.
+            allowed_data_tar_files = {f"./{path}" for path in ALLOWED_DATA_FILES}
+            for unexpected in sorted(data_file_names - allowed_data_tar_files):
                 problems.append(f"unexpected data.tar.gz file: {unexpected}")
             for required in REQUIRED_DATA_FILES:
                 if required not in data_names:

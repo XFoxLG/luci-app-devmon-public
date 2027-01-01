@@ -32,6 +32,16 @@ IPT_LOG="$WORK/iptables.log"
 IP_LOG="$WORK/ip.log"
 : > "$IP_LOG"
 
+cleanup_test_workspace() {
+    if [ -n "${WATCH_PID:-}" ]; then
+        kill -TERM "$WATCH_PID" 2>/dev/null || :
+        wait "$WATCH_PID" 2>/dev/null || :
+        WATCH_PID=""
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup_test_workspace EXIT
+
 fail() { echo "FAIL: $1"; exit 1; }
 
 # ---- stubs ----
@@ -84,6 +94,67 @@ cat > "$BIN/ubus" <<'EOF'
 #!/bin/sh
 printf '{"up": true, "ipv4-address": [{"address": "198.51.100.23"}], "route": [{"target": "0.0.0.0"}]}'
 EOF
+JSON_PYTHON="$(command -v python3 2>/dev/null || command -v python 2>/dev/null)"
+[ -n "$JSON_PYTHON" ] || fail "python is required for the jsonfilter fixture"
+export JSON_PYTHON
+cat > "$BIN/jsonfilter" <<'EOF'
+#!/bin/sh
+script_dir=${0%/*}
+exec "$JSON_PYTHON" "$script_dir/jsonfilter.py" "$@"
+EOF
+cat > "$BIN/jsonfilter.py" <<'PYEOF'
+import json
+import sys
+
+arguments = sys.argv[1:]
+operations = []
+while arguments:
+    option = arguments.pop(0)
+    if option not in ("-e", "-t") or not arguments:
+        raise SystemExit(2)
+    operations.append((option, arguments.pop(0)))
+
+try:
+    document = json.load(sys.stdin)
+except (ValueError, UnicodeDecodeError):
+    raise SystemExit(1)
+
+missing = object()
+for option, expression in operations:
+    if expression == "@":
+        value = document
+    elif expression == "@.up":
+        value = document.get("up", missing) if isinstance(document, dict) else missing
+    elif expression == '@["ipv4-address"][0].address':
+        addresses = document.get("ipv4-address", []) \
+            if isinstance(document, dict) else []
+        value = addresses[0].get("address", missing) \
+            if addresses and isinstance(addresses[0], dict) else missing
+    else:
+        raise SystemExit(2)
+    if value is missing:
+        raise SystemExit(1)
+    if option == "-t":
+        if isinstance(value, bool):
+            print("boolean")
+        elif isinstance(value, dict):
+            print("object")
+        elif isinstance(value, list):
+            print("array")
+        elif isinstance(value, str):
+            print("string")
+        elif isinstance(value, (int, float)):
+            print("int")
+        else:
+            print("null")
+    elif isinstance(value, bool):
+        # OpenWrt jsonfilter prints JSON booleans as numeric 1/0.
+        print("1" if value else "0")
+    elif isinstance(value, (dict, list)):
+        print(json.dumps(value, separators=(",", ":")))
+    else:
+        print(value)
+PYEOF
 cat > "$BIN/ping" <<'EOF'
 #!/bin/sh
 # Fail unless the target (last argument, like real ping) is listed in
@@ -106,6 +177,15 @@ EOF
 cat > "$BIN/logread" <<'EOF'
 #!/bin/sh
 printf 'user password=synthetic login\nplain system line\n'
+EOF
+cat > "$BIN/runtime-timeout" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = run-timeout ] || exit 64
+shift
+timeout_ms=$1
+shift
+case "$timeout_ms" in ''|*[!0-9]*|0) exit 64 ;; esac
+exec "$@"
 EOF
 cat > "$BIN/date" <<'EOF'
 #!/bin/sh
@@ -267,6 +347,7 @@ sh -c '
     STATUS_DIR=$2
     LOG_FILE=$2/collect.log
     LEASES_FILE=/dev/null
+    LEASES_TSV=$2/leases.tsv
     NEIGH_ONLINE=$2/neigh.online
     CONNS_NOW=$2/conns.now
     CT_GLOBAL=$2/ct.global
@@ -295,6 +376,7 @@ gateway_result=$(DEVMON_TEST_PING_FILE="$WORK/gateway.ok" sh -c '
     UBUS_CMD=$2
     IP_CMD=$3
     PING_CMD=$4
+    JSONFILTER_CMD=$5
     CAP_PING=1
     upstream_configured=1
     ping_timeout=1
@@ -303,9 +385,9 @@ gateway_result=$(DEVMON_TEST_PING_FILE="$WORK/gateway.ok" sh -c '
     wan_probe
     gateway_probe
     wan_probe
-    printf "%s %s\n" "$gw_ping" "$gw_ip"
-' sh "$gateway_fn" "$BIN/ubus" "$BIN/ip" "$BIN/ping")
-[ "$gateway_result" = "1 192.0.2.1" ] \
+    printf "%s %s %s %s %s\n" "$wan_up" "$wan_ip" "$wan_route" "$gw_ping" "$gw_ip"
+' sh "$gateway_fn" "$BIN/ubus" "$BIN/ip" "$BIN/ping" "$BIN/jsonfilter")
+[ "$gateway_result" = "1 198.51.100.23 1 1 192.0.2.1" ] \
     || fail "gateway reachability was not preserved: $gateway_result"
 
 # The suite has always assumed lua5.1 for the diagnostics unit at the end.
@@ -842,6 +924,7 @@ env DEVMON_WATCH_DIR="$WATCH" DEVMON_CONNTRACK="$PROC/nf_conntrack" \
     DEVMON_UCI_CMD="$BIN/uci" DEVMON_IP_CMD="$BIN/ip" DEVMON_UBUS_CMD="$BIN/ubus" \
     DEVMON_PING_CMD="$BIN/ping" DEVMON_NSLOOKUP_CMD="$BIN/nslookup" \
     DEVMON_CURL_CMD="$BIN/curl" DEVMON_LOGREAD_CMD="$BIN/logread" \
+    DEVMON_RUNTIME_CMD="$BIN/runtime-timeout" \
     DEVMON_LUA_BIN="$LUA_BIN" DEVMON_WATCH_SWEEP=0 \
     PATH="$BIN:$PATH" timeout 150 sh "$WATCHER" >/dev/null 2>"$WORK/watch.stderr" &
 WATCH_PID=$!
@@ -858,33 +941,51 @@ printf '0.10 0.05 0.01 1/100 1234\n' > "$WORK/loadavg"
 # part of the state machine under test here.
 # The Lua exporter is unavailable when HAVE_LUA=0, so the shaper would move the
 # spool to overflow/ instead of writing evidence; that path is asserted below.
-# busybox grep is assumed, so the state test is three plain fixed-string
-# searches rather than a BRE alternation.
-state_is_escalated() {
-    grep -q '"state":"suspect"' "$WATCH/status.json" 2>/dev/null && return 0
-    grep -q '"state":"outage"' "$WATCH/status.json" 2>/dev/null && return 0
-    grep -q '"state":"recovering"' "$WATCH/status.json" 2>/dev/null && return 0
-    return 1
+# Wait for the watcher to publish one complete failed-probe sample. It can
+# enter suspect on a public-target failure before the DNS, HTTP and IP workers
+# have all finished, so state alone is not a synchronization point.
+state_has_complete_outage() {
+    python3 - "$WATCH/status.json" >/dev/null 2>&1 <<'PYEOF'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as status_file:
+        data = json.load(status_file)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+dns = data.get("dns")
+system = data.get("sys")
+public = data.get("pub")
+if not isinstance(dns, dict) or not isinstance(system, dict) or not isinstance(public, dict):
+    raise SystemExit(1)
+
+state = data.get("state")
+dns_age = dns.get("age")
+if state not in ("suspect", "outage", "recovering"):
+    raise SystemExit(1)
+if not isinstance(dns_age, int) or dns_age < 0:
+    raise SystemExit(1)
+if system.get("endpoint_fail_layers") != 4 or public.get("ok") != 0:
+    raise SystemExit(1)
+PYEOF
 }
 waited=0
 while [ "$waited" -lt 60 ]; do
-    state_is_escalated && break
+    state_has_complete_outage && break
     sleep 1
     waited=$((waited + 1))
 done
-state_is_escalated || {
+state_has_complete_outage || {
     echo "--- WATCH DIR:"; ls -la "$WATCH" 2>/dev/null
     echo "--- WATCH STATUS:"; cat "$WATCH/status.json" 2>/dev/null
+    echo "--- DNS RESULT:"; cat "$WATCH/dns.result" 2>/dev/null
+    echo "--- DNS PENDING:"; cat "$WATCH/probe-dns.pending" 2>/dev/null
     echo "--- WATCH LOG:"; cat "$WATCH/watch.log" 2>/dev/null
     echo "--- WATCH STDERR:"; cat "$WORK/watch.stderr" 2>/dev/null
-    fail "watch did not confirm the configured outage after ${waited}s"
+    fail "watch did not publish a complete outage sample after ${waited}s"
 }
-python3 - "$WATCH/status.json" <<'PYEOF' || fail "watch status JSON invalid or outage not confirmed"
-import json, sys
-data = json.load(open(sys.argv[1]))
-assert data["state"] in ("suspect", "outage", "recovering"), data["state"]
-assert data["pub"]["ok"] == 0
-PYEOF
 
 # Recover: targets pingable again + advance monotonic clock past tail window.
 # Poll until the event has actually closed and the evidence file was written,
@@ -905,8 +1006,63 @@ while [ "$waited" -lt 60 ]; do
     sleep 1
     waited=$((waited + 1))
 done
-kill "$WATCH_PID" 2>/dev/null
-wait "$WATCH_PID" 2>/dev/null
+grep -q '"state":"normal"' "$WATCH/status.json" 2>/dev/null \
+    && { ls -1 "$EVDIR"/*.json >/dev/null 2>&1 \
+        || ls -1 "$WATCH/overflow" 2>/dev/null | grep -q .; } \
+    || fail "watch did not finish the first event recovery"
+
+# A second active event lets the real watcher hit a recoverable heartbeat
+# cleanup error while both probe workers and the event are still owned.
+: > "$DEVMON_TEST_PING_FILE"
+waited=0
+while [ "$waited" -lt 60 ]; do
+    if state_has_complete_outage && [ -s "$WATCH/spool/event.meta" ]; then
+        break
+    fi
+    sleep 1
+    waited=$((waited + 1))
+done
+state_has_complete_outage && [ -s "$WATCH/spool/event.meta" ] \
+    || fail "watch did not start a second event for cleanup-failure shutdown coverage"
+cleanup_event_id=$(sed -n 's/^id=//p' "$WATCH/spool/event.meta" | head -n 1)
+[ -n "$cleanup_event_id" ] || fail "second watcher event has no id"
+cleanup_failure_dir="$WATCH/capture-work/zz-heartbeat-failure"
+mkdir -p "$cleanup_failure_dir/lease.lock"
+watcher_main_pid=$(cat "$WATCH/watch.pid")
+cleanup_error_wait=0
+while ! grep -q 'could not open or remove an inactive WAN capture work directory' "$WORK/watch.stderr" 2>/dev/null; do
+    [ "$cleanup_error_wait" -lt 100 ] || fail "watcher did not report the injected heartbeat cleanup failure"
+    kill -0 "$watcher_main_pid" 2>/dev/null \
+        || fail "watcher exited on a recoverable heartbeat cleanup failure"
+    sleep 0.05
+    cleanup_error_wait=$((cleanup_error_wait + 1))
+done
+kill -0 "$watcher_main_pid" 2>/dev/null \
+    || fail "watcher exited before worker and event shutdown after cleanup failure"
+[ -s "$WATCH/spool/event.meta" ] && [ ! -e "$WATCH/spool/probes.closed" ] \
+    || fail "heartbeat cleanup failure closed or lost the active event before shutdown"
+rmdir "$cleanup_failure_dir/lease.lock" "$cleanup_failure_dir" \
+    || fail "heartbeat cleanup fixture could not be removed"
+kill -TERM "$watcher_main_pid" 2>/dev/null \
+    || fail "watcher did not accept graceful termination after cleanup failure"
+wait "$WATCH_PID" 2>/dev/null || fail "watcher did not exit cleanly after cleanup failure"
+WATCH_PID=""
+if [ -s "$EVDIR/$cleanup_event_id.json" ]; then
+    grep -q '"end_state":"interrupted"' "$EVDIR/$cleanup_event_id.json" \
+        || fail "event was not closed after heartbeat cleanup failure"
+elif [ -s "$WATCH/overflow/$cleanup_event_id/event.meta" ]; then
+    grep -q '^end_state=interrupted$' "$WATCH/overflow/$cleanup_event_id/event.meta" \
+        || fail "overflow event was not closed after heartbeat cleanup failure"
+else
+    fail "event was not persisted after heartbeat cleanup failure"
+fi
+if command -v flock >/dev/null 2>&1; then
+    exec 9>>"$WATCH/probe-dns.worker.lock" || fail "could not inspect DNS worker lease after shutdown"
+    flock -n -x 9 2>/dev/null || fail "DNS worker retained its lease after watcher shutdown"
+    flock -u 9 2>/dev/null || :
+    exec 9>&-
+fi
+echo 'watcher retries capture cleanup and closes workers/event after cleanup failure PASS'
 
 echo "--- WATCH STATUS:"; cat "$WATCH/status.json" 2>/dev/null
 echo "--- SPOOL:"; ls -la "$WATCH/spool" 2>/dev/null; cat "$WATCH/spool/event.meta" 2>/dev/null
@@ -1117,6 +1273,8 @@ env PATH="$DEVMON_HOST_PATH" sh "$ROOT/package-lifecycle-tests.sh" \
     || fail "package-lifecycle-tests.sh failed"
 sh "$ROOT/ip-http-probe-tests.sh" || fail "ip-http-probe-tests.sh failed"
 sh "$ROOT/collector-activity-tests.sh" || fail "collector-activity-tests.sh failed"
+env PATH="$DEVMON_HOST_PATH" sh "$ROOT/identity-activity-tests.sh" \
+    || fail "identity-activity-tests.sh failed"
 sh "$ROOT/activity-snapshot-tests.sh" || fail "activity-snapshot-tests.sh failed"
 env PATH="$DEVMON_HOST_PATH" sh "$ROOT/http-user-agent-tests.sh" \
     || fail "http-user-agent-tests.sh failed"

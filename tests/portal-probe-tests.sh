@@ -56,6 +56,9 @@ case "$key" in
     devmon.main.portal_success_url) echo "${PORTAL_TEST_SUCCESS:-}" ;;
     devmon.main.portal_probe_timeout) echo "${PORTAL_TEST_TIMEOUT:-3}" ;;
     devmon.main.portal_recheck_seconds) echo 60 ;;
+    devmon.main.http_target) echo 'https://example.invalid/health https://example.invalid/health-alt' ;;
+    devmon.main.ip_target) echo 'http://203.0.113.54/health http://203.0.113.55/health' ;;
+    devmon.main.ip_probe_interval) echo 5 ;;
     devmon.main.http_user_agent) [ -n "${PORTAL_TEST_CONFIG_UA:-}" ] && echo "$PORTAL_TEST_CONFIG_UA" ;;
     *) exit 1 ;;
 esac
@@ -85,7 +88,8 @@ case "$url" in
     */redirectortosuccess.jsp)
         case "$mode" in
             success-literal)
-                printf 'HTTP/1.1 302 Moved Temporarily\r\nLocation: %s\r\nSet-Cookie: synthetic_cookie\r\n\r\n' > "$headers"
+                printf 'HTTP/1.1 302 Moved Temporarily\r\nLocation: %s\r\nSet-Cookie: synthetic_cookie\r\n\r\n' \
+                    "$PORTAL_TEST_SUCCESS" > "$headers"
                 [ -n "$body" ] && : > "$body"
                 printf 302; exit 0 ;;
             slow-fallback)
@@ -109,11 +113,13 @@ case "$url" in
                 [ -n "$body" ] && : > "$body"
                 printf 302; exit 0 ;;
             redirect-success)
-                printf 'HTTP/1.1 302 Moved Temporarily\r\nLocation: %s\r\nSet-Cookie: synthetic_cookie\r\n\r\n' > "$headers"
+                printf 'HTTP/1.1 302 Moved Temporarily\r\nLocation: %s\r\nSet-Cookie: synthetic_cookie\r\n\r\n' \
+                    "$PORTAL_TEST_SUCCESS" > "$headers"
                 [ -n "$body" ] && : > "$body"
                 printf 302; exit 0 ;;
             redirect-public)
-                printf 'HTTP/1.1 302 Moved Temporarily\r\nLocation: http://192.0.2.254/\r\n\r\n' > "$headers"
+                printf 'HTTP/1.1 302 Moved Temporarily\r\nLocation: %s\r\n\r\n' \
+                    "$PORTAL_TEST_SUCCESS" > "$headers"
                 [ -n "$body" ] && : > "$body"
                 printf 302; exit 0 ;;
             error-with-login)
@@ -223,6 +229,8 @@ fail() { echo "  FAIL: $1"; failures=$((failures + 1)); }
 
 run_case() {
     name="$1"; mode="$2"; want="$3"; want_code="$4"; want_calls="$5"
+    want_kind="${6:-}"
+    success_url="${7:-http://192.0.2.1/eportal/redirectortosuccess.jsp}"
     dir="$WORK/$name"
     mkdir -p "$dir"
     env DEVMON_WATCH_DIR="$dir" \
@@ -230,7 +238,7 @@ run_case() {
         DEVMON_UCI_CMD="$BIN/uci" \
         DEVMON_CURL_CMD="$BIN/curl" DEVMON_PORTAL_TEST_ONCE=1 \
         PORTAL_TEST_ROOT="http://192.0.2.1/" \
-        PORTAL_TEST_SUCCESS="${PORTAL_TEST_SUCCESS:-http://192.0.2.1/eportal/redirectortosuccess.jsp}" \
+        PORTAL_TEST_SUCCESS="$success_url" \
         PORTAL_TEST_MODE="$mode" PORTAL_TEST_CURL_LOG="$dir/curl.log" \
         PATH="$BIN:$PATH" \
         sh "$WATCH" > "$dir/result" 2>"$dir/err"
@@ -244,7 +252,7 @@ run_case() {
         policy-restriction|proxy-ban)
             [ "$state" = "policy-restriction" ] || fail "$name persisted a policy classification without the explicit warning state" ;;
     esac
-    [ -z "${6:-}" ] || [ "$kind" = "$6" ] || fail "$name expected kind '$6', got '$kind'"
+    [ -z "$want_kind" ] || [ "$kind" = "$want_kind" ] || fail "$name expected kind '$want_kind', got '$kind'"
     code=$(cut -f3 "$dir/spool/portal.tsv" 2>/dev/null)
     [ "$code" = "$want_code" ] || fail "$name expected HTTP '$want_code', got '${code:-<empty>}'"
     calls=$(wc -l < "$dir/curl.log")
@@ -293,7 +301,8 @@ echo "=== a redirect to the success page is classified without following it ==="
 run_case redirect-success redirect-success success 302 1
 
 echo "=== an authenticated public redirect is classified as success ==="
-run_case redirect-public redirect-public success 302 1
+run_case redirect-public redirect-public success 302 1 "" \
+    "http://192.0.2.254/eportal/redirectortosuccess.jsp"
 
 echo "=== portal timeout is explicit, not guessed as login/offline ==="
 run_case timeout timeout timeout 0 1
@@ -345,7 +354,7 @@ env DEVMON_WATCH_DIR="$override_dir" \
     DEVMON_UCI_CMD="$BIN/uci" DEVMON_CURL_CMD="$BIN/curl" \
     DEVMON_PORTAL_TEST_ONCE=1 DEVMON_HTTP_USER_AGENT="TestBrowser/1.0" \
     PORTAL_TEST_ROOT="http://192.0.2.1/" \
-    PORTAL_TEST_SUCCESS="${PORTAL_TEST_SUCCESS:-http://192.0.2.1/eportal/redirectortosuccess.jsp}" \
+    PORTAL_TEST_SUCCESS="http://192.0.2.1/eportal/redirectortosuccess.jsp" \
     PORTAL_TEST_MODE="redirect-success" PORTAL_TEST_CURL_LOG="$override_dir/curl.log" \
     PATH="$BIN:$PATH" \
     sh "$WATCH" > "$override_dir/result" 2>"$override_dir/err"
@@ -376,7 +385,9 @@ mkdir -p "$config_ua_dir"
 env DEVMON_WATCH_DIR="$config_ua_dir" \
     DEVMON_UPTIME="$MONO_FILE" DEVMON_BOOT_FILE="$BOOT_FILE" \
     DEVMON_UCI_CMD="$BIN/uci" DEVMON_CURL_CMD="$BIN/curl" \
-    DEVMON_PORTAL_TEST_ONCE=1 PORTAL_TEST_CONFIG_UA="ConfigBrowser/2.0" \
+    DEVMON_PORTAL_TEST_ONCE=1 PORTAL_TEST_ROOT="http://192.0.2.1/" \
+    PORTAL_TEST_SUCCESS="http://192.0.2.1/eportal/redirectortosuccess.jsp" \
+    PORTAL_TEST_CONFIG_UA="ConfigBrowser/2.0" \
     PORTAL_TEST_MODE="redirect-success" PORTAL_TEST_CURL_LOG="$config_ua_dir/curl.log" \
     PATH="$BIN:$PATH" \
     sh "$WATCH" > "$config_ua_dir/result" 2>"$config_ua_dir/err"

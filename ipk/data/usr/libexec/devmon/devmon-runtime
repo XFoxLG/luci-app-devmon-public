@@ -31,6 +31,15 @@ case "$runtime_arch" in
         ;;
 esac
 
+if [ "${1:-}" = "run-timeout" ]; then
+    if [ -n "$helper" ] && [ -x "$helper" ]; then
+        exec "$helper" "$@"
+    fi
+    # A shell PID-polling fallback cannot safely own child reaping and signaling.
+    echo "devmon-runtime: run-timeout requires the native helper" >&2
+    exit 69
+fi
+
 if [ -n "$helper" ] && [ -x "$helper" ]; then
     exec "$helper" "$@"
 fi
@@ -71,7 +80,7 @@ case "${1:-}" in
         '
         ;;
     *)
-        echo "usage: devmon-runtime mono-ms | sleep-ms <1..600000>" >&2
+        echo "usage: devmon-runtime mono-ms | sleep-ms <1..600000> | run-timeout <1..600000> <command> [args...]" >&2
         exit 64
         ;;
 esac
