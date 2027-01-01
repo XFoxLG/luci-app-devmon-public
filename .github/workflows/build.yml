@@ -87,7 +87,9 @@ jobs:
             archive="openwrt-toolchain-24.10.0-${target//\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
             root="$RUNNER_TEMP/devmon-toolchain-$arch"
             mkdir -p "$root"
-            bash tools/download-openwrt-toolchain.sh "$checksum" "https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive" "$root/$archive"
+            toolchain_url="https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive"
+            toolchain_file="$root/$archive"
+            bash tools/download-openwrt-toolchain.sh "$checksum" "$toolchain_url" "$toolchain_file"
             tar --zstd -xf "$root/$archive" -C "$root"
             compiler=$(find "$root" -name "$triplet-gcc" -print -quit)
             [ -n "$compiler" ] && [ -x "$compiler" ]
@@ -237,7 +239,9 @@ jobs:
             archive="openwrt-toolchain-24.10.0-${target//\//-}_gcc-13.3.0_musl.Linux-x86_64.tar.zst"
             root="$RUNNER_TEMP/devmon-toolchain-$arch"
             mkdir -p "$root"
-            bash tools/download-openwrt-toolchain.sh "$checksum" "https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive" "$root/$archive"
+            toolchain_url="https://downloads.openwrt.org/releases/24.10.0/targets/$target/$archive"
+            toolchain_file="$root/$archive"
+            bash tools/download-openwrt-toolchain.sh "$checksum" "$toolchain_url" "$toolchain_file"
             tar --zstd -xf "$root/$archive" -C "$root"
             compiler=$(find "$root" -name "$triplet-gcc" -print -quit)
             [ -n "$compiler" ] && [ -x "$compiler" ]
