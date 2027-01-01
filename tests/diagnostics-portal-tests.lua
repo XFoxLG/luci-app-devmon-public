@@ -16,12 +16,13 @@ local function upstream(ts, stage, target, rc, state, rtt)
 end
 local function probe(ts, mono, elapsed, kind, slot, rc, status, category,
         answers, name_s, connect_s, appconnect_s, start_s, total_s, sequence, phase,
-        answer_match)
+        answer_match, generation)
     local fields = {
         ts, mono, elapsed, kind, slot, rc, status, category, answers,
         answer_match or "-",
         name_s, connect_s, appconnect_s, start_s, total_s, sequence, phase
     }
+    if generation then fields[#fields + 1] = generation end
     for index, value in ipairs(fields) do fields[index] = tostring(value) end
     return table.concat(fields, "\t") .. "\n"
 end
@@ -777,7 +778,9 @@ write("probe-dns.tsv",
     probe(102, "12.100", 4, "dns-local", 1, 0, "-", "success", 2,
         "-", "-", "-", "-", "-", 3, "recovering", "unknown") ..
     probe(102, "12.105", 4, "dns-upstream", 1, 0, "-", "success", 2,
-        "-", "-", "-", "-", "-", 3, "recovering", "same"))
+        "-", "-", "-", "-", "-", 3, "recovering", "same") ..
+    probe(103, "13.100", 4, "dns-local", 1, 0, "-", "success", 2,
+        "-", "-", "-", "-", "-", 4, "pre", "unknown", "watch.generation.fixture0001"))
 write("probe-http.tsv",
     probe(100, "10.200", 35, "http", 1, 0, 204, "http-response", "-",
         0.001, 0.002, 0.003, 0.020, 0.025, 1, "pre") ..
@@ -787,8 +790,11 @@ write("probe-http.tsv",
         0.001, 0.002, 0.004, 0.025, 0.032, 3, "recovering"))
 json = d.export_event(dir, 20000)
 assert(json:find('"type":"dns-local"', 1, true)
-    and json:find('"type":"dns-upstream"', 1, true),
-    "valid 17-column local and upstream DNS probe rows were not exported")
+    and json:find('"type":"dns-upstream"', 1, true)
+    and json:find('"seq":4', 1, true),
+    "valid 17-column and generation-tagged DNS probe rows were not exported")
+assert(not json:find("watch.generation", 1, true),
+    "internal DNS generation metadata leaked into the event export")
 assert(json:find('"answers":2', 1, true) and json:find('"answers":1', 1, true),
     "DNS answer counts did not distinguish the local and upstream results")
 assert(json:find('"answers_match":"same"', 1, true)

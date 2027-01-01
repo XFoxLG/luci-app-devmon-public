@@ -781,6 +781,7 @@ local function read_probe_samples(path, expected_type)
     for _, line in ipairs(lines) do
         local fields = M.split_tsv(line)
         local is_current = #fields == 17
+            or (#fields == 18 and fields[4]:match("^dns%-") ~= nil)
         local is_intermediate = #fields == 14
         if (is_current or is_intermediate) and fields[4] == expected_type
             and PROBE_CATEGORIES[fields[4]]

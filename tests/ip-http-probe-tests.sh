@@ -1162,13 +1162,21 @@ dns_saved_local_row=$(awk -F '\t' '$4 == "dns-local" && $16 == 1 { print; exit }
     echo "FAIL: completed DNS fixture has no local row for restart recovery tests"
     exit 1
 }
+dns_saved_local_generation=$(printf '%s\n' "$dns_saved_local_row" \
+    | awk -F '\t' '$18 ~ /^watch\.generation\./ { print $18; exit }')
+case "$dns_saved_local_generation" in
+    watch.generation.*) : ;;
+    *) echo "FAIL: completed DNS row did not retain its watcher generation"; exit 1 ;;
+esac
+dns_saved_local_legacy_row=$(printf '%s\n' "$dns_saved_local_row" \
+    | awk -F '\t' 'BEGIN { OFS="\t" } { NF=17; print; exit }')
 
 # A crash after the event marker is removed but before the worker marker is
 # removed leaves the completed local row plus only the worker marker.
 dns_recovery_dir="$WORK/dns-worker/dns-local-marker-after-row"
 mkdir -p "$dns_recovery_dir/spool"
 printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
-printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '%s\n' "$dns_saved_local_legacy_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
 printf '1\n' > "$dns_recovery_dir/probe-dns.pending"
 DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
     DNS_CLOSE_RECOVER=1 \
@@ -1192,7 +1200,7 @@ DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
 dns_recovery_dir="$WORK/dns-worker/dns-local-marker-after-row-normal"
 mkdir -p "$dns_recovery_dir/spool"
 printf '%s\n' 'id=dns-race' 'started_mono=1.000' > "$dns_recovery_dir/spool/event.meta"
-printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '%s\n' "$dns_saved_local_legacy_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
 printf '%s\n' '1' > "$dns_recovery_dir/probe-dns.pending"
 close_dns_event "$dns_recovery_dir" || {
     echo "FAIL: normal event close did not reconcile the completed local DNS row"
@@ -1218,7 +1226,7 @@ close_dns_event "$dns_recovery_dir" || {
 dns_recovery_dir="$WORK/dns-worker/dns-local-markers-after-row"
 mkdir -p "$dns_recovery_dir/spool"
 printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
-printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '%s\n' "$dns_saved_local_legacy_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
 printf '1\n' > "$dns_recovery_dir/spool/probe-dns.pending"
 printf '1\n' > "$dns_recovery_dir/probe-dns.pending"
 DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
@@ -1243,8 +1251,8 @@ dns_recovery_dir="$WORK/dns-worker/dns-local-marker-mismatch"
 mkdir -p "$dns_recovery_dir/spool"
 printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
 {
-    printf '%s\n' "$dns_saved_local_row"
-    printf '%s\n' "$dns_saved_local_row" | awk -F '\t' 'BEGIN { OFS="\t" } { $16=2; print }'
+    printf '%s\n' "$dns_saved_local_legacy_row"
+    printf '%s\n' "$dns_saved_local_legacy_row" | awk -F '\t' 'BEGIN { OFS="\t" } { $16=2; print }'
 } > "$dns_recovery_dir/spool/probe-dns.tsv"
 printf '1\n' > "$dns_recovery_dir/spool/probe-dns.pending"
 printf '2\n' > "$dns_recovery_dir/probe-dns.pending"
@@ -1263,6 +1271,45 @@ DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
     echo "FAIL: recovery retained mismatched stale DNS markers"
     exit 1
 }
+dns_recovery_dir="$WORK/dns-worker/dns-local-generation-match"
+mkdir -p "$dns_recovery_dir/spool"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
+printf '%s\n' "$dns_saved_local_row" > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '%s\n' "$dns_saved_local_generation:1" > "$dns_recovery_dir/spool/probe-dns.pending"
+printf '%s\n' "$dns_saved_local_generation:1" > "$dns_recovery_dir/probe-dns.pending"
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    echo "FAIL: recovery rejected a DNS row from the marker's watcher generation"
+    exit 1
+}
+[ ! -e "$dns_recovery_dir/overflow/dns-race/probes.truncated" ] || {
+    echo "FAIL: matching generation and DNS sequence were marked truncated"
+    exit 1
+}
+
+dns_recovery_dir="$WORK/dns-worker/dns-local-generation-mismatch"
+mkdir -p "$dns_recovery_dir/spool"
+printf 'id=dns-race\nstarted_mono=1.000\n' > "$dns_recovery_dir/spool/event.meta"
+dns_old_generation=watch.generation.old0001
+dns_new_generation=watch.generation.new0001
+printf '%s\n' "$dns_saved_local_row" | \
+    awk -F '\t' -v generation="$dns_old_generation" \
+        'BEGIN { OFS="\t" } { $18=generation; print }' \
+    > "$dns_recovery_dir/spool/probe-dns.tsv"
+printf '%s:1\n' "$dns_new_generation" > "$dns_recovery_dir/spool/probe-dns.pending"
+printf '%s:1\n' "$dns_new_generation" > "$dns_recovery_dir/probe-dns.pending"
+DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
+    DNS_CLOSE_RECOVER=1 \
+    run_test_ash "$WORK/dns-worker/close-event.sh" "$dns_recovery_dir" || {
+    echo "FAIL: restart recovery did not close the cross-generation DNS event"
+    exit 1
+}
+[ -e "$dns_recovery_dir/overflow/dns-race/probes.truncated" ] || {
+    echo "FAIL: an old-generation row falsely satisfied a new-generation DNS marker"
+    exit 1
+}
+echo 'restart recovery matches DNS rows by watcher generation and sequence PASS'
 echo 'restart recovery reconciles DNS markers against saved local rows PASS'
 run_probe malformed
 grep -q '"ok":0,"total":2' "$WORK/watch/ip.result"

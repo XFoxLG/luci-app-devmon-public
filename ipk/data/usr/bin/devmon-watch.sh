@@ -231,9 +231,16 @@ probe_record() {
             return 0
         }
     fi
+    probe_generation_field=""
+    case "$4" in
+        dns-local|dns-upstream) probe_generation_field=${DEVMON_WATCH_GENERATION:-} ;;
+    esac
     probe_ring_row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tpre' \
         "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
         "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}")
+    if [ -n "$probe_generation_field" ]; then
+        probe_ring_row=$(printf '%s\t%s' "$probe_ring_row" "$probe_generation_field")
+    fi
     if ! printf '%s\n' "$probe_ring_row" >> "$probe_ring" 2>/dev/null; then
         : > "$WDIR/probe-ring.truncated"
     else
@@ -246,6 +253,9 @@ probe_record() {
         probe_row=$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
             "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
             "${10}" "${11}" "${12}" "${13}" "${14}" "${15}" "${16}" "$probe_phase")
+        if [ -n "$probe_generation_field" ]; then
+            probe_row=$(printf '%s\t%s' "$probe_row" "$probe_generation_field")
+        fi
         if ! printf '%s\n' "$probe_row" >> "$probe_file" 2>/dev/null; then
             : > "$SPOOL/probes.truncated"
             probe_record_saved=0
@@ -3941,8 +3951,14 @@ event_close() {
                 pending_dns_missing=1
                 continue
             }
-            if awk -F '\t' -v seq="$pending_dns_sequence" \
-                '$4 == "dns-local" && $16 == seq { found=1 } END { exit !found }' \
+            case "$pending_dns_marker" in
+                *:*) pending_dns_generation=${pending_dns_marker%%:*} ;;
+                *) pending_dns_generation="" ;;
+            esac
+            if awk -F '\t' -v generation="$pending_dns_generation" \
+                -v seq="$pending_dns_sequence" \
+                '$4 == "dns-local" && $16 == seq && $18 == generation { found=1 }
+                END { exit !found }' \
                 "$SPOOL/probe-dns.tsv" 2>/dev/null; then
                 if [ "$pending_dns_marker" = "$running_dns_marker" ]; then
                     pending_dns_worker_saved=1
