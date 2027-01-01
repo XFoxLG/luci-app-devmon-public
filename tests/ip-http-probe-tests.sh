@@ -18,6 +18,12 @@ run_test_ash() {
         sh "$@"
     fi
 }
+run_test_ash_direct() {
+    if [ -n "$BUSYBOX_BIN" ]; then
+        exec "$BUSYBOX_BIN" ash "$@"
+    fi
+    exec sh "$@"
+}
 dns_worker_cleanup() {
     [ -z "${DEVMON_CAPTURE_RELEASE:-}" ] \
         || : > "$DEVMON_CAPTURE_RELEASE" 2>/dev/null || :
@@ -573,7 +579,7 @@ start_supervised_dns_worker() {
     DEVMON_WATCH_SWEEP=0 \
     DEVMON_TEST_BUSYBOX="$BUSYBOX_BIN" \
     DNS_CLOSE_FUNCTIONS="$WORK/dns-worker/close-functions.sh" \
-        run_test_ash "$WORK/dns-worker/dns-supervisor.sh" "$supervisor_dir" \
+        run_test_ash_direct "$WORK/dns-worker/dns-supervisor.sh" "$supervisor_dir" \
             "$ROOT/../ipk/data/usr/bin/devmon-watch.sh" &
     dns_harness_pid=$!
     wait_for_file "$supervisor_dir/supervised.ready"

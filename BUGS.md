@@ -88,8 +88,8 @@
 - Classification: test-fixture lifecycle mismatch after generation-scoped DNS result invalidation.
 - State: confirmed by the production startup path and Ubuntu run 53041588645. `start_watch` now waits until startup has cleared stale results before reseeding the fixture. Local Bash syntax and Git whitespace checks pass. Ubuntu behavior verification is pending.
 
-### IP HTTP probe integration suite exits without an assertion
+### DNS TERM fixture can signal a wrapper instead of BusyBox ash
 
-- Trigger: the BusyBox ash `stale-pid-sentinel` fixture creates `sentinel-survived` with `: >`, then checks it with `-s`. The file is intentionally empty, so the assertion always fails after `finish_watch_workers` returns.
-- Classification: test-fixture assertion defect. Ubuntu run 53066986630 confirms the exact failed test command. No production DNS lifecycle defect is established by this failure.
-- State: change the assertion to test file existence, then rerun the public Ubuntu behavior suite. Keep fixture-local xtrace until the corrected full suite passes.
+- Trigger: Ubuntu run 53068789199 for commit 13a1f98 waited 200 iterations for `probe-dns.stop` after sending TERM to `dns_harness_pid`; the stop marker never appeared. `start_supervised_dns_worker` backgrounds the `run_test_ash` function, which then starts BusyBox ash as a separate child. The saved `$!` can identify the function wrapper rather than the BusyBox supervisor with the TERM trap.
+- Classification: test-harness signal-target defect.
+- State: the supervised launcher now replaces its wrapper with BusyBox ash before recording `$!`. Public Ubuntu CI must confirm the TERM regression passes.
