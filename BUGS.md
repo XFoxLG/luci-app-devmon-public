@@ -90,6 +90,6 @@
 
 ### IP HTTP probe integration suite exits without an assertion
 
-- Trigger: Ubuntu Actions run 53049764385 completed the package lifecycle tests, printed the native runtime supervisor marker, then reported only `FAIL: ip-http-probe-tests.sh failed`. The integration script uses `set -eu`, so a bare failed assertion can exit without identifying its command.
-- Classification: unresolved Ubuntu integration-test failure. The available log does not identify whether the cause is the test harness or a production lifecycle path.
-- State: run 53058008976 reached the same failure. Its output omitted the DNS lease fixture completion marker, placing the exit inside the fixture loop before the previous xtrace start. Conditional xtrace now begins before the first lease fixture. A fresh public Ubuntu Actions run is needed to name the failing command.
+- Trigger: Ubuntu Actions runs 53049764385, 53058008976, and 53063832120 all exited from `ip-http-probe-tests.sh` under `set -eu`. Run 53063832120 reached the `stale-pid-sentinel` DNS lease fixture, then entered the outer EXIT cleanup without printing the fixture completion marker.
+- Classification: unresolved Ubuntu integration-test failure. The latest log traces the outer fixture invocation but not the BusyBox ash child, so the failing assertion inside that case is still unknown.
+- State: add conditional xtrace inside only the `stale-pid-sentinel` child fixture and rerun the public Ubuntu job to identify the exact command before changing behavior.

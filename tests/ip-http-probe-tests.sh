@@ -584,6 +584,9 @@ cat > "$WORK/dns-worker/dns-lease-tests.sh" <<'EOF'
 set -eu
 fixture_dir=$1
 mode=$2
+if [ "$mode" = stale-pid-sentinel ] && [ "${DEVMON_TEST_TRACE:-0}" = 1 ]; then
+    set -x
+fi
 WDIR="$fixture_dir/wdir"
 SPOOL="$WDIR/spool"
 DEVMON_WATCH_GENERATION=watch.generation.current123
