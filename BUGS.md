@@ -98,4 +98,10 @@
 
 - Trigger: Ubuntu Actions run 53072332165 stopped waiting for `capture.entered` in the stale-generation capture test. The fixture creates a tcpdump stub, but the production helper reads `DEVMON_TCPDUMP_CMD` and otherwise runs `tcpdump` from `PATH`, so the stub never writes the marker.
 - Classification: test-fixture command injection defect.
-- State: the fixture now passes the stub through `DEVMON_TCPDUMP_CMD`; public Ubuntu Actions must verify the regression.
+- State: the fixture now passes the stub through `DEVMON_TCPDUMP_CMD`. Run 53075663692 passed this capture case and failed later in the worker-stop fixture.
+
+### Worker-stop fixture omits the DNS stop helper
+
+- Trigger: run 53075663692 printed `probe_dns_request_stop: not found` in the extracted `finish_watch_workers` fixture. Because the fixture copied only `finish_watch_workers`, its new dependency was undefined and the stop test marked worker shutdown as failed.
+- Classification: test-harness integration defect. This failure does not establish a production DNS-stop failure.
+- State: the fixture now extracts the production stop helper and supplies its private watch directory and generation. Public Ubuntu Actions must verify the correction.
